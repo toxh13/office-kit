@@ -22,6 +22,21 @@ const clampPanel = (w, fallback) => {
   return Math.min(PANEL_MAX, Math.max(PANEL_MIN, Math.round(n)));
 };
 
+/**
+ * 죽은 화면 다시 싣기 허락: windowMs 안에서 max번까지만 true (그 뒤는 시간이 지날 때까지 false).
+ * 시작하자마자 다시 죽는 화면(망가진 문서·메모리 부족)을 끝없이 다시 싣지 않게 한다
+ */
+export function crashReloadGate({ max = 3, windowMs = 60_000, now = Date.now } = {}) {
+  const times = [];
+  return () => {
+    const t = now();
+    while (times.length && t - times[0] > windowMs) times.shift();
+    if (times.length >= max) return false;
+    times.push(t);
+    return true;
+  };
+}
+
 export function createTabWindow({
   BaseWindow, WebContentsView, bounds, maximized = false, icon, dark = false, devTools = false,
   panelWidth = 400, panelCollapsed = false, show = true,
@@ -51,12 +66,15 @@ export function createTabWindow({
   wc.on('will-navigate', (e) => e.preventDefault());
   wc.on('will-frame-navigate', (e) => e.preventDefault());
   wc.on('will-attach-webview', (e) => e.preventDefault());
+  const reloadOk = crashReloadGate();
   const loadStrip = () => { void Promise.resolve(wc.loadFile(join(here, 'renderer', 'tabstrip.html'))).catch(() => {}); };
   loadStrip();
   // 탭 줄 화면이 죽으면(메모리 부족 등) 다시 싣는다 — 다시 뜨면 tabs:ready로 탭 목록을 다시 받는다
   wc.on('render-process-gone', (_e, d) => {
     console.error('[tabstrip] 화면 종료:', d?.reason);
     if (closed || wc.isDestroyed() || d?.reason === 'clean-exit') return;
+    // 시작하자마자 다시 죽는 화면을 끝없이 다시 싣지 않는다 (1분에 3번까지)
+    if (!reloadOk()) { console.error('[tabstrip] 연달아 죽어 더 다시 싣지 않습니다'); return; }
     loadStrip();
   });
 

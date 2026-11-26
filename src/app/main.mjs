@@ -9,7 +9,7 @@ import { allows, channelSpec, VIEW_ROUTES } from './ipc-channels.mjs';
 import { createI18n, LANG_SETTINGS, localizeDialogOptions, localizedDialog, localizeMenu, resolveLang } from './i18n/index.mjs';
 import { createBackups, createPreviewCache, createPreviewFiles, createSettings, hashFile, samePath } from './store.mjs';
 import { createSessionKeeper, promoteCrashed, restorePlan } from './tab-session.mjs';
-import { createTabWindow, PANEL_MAX, PANEL_MIN, TABSTRIP_H } from './tab-window.mjs';
+import { crashReloadGate, createTabWindow, PANEL_MAX, PANEL_MIN, TABSTRIP_H } from './tab-window.mjs';
 import { createTabList, docKey, tabCommandOf } from './tabs.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1504,9 +1504,12 @@ async function start() {
     }
     const viewUrl = `${pathToFileURL(INDEX_HTML).href}?view=${role}`;
     // 화면 프로세스가 죽으면(메모리 부족 등) 다시 싣는다: 홈·문서 탭·패널은 app:init으로 상태를 다시 받는다 (그 사이 알림은 준비되면 보낸다)
+    const reloadOk = crashReloadGate();
     wc.on('render-process-gone', (_e, d) => {
       console.error('[renderer] 종료:', d?.reason);
       if (d?.reason === 'clean-exit' || wc.isDestroyed()) return;
+      // 시작하자마자 다시 죽는 화면을 끝없이 다시 싣지 않는다 (1분에 3번까지)
+      if (!reloadOk()) { console.error('[renderer] 연달아 죽어 더 다시 싣지 않습니다'); return; }
       const hub = hubOf(wc);
       if (hub) hub.rendererReady = false;
       void Promise.resolve(wc.loadURL(viewUrl)).catch(() => {});
@@ -1538,7 +1541,12 @@ async function start() {
     // 세션(D9): 탭 목록이 바뀌거나 창을 옮기면 이 창 값을 적는다 (keeper가 1초 모아 한 번 쓴다)
     const record = () => {
       if (!keeper || tw.gone || tw.holdSession || !tabWindows.has(shell.id) || shell.win.isDestroyed()) return;
-      keeper.update(shell.id, { bounds: shell.win.getNormalBounds(), maximized: shell.win.isMaximized(), snapshot: tw.tabs.snapshot() });
+      const snapshot = tw.tabs.snapshot();
+      if (tw.keepActive && tw.tabs.active?.id === 'home') {
+        const i = tw.tabs.tabs.findIndex((t) => t.id === tw.keepActive);
+        if (i > 0) snapshot.active = i;
+      }
+      keeper.update(shell.id, { bounds: shell.win.getNormalBounds(), maximized: shell.win.isMaximized(), snapshot });
     };
     tw.record = record;
     tw.tabs.on('change', () => { sendTabs(tw); record(); });
@@ -1593,6 +1601,8 @@ async function start() {
   function activateTab(tw, id) {
     const t = tw.tabs.get(id);
     if (!t) return null;
+    // 사용자가 탭을 고르면 그때부터 세션의 활성 탭은 그 탭 (강제 종료 뒤 남긴 활성 탭은 잊는다)
+    if (tw.keepActive && !(id === 'home' && tw.tabs.active?.id === 'home')) tw.keepActive = null;
     if (tw.tabs.active?.id !== id) tw.tabs.activate(id);
     const view = viewOfTab(tw, t);
     if (view) { try { tw.shell.focusTab(view); } catch (err) { console.error('[tabs] 탭 보이기:', err?.message ?? err); } }
@@ -2033,6 +2043,8 @@ async function start() {
     sessionCall('resume');
     for (const id of quitClosed.splice(0)) sessionCall('removeWindow', id);
     for (const tw of tabWindows.values()) wakeActive(tw);
+    // 끝내는 동안 탐색기에서 연 문서: 닫다 만 창의 정리(닫는 중 표시 풀기)가 끝난 뒤 연다 (새 창이 아니라 그 창에)
+    void Promise.allSettled([...tabWindows.values()].map((tw) => tw.closing).filter(Boolean)).then(() => flushOpens());
   }
 
   /** 끝내기 차례: 세션 확정 → AI 작업 중이면 한 번 묻고 → 최근 탭 창부터 차례로 닫는다. 하나라도 취소하면 false (남은 창·탭은 그대로) */
@@ -2701,7 +2713,8 @@ async function start() {
   handle('session:restoreLast', ({ tw }) => {
     const plan = lastPlan();
     lastRestored = true;
-    const made = openSessionWindows(plan);
+    // 강제 종료로 올린 지난 세션이면 여기서도 홈을 먼저 (앱을 죽인 문서를 곧바로 다시 불러오지 않게, F7)
+    const made = openSessionWindows(plan, { homeFirst: crashed });
     // 지난 탭을 다시 열었으면 탐색기 시작 세션이 아니라 평소 세션: 끝낼 때 지금 탭들을 지난 세션으로 남긴다 (RT3)
     sessionCall('asNormal');
     if (plan.missing.length) toastHome(tw, missingText(plan.missing));
@@ -3115,6 +3128,8 @@ async function start() {
         if (t === want) activeId = added.id;
       }
       made.push(tw);
+      // 홈을 먼저 보여도 세션에는 원래 활성 탭을 남긴다 (사용자가 다른 탭을 고르기 전까지) — 그대로 끝내면 다음 시작에 그 탭
+      if (homeFirst && activeId !== 'home') { tw.keepActive = activeId; tw.record?.(); }
       // homeFirst(강제 종료 뒤 올린 세션): 활성 탭도 불러오지 않고 홈을 보인다 — 앱을 죽이는 문서가 시작마다 다시 열리지 않게 (F7)
       activateTab(tw, homeFirst ? 'home' : activeId);
     }
@@ -3210,7 +3225,8 @@ async function start() {
   }
   /** 줄에 선 파일을 차례로 연다 (하나씩 끝나기를 기다린다). 첫 파일은 부른 자리에서 바로 갈래를 정한다 */
   function flushOpens() {
-    if (!opensReady || flushing) return;
+    // 끝내는 중이면 줄에 둔다: 끝내기를 취소하면 cancelQuit이 연다 (닫히는 창에 붙여 버리지 않게)
+    if (!opensReady || flushing || appQuitting) return;
     flushing = (async () => {
       while (openQueue.length) {
         const p = openQueue.shift();
