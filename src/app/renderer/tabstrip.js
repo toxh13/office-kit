@@ -46,6 +46,7 @@ if (typeof document !== 'undefined') {
 
     let state = { tabs: [], active: null, panelCollapsed: false };
     let tabStop = -1; // 키보드 Tab으로 들어올 탭 자리 (render가 정한다)
+    let shownActive = null; // 마지막으로 보이게 스크롤한 활성 탭 (바뀔 때만 스크롤 — 사용자가 옮겨 둔 스크롤을 되돌리지 않게)
 
     /** 요소 만들기 (글은 textContent로만 넣는다) */
     function h(tag, props = {}, ...children) {
@@ -135,8 +136,11 @@ if (typeof document !== 'undefined') {
         again?.focus();
       }
       aiToggle.setAttribute('aria-pressed', state.panelCollapsed ? 'false' : 'true');
-      // 탭이 많아 줄이 넘치면 활성 탭이 보이게 (가로로만, 가까운 쪽으로)
-      tabButtons().find((b) => b.getAttribute('aria-selected') === 'true')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      // 탭이 많아 줄이 넘치면 활성 탭이 보이게 (가로로만, 가까운 쪽으로). 활성 탭이 바뀔 때만 — 저장 표시 등으로 다시 그릴 때는 스크롤을 그대로 둔다
+      if (state.active !== shownActive) {
+        shownActive = state.active;
+        tabButtons().find((b) => b.getAttribute('aria-selected') === 'true')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
     }
 
     aiToggle.addEventListener('click', () => { if (K) void K.togglePanel(); });

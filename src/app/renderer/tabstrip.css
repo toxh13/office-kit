@@ -77,7 +77,7 @@ html, body {
   gap: 4px;
   width: 100%;
   min-width: 0;
-  padding: 0 28px 0 10px;
+  padding: 0 32px 0 10px;
   border: 1px solid transparent;
   border-bottom: none;
   border-radius: 6px 6px 0 0;
@@ -127,15 +127,16 @@ html, body {
   position: absolute;
   top: 50%;
   right: 4px;
-  width: 20px;
-  height: 20px;
-  margin-top: -10px;
+  /* 누르는 자리 24×24px (WCAG 2.5.8) */
+  width: 24px;
+  height: 24px;
+  margin-top: -12px;
   padding: 0;
   border: none;
   border-radius: 4px;
   background: transparent;
   color: var(--muted);
-  font: 16px/20px var(--font);
+  font: 16px/24px var(--font);
   cursor: default;
 }
 
