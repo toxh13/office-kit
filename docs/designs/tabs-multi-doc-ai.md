@@ -57,6 +57,7 @@ Mode: Builder
 - **M3. 탭 창** — `src/app/tab-window.mjs`(새 파일): `BaseWindow` + 탭 줄 뷰 + 문서 뷰들 + AI 패널 뷰.
   - `editor-window.mjs`의 `entry.win` 의존(`senderEntry`, `ask`, `requestClose`, `updateTitle`, `focus`, `closeAll`, 인쇄 부모 창)을 "탭을 담는 창 + 탭 뷰"로 나눈다. 뷰를 닫을 때 `webContents.close()`를 직접 부른다.
   - 단축키: Ctrl+T(새 탭=홈), Ctrl+W(탭 닫기), Ctrl+Tab/Ctrl+Shift+Tab, Ctrl+1~9, Ctrl+N(새 탭 창). 탭 줄 뷰와 각 문서 뷰의 `before-input-event` 양쪽에서 처리. 단 편집 탭(한글·Office 편집기) 안에서는 Ctrl+1~9를 편집기에 넘긴다 (한글 스타일·Excel 셀 서식 Ctrl+1 등, 2026-11-26 결정).
+  - 탭 형식 배지·형식별 묶기 (2026-11-26 추가): 탭 이름 앞에 형식 배지(한·W·X·P·PDF, 홈 최근 목록과 같은 모양, 화면 읽기 프로그램에는 숨김). 설정 → 보기 '탭을 형식별로 묶기'(settings.tabGroups, 기본 끔)를 켜면 탭을 한글 → Word → Excel → PowerPoint → PDF → 기타 차례로 모으고(같은 형식 안의 차례는 그대로) 묶음 사이에 구분선. 실제 탭 차례를 바꾸므로 Ctrl+1~9·Ctrl+Tab·세션 복원이 보이는 차례를 따른다. 켠 동안 새 탭은 자기 형식 묶음의 끝에, 끄면 차례는 그대로 두고 구분선만 뺀다.
   - 닫기: 탭 하나 닫기 = 그 탭만 저장 확인. 창 닫기 = 저장 안 한 탭을 차례로 확인, 하나라도 취소하면 창 유지. 끝내기 취소 시 상태 복원(v0.1.13 버그 13 수정 유지).
   - 탐색기에서 열기(`second-instance`, `openAsDocument`) → 최근 탭 창의 새 탭. 같은 문서면 그 탭으로.
   - **인터넷에서 받은 Office 파일(Zone 3, HWP 제외):** 편집 탭이 아니라 "보기 전용 미리보기 탭"으로 연다(지금 홈 미리보기와 같은 글자/PDF 미리보기, 상단에 "인터넷에서 받은 파일 — 편집하려면 파일 속성에서 차단 해제" 안내). 읽기 재료로는 넘길 수 있고 고칠 문서는 될 수 없다. `UNTRUSTED` 규칙은 바꾸지 않는다.

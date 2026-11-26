@@ -77,5 +77,9 @@
  "{0}: 탭 뷰 없음": "{0}: no tab view",
  "탭 창 없음": "No tab window",
  "탭 창을 닫는 중이라 열지 않았어요": "The tab window is closing, so it wasn't opened",
- "추가할 열린 문서": "Open documents to add"
+ "추가할 열린 문서": "Open documents to add",
+ "탭": "Tabs",
+ "탭을 형식별로 묶기": "Group tabs by format",
+ "한글 → Word → Excel → PowerPoint → PDF 차례로 모으고 사이에 구분선을 넣어요. 새로 연 문서는 자기 형식 끝에 들어가요.": "Gathers tabs in the order Hangul → Word → Excel → PowerPoint → PDF with a divider between groups. A newly opened document goes to the end of its format group.",
+ "잘못된 탭 묶기 설정입니다": "Invalid tab grouping setting"
 }

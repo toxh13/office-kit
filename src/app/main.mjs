@@ -10,7 +10,7 @@ import { createI18n, LANG_SETTINGS, localizeDialogOptions, localizedDialog, loca
 import { createBackups, createPreviewCache, createPreviewFiles, createSettings, hashFile, samePath } from './store.mjs';
 import { createSessionKeeper, promoteCrashed, restorePlan } from './tab-session.mjs';
 import { crashReloadGate, createTabWindow, PANEL_MAX, PANEL_MIN, TABSTRIP_H } from './tab-window.mjs';
-import { createTabList, docKey, tabCommandOf } from './tabs.mjs';
+import { createTabList, docKey, tabCommandOf, tabFormat } from './tabs.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(here, '../..');
@@ -1525,7 +1525,7 @@ async function start() {
       BaseWindow, WebContentsView, bounds, maximized, icon: APP_ICON, dark: !!nativeTheme.shouldUseDarkColors, devTools: !app.isPackaged,
       panelWidth: settings.get('chatWidth'), panelCollapsed: !!settings.get('chatCollapsed'),
     });
-    const tw = { shell, tabs: createTabList(), home: null, panel: null, docViews: new Map(), edViews: new Map(), titles: new Map(), closing: null, widthTimer: 0, gone: false };
+    const tw = { shell, tabs: createTabList({ groupBy: () => !!settings.get('tabGroups') }), home: null, panel: null, docViews: new Map(), edViews: new Map(), titles: new Map(), closing: null, widthTimer: 0, gone: false };
     const first = tabWindows.size === 0;
     tabWindows.set(shell.id, tw);
     // 마지막 창을 닫아 세션을 확정한 뒤에도 앱이 살아 있어 새 탭 창이 열리면 세션을 다시 이어 적는다
@@ -1578,8 +1578,8 @@ async function start() {
   function sendTabs(tw) {
     const panel = tw.shell.setPanel();
     tw.shell.sendTabs({
-      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
-      active: tw.tabs.active?.id ?? null, panelCollapsed: panel.collapsed,
+      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, kind: t.type === 'home' ? null : tabFormat(t.convertedFrom ?? t.path).kind, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
+      active: tw.tabs.active?.id ?? null, panelCollapsed: panel.collapsed, grouped: !!settings.get('tabGroups'),
     });
   }
 
@@ -2374,7 +2374,7 @@ async function start() {
 
   // ── 설정 ─────────────────────────────────────────────
 
-  const PUBLIC_KEYS = ['provider', 'models', 'previewMode', 'openAction', 'theme', 'lang', 'chatWidth', 'chatCollapsed'];
+  const PUBLIC_KEYS = ['provider', 'models', 'previewMode', 'openAction', 'theme', 'lang', 'chatWidth', 'chatCollapsed', 'tabGroups'];
   const publicSettings = () => Object.fromEntries(PUBLIC_KEYS.map((k) => [k, k === 'models' ? { ...settings.get(k) } : settings.get(k)]));
   const PROVIDER_ID = /^[a-z0-9_-]{1,32}$/i;
 
@@ -2414,9 +2414,19 @@ async function start() {
         clean.chatWidth = Math.round(Math.min(PANEL_MAX, Math.max(PANEL_MIN, v)));
       } else if (k === 'chatCollapsed') {
         clean.chatCollapsed = !!v;
+      } else if (k === 'tabGroups') {
+        if (typeof v !== 'boolean') throw fail('잘못된 탭 묶기 설정입니다');
+        clean.tabGroups = v;
       } else throw fail(`알 수 없는 설정: ${k}`);
     }
     settings.set(clean);
+    // 탭 형식별 묶기: 켜면 열린 탭 창마다 지금 탭을 모은다 (끄면 차례는 그대로 두고 구분선만 뺀다)
+    if ('tabGroups' in clean) {
+      for (const tw of tabWindows.values()) {
+        if (tw.gone) continue;
+        if (!(clean.tabGroups && tw.tabs.sortByFormat())) sendTabs(tw);
+      }
+    }
     return publicSettings();
   }
 
@@ -3127,6 +3137,8 @@ async function start() {
         }, { at: tw.tabs.tabs.length, activate: false });
         if (t === want) activeId = added.id;
       }
+      // 형식별 묶기가 켜져 있으면 세션 차례도 묶어서 (예전 세션이 묶이지 않았을 수 있다)
+      if (settings.get('tabGroups')) tw.tabs.sortByFormat();
       made.push(tw);
       // 홈을 먼저 보여도 세션에는 원래 활성 탭을 남긴다 (사용자가 다른 탭을 고르기 전까지) — 그대로 끝내면 다음 시작에 그 탭
       if (homeFirst && activeId !== 'home') { tw.keepActive = activeId; tw.record?.(); }

@@ -22,14 +22,27 @@
     const at = ids.indexOf(active);
     return at >= 0 ? at : 0;
   }
-  g.OKTabstrip = { focusAfterKey, tabStopIndex };
+  // 형식 배지 (홈 최근 목록 core.js KIND_STYLE과 같은 글자·색 칸). 모르는 형식·홈은 배지 없음
+  const BADGE = {
+    한글: { cls: 'k-hwp', letter: '한' }, Word: { cls: 'k-word', letter: 'W' }, Excel: { cls: 'k-xls', letter: 'X' },
+    PowerPoint: { cls: 'k-ppt', letter: 'P' }, PDF: { cls: 'k-pdf', letter: 'PDF' },
+  };
+  function badgeOf(kind) { return BADGE[kind] ?? null; }
+  /** 형식별 묶기를 켰을 때 구분선을 넣을 탭 자리: 앞 탭과 형식이 다른 탭 (홈 바로 다음 첫 묶음은 빼고) */
+  function groupStarts(kinds, on) {
+    const out = [];
+    if (!on) return out;
+    for (let i = 2; i < kinds.length; i++) if (kinds[i] !== kinds[i - 1]) out.push(i);
+    return out;
+  }
+  g.OKTabstrip = { focusAfterKey, tabStopIndex, badgeOf, groupStarts };
 })(globalThis);
 
 // ── 화면 ──
 if (typeof document !== 'undefined') {
   (() => {
     const K = window.okTabs;
-    const { focusAfterKey, tabStopIndex } = globalThis.OKTabstrip;
+    const { focusAfterKey, tabStopIndex, badgeOf, groupStarts } = globalThis.OKTabstrip;
     const list = document.getElementById('tabs');
     const aiToggle = document.getElementById('ai-toggle');
 
@@ -44,7 +57,7 @@ if (typeof document !== 'undefined') {
       return c.t;
     })();
 
-    let state = { tabs: [], active: null, panelCollapsed: false };
+    let state = { tabs: [], active: null, panelCollapsed: false, grouped: false };
     let tabStop = -1; // 키보드 Tab으로 들어올 탭 자리 (render가 정한다)
     let shownActive = null; // 마지막으로 보이게 스크롤한 활성 탭 (바뀔 때만 스크롤 — 사용자가 옮겨 둔 스크롤을 되돌리지 않게)
 
@@ -109,6 +122,8 @@ if (typeof document !== 'undefined') {
         // 가운데 단추로 닫기 (홈 제외)
         onauxclick: (e) => { if (e.button === 1) { e.preventDefault(); close(tab); } },
       },
+      // 형식 배지 (이름에 확장자가 있으므로 화면 읽기 프로그램에는 읽히지 않게)
+      badgeOf(tab.kind) ? h('span', { class: `tab-kind ${badgeOf(tab.kind).cls}`, 'aria-hidden': 'true', text: badgeOf(tab.kind).letter }) : null,
       tab.dirty ? h('span', { class: 'dirty-dot', 'aria-hidden': 'true', text: '●' }) : null,
       isHome(tab) ? h('span', { class: 'tab-home', text: name }) : h('span', { class: 'tab-name', 'data-no-i18n': true, title: tip, text: name }),
       tab.dirty ? srOnly('저장 안 한 변경 있음') : null,
@@ -129,7 +144,12 @@ if (typeof document !== 'undefined') {
       // 다시 그려도 초점은 같은 탭에 (닫혀 없어졌으면 활성 탭으로)
       const focusedId = document.activeElement?.closest?.('[role="tab"]')?.dataset.id ?? null;
       tabStop = tabStopIndex(state.tabs.map((t) => t.id), state.active);
-      list.replaceChildren(...state.tabs.map(renderTab));
+      // 형식별 묶기: 형식이 바뀌는 탭 앞에 구분선 (꾸밈이라 읽히지 않게)
+      const starts = new Set(groupStarts(state.tabs.map((t) => t.kind ?? null), state.grouped));
+      list.replaceChildren(...state.tabs.flatMap((t, i) => {
+        const wrap = renderTab(t, i);
+        return starts.has(i) ? [h('div', { class: 'tab-sep', role: 'presentation', 'aria-hidden': 'true' }), wrap] : [wrap];
+      }));
       if (focusedId !== null) {
         const again = tabButtons().find((b) => b.dataset.id === focusedId)
           ?? tabButtons().find((b) => b.getAttribute('aria-selected') === 'true');
@@ -148,7 +168,7 @@ if (typeof document !== 'undefined') {
     if (K) {
       K.onList((data) => {
         if (!data || !Array.isArray(data.tabs)) return;
-        state = { tabs: data.tabs, active: data.active ?? null, panelCollapsed: !!data.panelCollapsed };
+        state = { tabs: data.tabs, active: data.active ?? null, panelCollapsed: !!data.panelCollapsed, grouped: !!data.grouped };
         render();
       });
       K.ready();

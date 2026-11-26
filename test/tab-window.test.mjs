@@ -215,3 +215,24 @@ test('탭 줄 화면이 죽으면 다시 싣는다, 정상 종료·닫힌 창은
     console.error = err0;
   }
 });
+
+test('탭 줄 화면: badgeOf — 형식 배지 글자·색 칸 (홈 최근 목록과 같은 글자)', () => {
+  const ctx = {}; vm.runInNewContext(readFileSync(join(ROOT, 'src/app/renderer/tabstrip.js'), 'utf8'), ctx);
+  const b = ctx.OKTabstrip.badgeOf;
+  assert.deepEqual({ ...b('한글') }, { cls: 'k-hwp', letter: '한' });
+  assert.deepEqual({ ...b('Word') }, { cls: 'k-word', letter: 'W' });
+  assert.deepEqual({ ...b('Excel') }, { cls: 'k-xls', letter: 'X' });
+  assert.deepEqual({ ...b('PowerPoint') }, { cls: 'k-ppt', letter: 'P' });
+  assert.deepEqual({ ...b('PDF') }, { cls: 'k-pdf', letter: 'PDF' });
+  assert.equal(b('기타'), null, '모르는 형식은 배지 없음');
+  assert.equal(b(null), null, '홈은 배지 없음');
+});
+
+test('탭 줄 화면: groupStarts — 묶기를 켰을 때 형식이 바뀌는 탭 앞에만 구분선 (홈 다음 첫 묶음은 빼고)', () => {
+  const ctx = {}; vm.runInNewContext(readFileSync(join(ROOT, 'src/app/renderer/tabstrip.js'), 'utf8'), ctx);
+  const g = ctx.OKTabstrip.groupStarts;
+  const kinds = [null, '한글', '한글', 'Word', 'PDF', 'PDF', '기타'];
+  assert.deepEqual([...g(kinds, true)], [3, 4, 6]);
+  assert.deepEqual([...g(kinds, false)], [], '끄면 구분선 없음');
+  assert.deepEqual([...g([null], true)], []);
+});
