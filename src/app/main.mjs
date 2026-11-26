@@ -1899,6 +1899,8 @@ async function start() {
     if (!samePath(tab.path, p)) Object.assign(patch, { path: p, convertedFrom: null, title: basename(p) });
     if (change.dirty !== undefined) patch.dirty = !!change.dirty;
     tw.tabs.update(tab.id, patch);
+    // 다른 이름으로 저장해 형식이 바뀌면 묶음 차례도 다시 (형식별 묶기를 켰을 때)
+    if (patch.path && settings.get('tabGroups')) tw.tabs.sortByFormat();
     if (typeof change.title === 'string') tw.titles.set(tab.id, change.title);
     if (tw.tabs.active?.id === tab.id) {
       tw.shell.setTitle(titleOfTab(tw, tw.tabs.get(tab.id)));
@@ -3240,7 +3242,8 @@ async function start() {
     // 끝내는 중이면 줄에 둔다: 끝내기를 취소하면 cancelQuit이 연다 (닫히는 창에 붙여 버리지 않게)
     if (!opensReady || flushing || appQuitting) return;
     flushing = (async () => {
-      while (openQueue.length) {
+      // 끝내기가 시작되면 남은 것은 줄에 둔다 (끝내기를 취소하면 cancelQuit이 연다)
+      while (openQueue.length && !appQuitting) {
         const p = openQueue.shift();
         try {
           const r = await openFromExplorer(p);
