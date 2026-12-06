@@ -184,6 +184,9 @@ test('탭 줄 화면: needsReveal — 활성 탭이 바뀌거나 탭이 늘 때�
   assert.equal(r({ active: 't1', count: 3 }, { active: 't1', count: 4 }), true, '탭이 늘어남');
   assert.equal(r({ active: 't1', count: 3 }, { active: 't1', count: 3 }), false, '같은 목록 다시 그림(저장 표시·AI 패널 접기 등)');
   assert.equal(r({ active: 't1', count: 4 }, { active: 't1', count: 3 }), false, '다른 탭을 닫음');
+  // Regression: 형식별 묶기 켜기·다른 이름 저장으로 차례만 바뀌면 활성 탭이 화면 밖에 남음 (ship review 2026-12-06)
+  assert.equal(r({ active: 't1', count: 5, index: 4 }, { active: 't1', count: 5, index: 1 }), true, '차례만 바뀜(묶기)');
+  assert.equal(r({ active: 't1', count: 5, index: 4 }, { active: 't1', count: 4, index: 3 }), false, '앞쪽 탭을 닫아 자리가 당겨짐');
 });
 
 test('탭 줄 화면: role=tablist·role=tab·aria-selected·aria-label, 인라인 스크립트 없음(CSP)', () => {
@@ -226,6 +229,27 @@ test('탭 줄 화면이 죽으면 다시 싣는다, 정상 종료·닫힌 창은
   } finally {
     console.error = err0;
   }
+});
+
+test('탭 줄 화면: badgeOf — 형식 배지 글자·색 칸 (홈 최근 목록과 같은 글자)', () => {
+  const ctx = {}; vm.runInNewContext(readFileSync(join(ROOT, 'src/app/renderer/tabstrip.js'), 'utf8'), ctx);
+  const b = ctx.OKTabstrip.badgeOf;
+  assert.deepEqual({ ...b('한글') }, { cls: 'k-hwp', letter: '한' });
+  assert.deepEqual({ ...b('Word') }, { cls: 'k-word', letter: 'W' });
+  assert.deepEqual({ ...b('Excel') }, { cls: 'k-xls', letter: 'X' });
+  assert.deepEqual({ ...b('PowerPoint') }, { cls: 'k-ppt', letter: 'P' });
+  assert.deepEqual({ ...b('PDF') }, { cls: 'k-pdf', letter: 'PDF' });
+  assert.equal(b('기타'), null, '모르는 형식은 배지 없음');
+  assert.equal(b(null), null, '홈은 배지 없음');
+});
+
+test('탭 줄 화면: groupStarts — 묶기를 켰을 때 형식이 바뀌는 탭 앞에만 구분선 (홈 다음 첫 묶음은 빼고)', () => {
+  const ctx = {}; vm.runInNewContext(readFileSync(join(ROOT, 'src/app/renderer/tabstrip.js'), 'utf8'), ctx);
+  const g = ctx.OKTabstrip.groupStarts;
+  const kinds = [null, '한글', '한글', 'Word', 'PDF', 'PDF', '기타'];
+  assert.deepEqual([...g(kinds, true)], [3, 4, 6]);
+  assert.deepEqual([...g(kinds, false)], [], '끄면 구분선 없음');
+  assert.deepEqual([...g([null], true)], []);
 });
 
 // Regression: QA — 화면이 실을 때마다 바로 죽으면 다시 싣기를 끝없이 되풀이 (남은 Minor)

@@ -9,9 +9,28 @@ export function docKey(p) {
   return process.platform === 'win32' ? r.toLowerCase() : r;
 }
 
+// 탭 형식 배지와 형식별 묶음 차례 (한글 → Word → Excel → PowerPoint → PDF → 기타)
+const FORMAT_BY_EXT = {
+  hwp: '한글', hwpx: '한글', hwt: '한글', docx: 'Word', doc: 'Word', rtf: 'Word', odt: 'Word',
+  xlsx: 'Excel', xls: 'Excel', xlsm: 'Excel', csv: 'Excel', ods: 'Excel', pptx: 'PowerPoint', ppt: 'PowerPoint', odp: 'PowerPoint', pdf: 'PDF',
+};
+const FORMAT_RANK = { 한글: 0, Word: 1, Excel: 2, PowerPoint: 3, PDF: 4, 기타: 5 };
+/** 경로 → { kind, rank } (모르는 형식·경로 없음은 '기타') */
+export function tabFormat(p) {
+  const ext = /\.([^.\\/]+)$/.exec(String(p ?? ''))?.[1]?.toLowerCase() ?? '';
+  const kind = FORMAT_BY_EXT[ext] ?? '기타';
+  return { kind, rank: FORMAT_RANK[kind] };
+}
+/** 탭 → 형식 (배지와 묶음 차례가 같이 쓴다). 바꿔 연 탭은 원본 형식, 홈은 { kind: null, rank: -1 } */
+export function formatOfTab(t) {
+  return t.type === 'home' ? { kind: null, rank: -1 } : tabFormat(t.convertedFrom ?? t.path);
+}
+const rankOf = (t) => formatOfTab(t).rank;
+
 const HOME = () => ({ id: 'home', type: 'home', title: '홈', path: null, convertedFrom: null, dirty: false, loaded: true, zone3: false });
 
-export function createTabList({ newId = randomUUID } = {}) {
+/** groupBy: 형식별 묶기가 켜져 있는가 (켜져 있으면 자리를 주지 않은 새 탭은 자기 형식 묶음의 끝에) */
+export function createTabList({ newId = randomUUID, groupBy = () => false } = {}) {
   const em = new EventEmitter();
   const list = [HOME()];
   let activeId = 'home';
@@ -30,7 +49,11 @@ export function createTabList({ newId = randomUUID } = {}) {
     get(id) { return list.find((t) => t.id === id) ?? null; },
     add(tab, { at, activate = true } = {}) {
       const t = make(tab);
-      const pos = at ?? idx(activeId) + 1;
+      let pos = at ?? idx(activeId) + 1;
+      if (at === undefined && groupBy()) {
+        const r = rankOf(t);
+        pos = list.reduce((p, x, i) => (rankOf(x) <= r ? i + 1 : p), 1);
+      }
       list.splice(Math.max(0, Math.min(pos, list.length)), 0, t);
       if (activate) activeId = t.id;
       changed();
@@ -64,6 +87,14 @@ export function createTabList({ newId = randomUUID } = {}) {
       if (activeId === id) activeId = t.id;
       changed();
       return t;
+    },
+    /** 형식별로 모은다 (같은 형식 안의 차례는 그대로, 홈은 맨 앞). 바뀌었을 때만 change */
+    sortByFormat() {
+      const sorted = list.map((t, i) => [t, i]).sort((a, b) => rankOf(a[0]) - rankOf(b[0]) || a[1] - b[1]).map(([t]) => t);
+      if (sorted.every((t, i) => t === list[i])) return false;
+      list.splice(0, list.length, ...sorted);
+      changed();
+      return true;
     },
     find(path) {
       const k = docKey(path);

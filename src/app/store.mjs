@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lang: 'system',          // 화면 언어 'system'(Windows 언어) | 'ko' | 'en' | 'ja'
   chatWidth: 400,
   chatCollapsed: false,
+  tabGroups: false,        // 탭을 형식별로 묶기 (한글 → Word → Excel → PowerPoint → PDF → 기타)
   window: null,            // { x, y, width, height, maximized }
   recent: [],              // [{ path, openedAt }]
   tabSession: null,        // 지금 세션 (모양은 tab-session.mjs)
@@ -83,6 +84,7 @@ function migrate(data) {
   delete data.model;
   data.models = models;
   if (!Array.isArray(data.recent)) data.recent = [];
+  if (typeof data.tabGroups !== 'boolean') data.tabGroups = false; // "false" 같은 글자가 켬으로 읽히지 않게
   data.officeEditor = { settings: cleanOfficeState(data.officeEditor?.settings) };
   return data;
 }

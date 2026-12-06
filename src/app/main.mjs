@@ -10,7 +10,7 @@ import { createI18n, LANG_SETTINGS, localizeDialogOptions, localizedDialog, loca
 import { createBackups, createPreviewCache, createPreviewFiles, createSettings, hashFile, samePath } from './store.mjs';
 import { createSessionKeeper, promoteCrashed, restorePlan } from './tab-session.mjs';
 import { createTabWindow, PANEL_MAX, PANEL_MIN, reloadBudget, TABSTRIP_H } from './tab-window.mjs';
-import { createTabList, docKey, tabCommandOf } from './tabs.mjs';
+import { createTabList, docKey, formatOfTab, tabCommandOf } from './tabs.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(here, '../..');
@@ -1524,7 +1524,7 @@ async function start() {
       BaseWindow, WebContentsView, bounds, maximized, icon: APP_ICON, dark: !!nativeTheme.shouldUseDarkColors, devTools: !app.isPackaged,
       panelWidth: settings.get('chatWidth'), panelCollapsed: !!settings.get('chatCollapsed'),
     });
-    const tw = { shell, tabs: createTabList(), home: null, panel: null, docViews: new Map(), edViews: new Map(), titles: new Map(), closing: null, widthTimer: 0, gone: false };
+    const tw = { shell, tabs: createTabList({ groupBy: () => !!settings.get('tabGroups') }), home: null, panel: null, docViews: new Map(), edViews: new Map(), titles: new Map(), closing: null, widthTimer: 0, gone: false };
     const first = tabWindows.size === 0;
     tabWindows.set(shell.id, tw);
     // 마지막 창을 닫아 세션을 확정한 뒤에도 앱이 살아 있어 새 탭 창이 열리면 세션을 다시 이어 적는다
@@ -1540,7 +1540,12 @@ async function start() {
     // 세션(D9): 탭 목록이 바뀌거나 창을 옮기면 이 창 값을 적는다 (keeper가 1초 모아 한 번 쓴다)
     const record = () => {
       if (!keeper || tw.gone || tw.holdSession || !tabWindows.has(shell.id) || shell.win.isDestroyed()) return;
-      keeper.update(shell.id, { bounds: shell.win.getNormalBounds(), maximized: shell.win.isMaximized(), snapshot: tw.tabs.snapshot() });
+      const snapshot = tw.tabs.snapshot();
+      if (tw.keepActive && tw.tabs.active?.id === 'home') {
+        const i = tw.tabs.tabs.findIndex((t) => t.id === tw.keepActive);
+        if (i > 0) snapshot.active = i;
+      }
+      keeper.update(shell.id, { bounds: shell.win.getNormalBounds(), maximized: shell.win.isMaximized(), snapshot });
     };
     tw.record = record;
     tw.tabs.on('change', () => { sendTabs(tw); record(); });
@@ -1572,8 +1577,8 @@ async function start() {
   function sendTabs(tw) {
     const panel = tw.shell.setPanel();
     tw.shell.sendTabs({
-      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
-      active: tw.tabs.active?.id ?? null, panelCollapsed: panel.collapsed,
+      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, kind: formatOfTab(t).kind, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
+      active: tw.tabs.active?.id ?? null, panelCollapsed: panel.collapsed, grouped: !!settings.get('tabGroups'),
     });
   }
 
@@ -1595,6 +1600,8 @@ async function start() {
   function activateTab(tw, id) {
     const t = tw.tabs.get(id);
     if (!t) return null;
+    // 사용자가 탭을 고르면 그때부터 세션의 활성 탭은 그 탭 (강제 종료 뒤 남긴 활성 탭은 잊는다)
+    if (tw.keepActive && !(id === 'home' && tw.tabs.active?.id === 'home')) tw.keepActive = null;
     if (tw.tabs.active?.id !== id) tw.tabs.activate(id);
     const view = viewOfTab(tw, t);
     if (view) { try { tw.shell.focusTab(view); } catch (err) { console.error('[tabs] 탭 보이기:', err?.message ?? err); } }
@@ -1891,6 +1898,8 @@ async function start() {
     if (!samePath(tab.path, p)) Object.assign(patch, { path: p, convertedFrom: null, title: basename(p) });
     if (change.dirty !== undefined) patch.dirty = !!change.dirty;
     tw.tabs.update(tab.id, patch);
+    // 다른 이름으로 저장해 형식이 바뀌면 묶음 차례도 다시 (형식별 묶기를 켰을 때)
+    if (patch.path && settings.get('tabGroups')) tw.tabs.sortByFormat();
     if (typeof change.title === 'string') tw.titles.set(tab.id, change.title);
     if (tw.tabs.active?.id === tab.id) {
       tw.shell.setTitle(titleOfTab(tw, tw.tabs.get(tab.id)));
@@ -2035,6 +2044,8 @@ async function start() {
     sessionCall('resume');
     for (const id of quitClosed.splice(0)) sessionCall('removeWindow', id);
     for (const tw of tabWindows.values()) wakeActive(tw);
+    // 끝내는 동안 탐색기에서 연 문서: 닫다 만 창의 정리(닫는 중 표시 풀기)가 끝난 뒤 연다 (새 창이 아니라 그 창에)
+    void Promise.allSettled([...tabWindows.values()].map((tw) => tw.closing).filter(Boolean)).then(() => flushOpens());
   }
 
   /** 끝내기 차례: 세션 확정 → AI 작업 중이면 한 번 묻고 → 최근 탭 창부터 차례로 닫는다. 하나라도 취소하면 false (남은 창·탭은 그대로) */
@@ -2364,7 +2375,7 @@ async function start() {
 
   // ── 설정 ─────────────────────────────────────────────
 
-  const PUBLIC_KEYS = ['provider', 'models', 'previewMode', 'openAction', 'theme', 'lang', 'chatWidth', 'chatCollapsed'];
+  const PUBLIC_KEYS = ['provider', 'models', 'previewMode', 'openAction', 'theme', 'lang', 'chatWidth', 'chatCollapsed', 'tabGroups'];
   const publicSettings = () => Object.fromEntries(PUBLIC_KEYS.map((k) => [k, k === 'models' ? { ...settings.get(k) } : settings.get(k)]));
   const PROVIDER_ID = /^[a-z0-9_-]{1,32}$/i;
 
@@ -2404,9 +2415,19 @@ async function start() {
         clean.chatWidth = Math.round(Math.min(PANEL_MAX, Math.max(PANEL_MIN, v)));
       } else if (k === 'chatCollapsed') {
         clean.chatCollapsed = !!v;
+      } else if (k === 'tabGroups') {
+        if (typeof v !== 'boolean') throw fail('잘못된 탭 묶기 설정입니다');
+        clean.tabGroups = v;
       } else throw fail(`알 수 없는 설정: ${k}`);
     }
     settings.set(clean);
+    // 탭 형식별 묶기: 켜면 열린 탭 창마다 지금 탭을 모은다 (끄면 차례는 그대로 두고 구분선만 뺀다)
+    if ('tabGroups' in clean) {
+      for (const tw of tabWindows.values()) {
+        if (tw.gone) continue;
+        if (!(clean.tabGroups && tw.tabs.sortByFormat())) sendTabs(tw);
+      }
+    }
     return publicSettings();
   }
 
@@ -2703,7 +2724,8 @@ async function start() {
   handle('session:restoreLast', ({ tw }) => {
     const plan = lastPlan();
     lastRestored = true;
-    const made = openSessionWindows(plan);
+    // 강제 종료로 올린 지난 세션이면 여기서도 홈을 먼저 (앱을 죽인 문서를 곧바로 다시 불러오지 않게, F7)
+    const made = openSessionWindows(plan, { homeFirst: crashed });
     // 지난 탭을 다시 열었으면 탐색기 시작 세션이 아니라 평소 세션: 끝낼 때 지금 탭들을 지난 세션으로 남긴다 (RT3)
     sessionCall('asNormal');
     if (plan.missing.length) toastHome(tw, missingText(plan.missing));
@@ -3116,7 +3138,11 @@ async function start() {
         }, { at: tw.tabs.tabs.length, activate: false });
         if (t === want) activeId = added.id;
       }
+      // 형식별 묶기가 켜져 있으면 세션 차례도 묶어서 (예전 세션이 묶이지 않았을 수 있다)
+      if (settings.get('tabGroups')) tw.tabs.sortByFormat();
       made.push(tw);
+      // 홈을 먼저 보여도 세션에는 원래 활성 탭을 남긴다 (사용자가 다른 탭을 고르기 전까지) — 그대로 끝내면 다음 시작에 그 탭
+      if (homeFirst && activeId !== 'home') { tw.keepActive = activeId; tw.record?.(); }
       // homeFirst(강제 종료 뒤 올린 세션): 활성 탭도 불러오지 않고 홈을 보인다 — 앱을 죽이는 문서가 시작마다 다시 열리지 않게 (F7)
       activateTab(tw, homeFirst ? 'home' : activeId);
     }
@@ -3212,9 +3238,11 @@ async function start() {
   }
   /** 줄에 선 파일을 차례로 연다 (하나씩 끝나기를 기다린다). 첫 파일은 부른 자리에서 바로 갈래를 정한다 */
   function flushOpens() {
-    if (!opensReady || flushing) return;
+    // 끝내는 중이면 줄에 둔다: 끝내기를 취소하면 cancelQuit이 연다 (닫히는 창에 붙여 버리지 않게)
+    if (!opensReady || flushing || appQuitting) return;
     flushing = (async () => {
-      while (openQueue.length) {
+      // 끝내기가 시작되면 남은 것은 줄에 둔다 (끝내기를 취소하면 cancelQuit이 연다)
+      while (openQueue.length && !appQuitting) {
         const p = openQueue.shift();
         try {
           const r = await openFromExplorer(p);
