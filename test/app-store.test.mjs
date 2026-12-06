@@ -425,3 +425,13 @@ test('previewFiles: 다른 탭이 만드는 중인 PDF(주인 없음)는 실행 
   assert.deepEqual(readdirSync(dir), [], '시작·끝낼 때는 남은 것까지 모두 지운다');
   rmSync(dir, { recursive: true, force: true });
 });
+
+// Regression: settings.json의 tabGroups가 "false" 같은 문자열이면 !!로 켜짐 (ship review 2026-12-06)
+test('설정: tabGroups는 불러올 때 true/false가 아니면 꺼짐', () => {
+  for (const [saved, want] of [['false', false], ['true', false], [1, false], [null, false], [true, true], [false, false]]) {
+    const dir = tmp();
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ tabGroups: saved }));
+    assert.equal(createSettings(dir).get('tabGroups'), want, JSON.stringify(saved));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

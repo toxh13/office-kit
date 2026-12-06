@@ -83,3 +83,10 @@ test('일본어 사전에 한국어가 남지 않는다 (지침처럼 번역하�
   assert.ok(rich.length >= 4);
   for (const k of rich) assert.ok(Object.hasOwn(ja, k) && Object.hasOwn(loadDictionary('en'), k), k.slice(0, 30));
 });
+
+// Regression: 설정 제목 '탭'이 한 글자라 조사로 보고 사전에서 빠져 en/ja 화면에 한국어로 남음 (ship review 2026-12-06)
+test('사전: 한 글자 화면 글 \'탭\'(설정 제목)은 조사로 건너뛰지 않고 영어·일본어로 바뀐다', () => {
+  assert.equal(skipKey('탭'), false);
+  assert.equal(loadDictionary('en')['탭'], 'Tabs');
+  assert.equal(loadDictionary('ja')['탭'], 'タブ');
+});

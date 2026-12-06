@@ -184,6 +184,9 @@ test('탭 줄 화면: needsReveal — 활성 탭이 바뀌거나 탭이 늘 때�
   assert.equal(r({ active: 't1', count: 3 }, { active: 't1', count: 4 }), true, '탭이 늘어남');
   assert.equal(r({ active: 't1', count: 3 }, { active: 't1', count: 3 }), false, '같은 목록 다시 그림(저장 표시·AI 패널 접기 등)');
   assert.equal(r({ active: 't1', count: 4 }, { active: 't1', count: 3 }), false, '다른 탭을 닫음');
+  // Regression: 형식별 묶기 켜기·다른 이름 저장으로 차례만 바뀌면 활성 탭이 화면 밖에 남음 (ship review 2026-12-06)
+  assert.equal(r({ active: 't1', count: 5, index: 4 }, { active: 't1', count: 5, index: 1 }), true, '차례만 바뀜(묶기)');
+  assert.equal(r({ active: 't1', count: 5, index: 4 }, { active: 't1', count: 4, index: 3 }), false, '앞쪽 탭을 닫아 자리가 당겨짐');
 });
 
 test('탭 줄 화면: role=tablist·role=tab·aria-selected·aria-label, 인라인 스크립트 없음(CSP)', () => {

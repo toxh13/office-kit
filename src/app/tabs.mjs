@@ -21,7 +21,11 @@ export function tabFormat(p) {
   const kind = FORMAT_BY_EXT[ext] ?? '기타';
   return { kind, rank: FORMAT_RANK[kind] };
 }
-const rankOf = (t) => (t.type === 'home' ? -1 : tabFormat(t.path).rank);
+/** 탭 → 형식 (배지와 묶음 차례가 같이 쓴다). 바꿔 연 탭은 원본 형식, 홈은 { kind: null, rank: -1 } */
+export function formatOfTab(t) {
+  return t.type === 'home' ? { kind: null, rank: -1 } : tabFormat(t.convertedFrom ?? t.path);
+}
+const rankOf = (t) => formatOfTab(t).rank;
 
 const HOME = () => ({ id: 'home', type: 'home', title: '홈', path: null, convertedFrom: null, dirty: false, loaded: true, zone3: false });
 

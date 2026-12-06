@@ -1,7 +1,7 @@
 // 탭 형식 배지·형식별 묶기 (v0.2.0): 순수 탭 목록 로직
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createTabList, tabFormat } from '../src/app/tabs.mjs';
+import { createTabList, formatOfTab, tabFormat } from '../src/app/tabs.mjs';
 
 let n = 0;
 const make = (o) => createTabList({ newId: () => 't' + ++n, ...o });
@@ -64,4 +64,15 @@ test('설정 → 보기: \'탭을 형식별로 묶기\' 체크 상자 (라벨 �
   const js = readFileSync(new URL('../src/app/renderer/home.js', import.meta.url), 'utf8');
   assert.match(js, /#opt-tab-groups'\)\.checked = !!s\.tabGroups/);
   assert.match(js, /saveSettings\(\{ tabGroups: [^}]*checked \}\)/);
+});
+
+test('formatOfTab: 배지와 묶음 차례가 같은 형식을 쓴다 (바꿔 연 탭은 원본 형식, 홈은 형식 없음)', () => {
+  assert.deepEqual(formatOfTab({ type: 'home', path: null }), { kind: null, rank: -1 });
+  assert.deepEqual(formatOfTab({ type: 'editor', path: 'C:/t/x.docx', convertedFrom: 'C:/d/x.doc' }), { kind: 'Word', rank: 1 });
+  assert.deepEqual(formatOfTab({ type: 'editor', path: 'C:/t/x.txt', convertedFrom: 'C:/d/x.hwp' }), { kind: '한글', rank: 0 }, '원본 형식을 따른다');
+  assert.deepEqual(formatOfTab({ type: 'doc', path: 'C:/d/y.pdf' }), { kind: 'PDF', rank: 4 });
+  const list = createTabList({ newId: (() => { let n = 0; return () => `t${++n}`; })(), groupBy: () => true });
+  list.add({ type: 'doc', path: 'C:/d/a.pdf' });
+  list.add({ type: 'editor', path: 'C:/t/b.txt', convertedFrom: 'C:/d/b.hwp' });
+  assert.deepEqual(list.tabs.map((t) => formatOfTab(t).kind), [null, '한글', 'PDF'], '원본이 한글이면 한글 묶음에');
 });

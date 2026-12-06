@@ -35,9 +35,10 @@
     for (let i = 2; i < kinds.length; i++) if (kinds[i] !== kinds[i - 1]) out.push(i);
     return out;
   }
-  /** 활성 탭으로 스크롤할지: 처음이거나 활성 탭이 바뀌었거나 탭이 늘었을 때만 (같은 목록을 다시 그릴 때는 사용자가 옮긴 위치 그대로) */
+  /** 활성 탭으로 스크롤할지: 처음이거나 활성 탭이 바뀌었거나 탭이 늘었거나, 탭 수는 같은데 차례가 바뀌었을 때(형식별 묶기) (같은 목록을 다시 그릴 때는 사용자가 옮긴 위치 그대로) */
   function needsReveal(prev, next) {
-    return !prev || prev.active !== next.active || next.count > prev.count;
+    return !prev || prev.active !== next.active || next.count > prev.count
+      || (next.count === prev.count && next.index !== prev.index);
   }
   g.OKTabstrip = { focusAfterKey, tabStopIndex, needsReveal, badgeOf, groupStarts };
 })(globalThis);
@@ -161,7 +162,7 @@ if (typeof document !== 'undefined') {
       }
       aiToggle.setAttribute('aria-pressed', state.panelCollapsed ? 'false' : 'true');
       // 탭이 많아 줄이 넘치면 활성 탭이 보이게 (가로로만, 가까운 쪽으로). 활성 탭이 바뀌거나 탭이 늘 때만
-      const shown = { active: state.active, count: state.tabs.length };
+      const shown = { active: state.active, count: state.tabs.length, index: state.tabs.findIndex((t) => t.id === state.active) };
       if (needsReveal(revealed, shown)) tabButtons().find((b) => b.getAttribute('aria-selected') === 'true')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
       revealed = shown;
     }

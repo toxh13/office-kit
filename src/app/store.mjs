@@ -84,6 +84,7 @@ function migrate(data) {
   delete data.model;
   data.models = models;
   if (!Array.isArray(data.recent)) data.recent = [];
+  if (typeof data.tabGroups !== 'boolean') data.tabGroups = false; // "false" 같은 글자가 켬으로 읽히지 않게
   data.officeEditor = { settings: cleanOfficeState(data.officeEditor?.settings) };
   return data;
 }

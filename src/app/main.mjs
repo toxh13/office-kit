@@ -10,7 +10,7 @@ import { createI18n, LANG_SETTINGS, localizeDialogOptions, localizedDialog, loca
 import { createBackups, createPreviewCache, createPreviewFiles, createSettings, hashFile, samePath } from './store.mjs';
 import { createSessionKeeper, promoteCrashed, restorePlan } from './tab-session.mjs';
 import { createTabWindow, PANEL_MAX, PANEL_MIN, reloadBudget, TABSTRIP_H } from './tab-window.mjs';
-import { createTabList, docKey, tabCommandOf, tabFormat } from './tabs.mjs';
+import { createTabList, docKey, formatOfTab, tabCommandOf } from './tabs.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(here, '../..');
@@ -1577,7 +1577,7 @@ async function start() {
   function sendTabs(tw) {
     const panel = tw.shell.setPanel();
     tw.shell.sendTabs({
-      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, kind: t.type === 'home' ? null : tabFormat(t.convertedFrom ?? t.path).kind, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
+      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, kind: formatOfTab(t).kind, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
       active: tw.tabs.active?.id ?? null, panelCollapsed: panel.collapsed, grouped: !!settings.get('tabGroups'),
     });
   }
