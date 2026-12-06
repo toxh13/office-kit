@@ -81,5 +81,6 @@
  "탭": "Tabs",
  "탭을 형식별로 묶기": "Group tabs by format",
  "한글 → Word → Excel → PowerPoint → PDF 차례로 모으고 사이에 구분선을 넣어요. 새로 연 문서는 자기 형식 끝에 들어가요.": "Gathers tabs in the order Hangul → Word → Excel → PowerPoint → PDF with a divider between groups. A newly opened document goes to the end of its format group.",
- "잘못된 탭 묶기 설정입니다": "Invalid tab grouping setting"
+ "잘못된 탭 묶기 설정입니다": "Invalid tab grouping setting",
+ "새 창": "New window"
 }
