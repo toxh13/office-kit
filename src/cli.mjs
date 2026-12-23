@@ -42,6 +42,12 @@ const HELP = `office-kit ${VERSION} — 한글·Word·PowerPoint·Excel 문서 �
   hwpx <파일·폴더...> [--out 폴더] [--overwrite] [--report 보고서.csv]
                                       한글(.hwp)을 HWPX로 한꺼번에 변환하고, 바꾼 파일을 다시 열어 쪽 수·표·글이
                                       원본과 같은지 확인 (폴더는 하위 폴더까지. 결과는 원본 옆, --out이면 그 폴더에)
+  merge <양식> <명단> --out <폴더> [--name "{{성명}}_신청서"] [--map "칸=열"]... [--sheet 이름] [--pdf]
+        [--report 보고서.csv] [--dry-run]
+                                      명단(xlsx·csv) 한 줄마다 양식의 칸을 채워 한 장씩 만들기 (첫 줄 = 열 이름, 1,000줄까지)
+                                      칸과 열은 이름으로 짝짓고, 다르면 --map "성명=이름", 비워 두려면 --map "학번="
+                                      --name: 파일 이름 틀 ({{열 이름}}, {{번호}}). --dry-run: 만들지 않고 짝과 파일 이름만 확인
+                                      양식·명단·이미 있는 파일은 덮어쓰지 않음 (같은 이름이면 번호를 붙임)
   pii <파일> [--mask] [-o 출력] [--types rrn,mobile,...] [--json]
                                       개인정보 찾기 (주민·외국인등록번호, 휴대전화·전화, 이메일, 카드, 계좌, 여권, 운전면허).
                                       --mask: 가린 사본 만들기 (원본은 그대로, 기본 이름 <이름>_가림.<확장자>)
@@ -73,26 +79,30 @@ const HELP = `office-kit ${VERSION} — 한글·Word·PowerPoint·Excel 문서 �
   office-kit inspect 발표.pptx --slide 2
   office-kit edit 보고서.docx 작업.json -o 보고서_수정.docx
   office-kit hwpx 문서함 --report 변환결과.csv
+  office-kit merge 신청서.hwpx 명단.xlsx --out 신청서들 --name "{{성명}}_신청서" --dry-run
   office-kit pii 명단.xlsx --mask
 `;
 
 // ── 인수 해석 ────────────────────────────────────────────
 
 const VALUED = { '-o': 'out', '--out': 'out', '--output': 'out', '--sheet': 'sheet', '--engine': 'engine', '--dpi': 'dpi', '--dll': 'dll',
-  '--offset': 'offset', '--limit': 'limit', '--slide': 'slide', '--report': 'report', '--types': 'types', '--pages': 'pages' };
+  '--offset': 'offset', '--limit': 'limit', '--slide': 'slide', '--report': 'report', '--types': 'types', '--pages': 'pages',
+  '--name': 'name', '--map': 'map' };
 const FLAGS = { '--remove': 'remove', '--download': 'download', '--json': 'json', '--force': 'force', '--overwrite': 'overwrite', '--mask': 'mask',
+  '--pdf': 'pdf', '--dry-run': 'dryRun',
   '-h': 'help', '--help': 'help', '-v': 'version', '--version': 'version' };
 
 export function parseArgs(argv) {
   const pos = []; const opt = {};
+  const set = (key, v) => { if (key === 'map') (opt.map ??= []).push(v); else opt[key] = v; }; // --map은 여러 번 쓸 수 있다
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
     const eq = a.match(/^(--[\w-]+)=(.*)$/s);
-    if (eq && VALUED[eq[1]]) { opt[VALUED[eq[1]]] = eq[2]; continue; }
+    if (eq && VALUED[eq[1]]) { set(VALUED[eq[1]], eq[2]); continue; }
     if (VALUED[a]) {
       if (i + 1 >= argv.length) throw new Error(`${a} 뒤에 값이 필요합니다`);
-      opt[VALUED[a]] = argv[++i]; continue;
+      set(VALUED[a], argv[++i]); continue;
     }
     if (FLAGS[a]) { opt[FLAGS[a]] = true; continue; }
     if (/^--?[A-Za-z]/.test(a)) throw new Error(`알 수 없는 옵션: ${a} (도움말: office-kit help)`);
@@ -100,6 +110,16 @@ export function parseArgs(argv) {
   }
   if (opt.engine && !['auto', 'app', 'file'].includes(opt.engine)) throw new Error(`--engine 은 auto, app, file 중 하나여야 합니다: ${opt.engine}`);
   return { pos, opt };
+}
+
+// merge만 쓰는 옵션과 merge가 쓰는 옵션 전부. 조용히 넘기면 '--dry-run'을 믿고 원본을 바꿀 수 있어, 파일을 열기 전에 막는다
+const MERGE_ONLY = ['dryRun', 'pdf', 'name', 'map'];
+const MERGE_OPTS = [...MERGE_ONLY, 'out', 'sheet', 'report'];
+function checkOptions(cmd, opt) {
+  const bad = Object.keys(opt).find((k) => (cmd === 'merge' ? !MERGE_OPTS.includes(k) : MERGE_ONLY.includes(k)));
+  if (!bad) return;
+  const all = { ...VALUED, ...FLAGS };
+  throw new Error(`${cmd} 명령에는 없는 옵션입니다: ${Object.keys(all).find((k) => all[k] === bad)} (도움말: office-kit help)`);
 }
 
 function need(pos, n, usage) {
@@ -539,6 +559,37 @@ const COMMANDS = {
     if (s.fail) process.exitCode = 1;
   },
 
+  async merge([template, roster], opt) {
+    if (!template || !roster || !opt.out) throw new Error('인수가 부족합니다. 사용법: office-kit merge <양식> <명단> --out <폴더> [--name 틀] [--map "칸=열"]... [--sheet 이름] [--pdf] [--report 보고서.csv] [--dry-run]');
+    const map = {};
+    for (const pair of opt.map ?? []) {
+      const at = pair.indexOf('=');
+      if (at < 1) throw new Error(`--map 은 "칸=열" 꼴이어야 합니다 (비워 두려면 "칸="): ${pair}`);
+      const field = pair.slice(0, at).trim();
+      if (Object.hasOwn(map, field)) throw new Error(`--map 에 같은 칸을 두 번 적었습니다: ${field}`);
+      map[field] = pair.slice(at + 1).trim();
+    }
+    const m = await import('./core/merge.mjs');
+    const report = opt.report ? m.checkReportPath(opt.report) : null;
+    const t = await import('./core/mergetext.mjs');
+    const { plan, lines } = await t.prepareMerge({
+      template: fileArg(template), roster: fileArg(roster), outDir: resolve(opt.out), name: opt.name, map, sheet: opt.sheet,
+      mapHelp: (field) => `--map "${field}=열 이름" 으로 열을 고르거나 --map "${field}=" 로 비워 두세요`,
+    });
+    for (const l of lines) print(l);
+    if (opt.dryRun) {
+      for (const it of plan.items) print(`  ${t.planItemText(it)}`);
+      print(`확인만 하고 만들지 않았습니다. --dry-run 을 빼면 만듭니다: ${t.planSummary(plan)}${opt.pdf ? ', PDF도 함께' : ''}`);
+      return;
+    }
+    if (report) mkdirSync(dirname(report), { recursive: true });
+    const r = await m.runMerge(plan, { pdf: !!opt.pdf, onProgress: ({ index, total, result }) => print(`[${index + 1}/${total}] ${t.resultText(plan, result)}`) });
+    print(`완료: ${t.summaryText(plan, r, opt.pdf)}`);
+    for (const n of t.commonNotes(r)) print(`참고: ${n}`);
+    if (r.summary.fail || (opt.pdf && r.results.some((x) => !x.pdf))) process.exitCode = 1;
+    if (report) print(`보고서: ${m.writeMergeReport(report, r.results)}`);
+  },
+
   async pii([input], opt) {
     need([input].filter(Boolean), 1, 'pii <파일> [--mask] [-o 출력] [--types 종류,...]');
     const m = await import('./core/pii.mjs');
@@ -669,6 +720,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (opt.help || cmd === '--help') { print(HELP); return 0; }
     const run = Object.hasOwn(COMMANDS, cmd) ? COMMANDS[cmd] : null;
     if (!run) throw new Error(`알 수 없는 명령: ${cmd} (도움말: office-kit help)`);
+    checkOptions(cmd, opt);
     await run(rest, opt);
     return 0;
   } catch (e) {

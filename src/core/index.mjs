@@ -349,6 +349,12 @@ export async function setCells(path, cells, { sheet, output, engine } = {}) {
   return { engine: 'file', updated, output };
 }
 
+/** 한글 → PDF, 늘 내장 엔진(rhwp)으로 → { engine, output, pages, note(안내) } */
+export async function convertHwpBuiltIn(path, output) {
+  const r = await hwpToPdf(path, output);
+  return { engine: 'rhwp', output: r.output, pages: r.pages, note: r.tracked ? `${HWP_PDF_NOTE} ${TRACKED_NOTE}.` : HWP_PDF_NOTE };
+}
+
 /**
  * 다른 형식으로 저장 (pdf 포함). hwp↔hwpx는 프로그램 없이도 된다.
  * 한글 → pdf: 한컴오피스 + 자동화 보안 모듈이 있으면 한컴으로(원본 그대로), 없으면 내장 엔진(rhwp, note에 안내)
@@ -379,10 +385,7 @@ export async function convertDocument(path, output) {
     carryZone(path, output);
     return { engine: 'rhwp', output };
   }
-  if (rhwpPdf) {
-    const r = await hwpToPdf(path, output);
-    return { engine: 'rhwp', output: r.output, pages: r.pages, note: r.tracked ? `${HWP_PDF_NOTE} ${TRACKED_NOTE}.` : HWP_PDF_NOTE };
-  }
+  if (rhwpPdf) return convertHwpBuiltIn(path, output);
   const apps = await probe();
   if (apps.error) throw new Error(`설치된 프로그램을 확인하지 못해 .${to}로 변환할 수 없습니다: ${apps.error}`);
   if (app === 'hwp' && apps.hancom && !apps.hancomSecurityModule) {

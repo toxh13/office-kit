@@ -5,10 +5,12 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import childProcess, { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { hidden, makeHwpx } from './helpers/hwpx.mjs';
-import { createDocument, readDocument, convertDocument } from '../src/core/index.mjs';
+import { createDocument, readDocument, convertDocument, probe } from '../src/core/index.mjs';
 import '../src/app/i18n/translate.js';
 import { readRoster, matchFields, planMerge, runMerge, mergeReportCsv, writeMergeReport, MERGE_MAX_ROWS } from '../src/core/merge.mjs';
 
@@ -281,6 +283,77 @@ describe('만들기', () => {
     rmSync(list);
     await assert.rejects(runMerge(p), code('NO_ROSTER'));
     assert.deepEqual(readdirSync(p.outDir), []);
+  });
+
+  test('계획은 칸과 열의 짝을 돌려준다', async () => {
+    const p = await plan('성 명,학번,반\n가,1,2\n', { map: { 학번: '' } });
+    assert.deepEqual(p.pairs, [['성명', '성 명'], ['학번', '']]);
+    assert.deepEqual((await plan('성명\n가\n')).pairs, [['성명', '성명'], ['학번', null]]);
+  });
+
+  test('한글 양식의 PDF는 내장 엔진으로만 만든다 (한컴·PowerShell을 띄우지 않는다)', async () => {
+    const real = childProcess.execFile;
+    const started = [];
+    let hancom = true;
+    // 한컴오피스와 자동화 연결이 있는 PC인 척한다. PowerShell(COM)은 띄우지 않고 요청만 적는다
+    childProcess.execFile = (file, args, opts, cb) => {
+      if (/rhwp/i.test(file)) { started.push('rhwp'); return real(file, args, opts, cb); }
+      const [reqPath, resPath] = args.slice(-2);
+      const { app, op } = JSON.parse(readFileSync(reqPath, 'utf8'));
+      started.push(`COM ${app} ${op ?? ''}`);
+      writeFileSync(resPath, JSON.stringify({ ok: true, hancom, hancomSecurityModule: hancom }));
+      setImmediate(cb, null, '', '');
+      return { kill() {} };
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.equal((await probe({ refresh: true })).hancom, true);
+      started.length = 0;
+      for (const ext of ['hwpx', 'hwp']) {
+        const template = join(dir(), `양식.${ext}`);
+        await createDocument(template, '성명: {{성명}}');
+        const p = await planMerge({ template, roster: await readRoster(csv('성명\n가\n')), outDir: dir() });
+        const { results } = await runMerge(p, { pdf: true });
+        assert.ok(started.every((x) => x === 'rhwp'), started.join());
+        assert.equal(readFileSync(results[0].pdf).subarray(0, 4).toString(), '%PDF');
+        assert.match(results[0].notes.join(), /내장 엔진/);
+      }
+      assert.equal(started.length, 2);
+    } finally {
+      hancom = false;
+      await probe({ refresh: true }); // 다음 시험이 한컴이 있다고 믿지 않게
+      childProcess.execFile = real;
+      syncBuiltinESMExports();
+    }
+  });
+
+  test('쓸 수 없는 폴더: 까닭이 분명하고 임시 파일 이름은 보이지 않는다', { skip: process.platform !== 'win32' && 'icacls' }, async () => {
+    for (const ext of ['hwpx', 'xlsx', 'docx']) {
+      const d = dir();
+      const template = join(d, `양식.${ext}`);
+      await createDocument(template, '성명: {{성명}}');
+      const outDir = dir();
+      const p = await planMerge({ template, roster: await readRoster(csv('성명\n가\n')), outDir });
+      execFileSync('icacls', [outDir, '/deny', '*S-1-1-0:(WD)'], { stdio: 'ignore' });
+      try {
+        const { results } = await runMerge(p);
+        assert.equal(results[0].status, 'fail');
+        assert.match(results[0].notes.join(), /^저장하지 못했어요 — .*쓰기 권한이 없어요$/, ext);
+      } finally { execFileSync('icacls', [outDir, '/remove:d', '*S-1-1-0'], { stdio: 'ignore' }); }
+    }
+  });
+
+  test('보고서: 숨은 스트림(이름 속 :)에는 쓰지 않는다', { skip: process.platform !== 'win32' && 'NTFS' }, () => {
+    const f = join(dir(), '양식.docx');
+    writeFileSync(f, 'x');
+    assert.throws(() => writeMergeReport(`${f}:x.csv`, []), code('BAD_REPORT'));
+    assert.ok(!existsSync(`${f}:x.csv`));
+  });
+
+  test('까닭에 임시 파일 이름이 들어 있으면 만들 파일 이름으로 바꾼다', async () => {
+    const p = await plan('성명,학번\n가,1\n', { name: '{{성명}}' });
+    const { results } = await runMerge(p, { pdf: true, convert: async (src, out) => { throw new Error(`‘${basename(out)}’ 파일을 만들지 못했습니다`); } });
+    assert.match(results[0].notes.join(), /‘가\.pdf’ 파일을/);
   });
 
   test('PDF: 문서 옆에 만들고, 있는 PDF는 덮지 않으며, 실패해도 문서는 남긴다', async () => {

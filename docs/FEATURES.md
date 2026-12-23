@@ -18,15 +18,19 @@ Word·PowerPoint·Excel·한글 각각의 고유 기능을 AI(MCP)와 명령줄�
 - [ ] `…_edit` 에 작업을 순서대로 모아 **한 번에** 보낸다
 - [ ] `office_page_image` 로 결과를 눈으로 본다 (PowerPoint는 쪽 번호 = 슬라이드 번호, 숨긴 슬라이드 포함)
 
-- MCP 도구는 모두 22개: 공통 14개 + 형식별 8개 (`src/mcp/server.mjs` + `src/mcp/tools/*.mjs`).
+- MCP 도구는 모두 23개: 공통 15개 + 형식별 8개 (`src/mcp/server.mjs` + `src/mcp/tools/*.mjs`).
   공통 중 `office_find_pii`·`office_mask_pii`(개인정보 찾기·가린 사본, `src/core/pii.mjs`)와
   `office_hwpx_batch`(한글 → HWPX 일괄 변환 + 확인, `src/core/batch.mjs`), `office_pdf_tools`(PDF 합치기·쪽 뽑기·쪽 지우기·돌리기,
+<<<<<<< HEAD
   `src/core/pdftools.mjs`)는 형식에 묶이지 않은 도구다.
   - 개인정보: Word·PowerPoint·Excel은 본문에 보이지 않는 곳(링크 주소, 지운 글, 메모와 쓴 사람, 머리글, 노트, 문서 속성, 차트·피벗에 저장된 값, 안에 든 문서)까지
     찾고 가린 뒤, 사본의 모든 부품을 다시 확인한다 (`src/core/ooxmlmask.mjs`). 시트 이름과 OLE 개체는 가리지 못하고, 남은 자리를 `값 (부품 이름)`으로 알린다.
     하이픈 없이 쓴 주민등록번호는 생년월일이 맞을 때만, 붙여 쓴 계좌번호는 바로 앞이나 표의 이름줄에 '계좌' 같은 말이 있을 때만 찾는다.
   - PDF: 쪽 지우기는 입력 칸·책갈피·제목을 남긴다 (화면 읽기용 태그와 쪽 이름표는 빠짐). 합치기·쪽 뽑기는 첫 파일의 제목만 잇고, 빠진 입력 칸·책갈피·첨부 파일을 '참고'로 알린다.
   - 비교(앱의 '바뀐 내용', `src/core/diff.mjs`): 엑셀은 수식과 값을 같이 보고, 머리글·각주·메모·노트는 따로 비교한다.
+=======
+  `src/core/pdftools.mjs`), `office_merge`(명단 한 줄마다 양식 한 장, `src/core/merge.mjs` — 맨 아래 '명단으로 여러 장 만들기')는 형식에 묶이지 않은 도구다.
+>>>>>>> feat/merge-cli
 - 명령줄: `office-kit inspect <파일>`, `office-kit edit <파일> <작업.json>` — 형식에 맞는 core 함수로 보낸다 (아래 '명령줄').
 - 앱 안 AI: 열린 문서 형식의 `…_inspect` → `…_edit` 를 먼저 쓰도록 안내받는다 (`src/app/ai.mjs` 지침).
 - 앱: 새 문서를 만들고, 한글 문서와 Word·Excel·PowerPoint 형식(docx·xlsx·pptx) 문서는 **직접 편집**(앱 안 편집 창)으로도 고친다 — 아래 '앱에서'.
@@ -475,3 +479,25 @@ office-kit help edit        # 형식별 작업 이름 목록 (help inspect도 �
 
 - COM 쪽 약속(점 소싱, 요청·결과 모양, 오류 코드, 원자적 편집, 시간 초과)은 [`ARCHITECTURE.md`](ARCHITECTURE.md).
 - COM 시험은 `OFFICEKIT_COM_TESTS=1`일 때만 돈다 (한컴 COM은 쓰지 않음).
+
+---
+
+## 명단으로 여러 장 만들기
+
+```
+office-kit merge <양식> <명단> --out <폴더> [--name "{{성명}}_신청서"] [--map "칸=열"]... [--sheet 이름] [--pdf] [--report 파일.csv] [--dry-run]
+```
+
+MCP: `office_merge { template, roster, outDir, name?, map?, sheet?, pdf?, report?, dry_run? }` — 뜻은 명령줄과 같다.
+
+- 명단(xlsx·xlsm·csv)의 첫 줄은 열 이름, 그 아래 한 줄마다 양식(hwp·hwpx·hwt·docx·pptx·xlsx) 한 장. 한 번에 1,000줄까지.
+- 칸과 열은 이름으로 짝짓는다 (띄어쓰기·대소문자 무시). 이름이 다르면 `--map "성명=이름"`, 비워 두려면 `--map "학번="` (MCP: `map: { "성명": "이름", "학번": "" }`).
+  짝이 없는 칸이 남으면 만들지 않고 칸 이름과 명단의 열을 알려 준다. 쓰지 않은 열은 알리기만 한다.
+- 숨겼거나 거른 줄은 빼고 몇 줄인지 알린다. 엔진이 채우지 못하는 자리(메모·차트 등)의 칸도 알린다.
+- 양식·명단과 이미 있는 파일(보고서 포함)은 덮어쓰지 않고 ` (2)`처럼 번호를 붙인다.
+- `--dry-run`(MCP `dry_run: true`): 짝과 파일 이름만 보여 주고 폴더도 만들지 않는다.
+- `--pdf`: 한글 양식은 한컴오피스가 있어도 늘 내장 엔진으로, 나머지는 설치된 Office로 만든다.
+- 요약에 실패한 줄, PDF를 못 만든 줄, 값이 빈 줄의 수를 적는다. 명령줄은 실패한 줄이나 못 만든 PDF가 있으면 종료 코드 1.
+  MCP는 한 장도 못 만들었을 때만 오류로 돌려주고, 줄 목록은 실패한 줄 → 알릴 것이 있는 줄 → 나머지 순서로 50줄까지만 적는다.
+- `--dry-run`·`--pdf`·`--name`·`--map`은 merge에서만 쓴다. 다른 명령에 쓰면 아무것도 하지 않고 오류로 끝난다.
+- MCP는 앱 안 AI 대화에서 읽기·저장 폴더 제한을 그대로 지킨다. 저장 경로를 모두 먼저 확인하고 하나라도 안 되면 시작하지 않는다.

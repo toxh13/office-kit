@@ -13,7 +13,7 @@ const CLI = join(ROOT, 'src', 'cli.mjs');
 // 서버가 등록하는 도구: 공통 office_* + 형식마다(src/mcp/tools/*.mjs) 살펴보기·편집 한 쌍.
 // 도구를 더하거나 빼면 여기도 고쳐야 한다 (빠지거나 늘어난 도구를 잡는다).
 const COMMON_TOOLS = ['office_status', 'office_info', 'office_read', 'office_fields', 'office_fill', 'office_replace',
-  'office_set_cells', 'office_convert', 'office_create', 'office_page_image', 'office_find_pii', 'office_mask_pii', 'office_hwpx_batch', 'office_pdf_tools'];
+  'office_set_cells', 'office_convert', 'office_create', 'office_page_image', 'office_find_pii', 'office_mask_pii', 'office_hwpx_batch', 'office_merge', 'office_pdf_tools'];
 const FORMATS = ['hwp', 'word', 'ppt', 'excel'];
 const TOOLS = [...COMMON_TOOLS, ...FORMATS.flatMap((f) => [`${f}_inspect`, `${f}_edit`])];
 const HANGUL = /[가-힣]/;
@@ -673,6 +673,144 @@ describe('앱 안 AI 대화: 읽기 재료(OFFICEKIT_READ_FILES)', () => {
       r = await run('office_hwpx_batch', { paths: [a] });
       assert.ok(!r.isError, textOf(r));
       assert.ok(existsSync(join(matDir, 'a.hwpx')));
+    });
+  });
+});
+
+describe('office_merge: 명단 한 줄마다 양식 한 장', () => {
+  const J = JSON.stringify;
+  const root = tmp.path('merge');
+  const p = (...n) => join(root, ...n);
+  const outside = tmp.path('merge-outside');
+  const limits = (extra = {}) => ({ OFFICEKIT_WRITE_ROOTS: J([root]), OFFICEKIT_READ_ROOTS: J([root]), OFFICEKIT_EDIT_FILES: '[]', ...extra });
+  async function limited(fn, extra) {
+    const { client: c } = await connect([SERVER], limits(extra));
+    try { return await fn((name, args) => c.callTool({ name, arguments: args }, undefined, { timeout: 60_000 })); } finally { await c.close(); }
+  }
+  const refused = (r, re) => { assert.equal(r.isError, true, textOf(r)); assert.match(textOf(r), re); };
+
+  before(async () => {
+    mkdirSync(root, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    for (const d of [root, outside]) {
+      await ok('office_create', { output: join(d, '양식.docx'), markdown: '성명: {{성명}}\n\n학번: {{학번}}' });
+      writeFileSync(join(d, '명단.csv'), '성명,학번,비고\n홍길동,0012,가\n김철수,,나\n', 'utf8');
+    }
+  });
+
+  test('dry_run: 짝과 파일 이름만 돌려주고 아무것도 만들지 않는다', async () => {
+    const t = await ok('office_merge', { template: p('양식.docx'), roster: p('명단.csv'), outDir: p('미리'), name: '{{성명}}', report: p('미리', '결과.csv'), dry_run: true });
+    assert.match(t, /성명 ← 성명/);
+    assert.match(t, /쓰지 않은 열: 비고/);
+    assert.match(t, /2번째 줄 → 홍길동\.docx/);
+    assert.match(t, /값이 빈 칸: 학번/);
+    assert.ok(!existsSync(p('미리')));
+  });
+
+  test('만들기와 보고서, 짝짓기·비워 두기', async () => {
+    const args = { template: p('양식.docx'), roster: p('명단.csv'), outDir: p('결과'), name: '{{성명}}', map: { 학번: '' }, report: p('결과', '보고.csv') };
+    let t = await ok('office_merge', args);
+    assert.match(t, /만듦 2, 실패 0/);
+    assert.match(t, /학번 ← \(비워 두기\)/);
+    assert.deepEqual(readdirSync(p('결과')).sort(), ['김철수.docx', '보고.csv', '홍길동.docx']);
+    assert.match(await ok('office_read', { path: p('결과', '홍길동.docx') }), /성명: 홍길동/);
+    t = await ok('office_merge', args);
+    assert.match(t, /홍길동 \(2\)\.docx/);
+    assert.match(t, /보고 \(2\)\.csv/);
+  });
+
+  test('짝이 없는 칸: 칸과 열 이름, map 쓰는 법을 알린다', async () => {
+    writeFileSync(p('이름.csv'), '이름,학번\n가,1\n', 'utf8');
+    const t = await fails('office_merge', { template: p('양식.docx'), roster: p('이름.csv'), outDir: p('짝') }, /짝이 없는 칸.*성명/);
+    assert.match(t, /명단의 열: 이름, 학번/);
+    assert.match(t, /map/);
+    await fails('office_merge', { template: p('양식.docx'), roster: p('이름.csv'), outDir: p('짝'), map: { 성명: '성함' } }, /성함.*명단의 열: 이름, 학번/);
+    assert.ok(!existsSync(p('짝')));
+  });
+
+  test('줄이 많으면 앞부분만 적고 몇 줄 줄였는지 알린다', async () => {
+    writeFileSync(p('많음.csv'), `성명,학번\n${Array.from({ length: 120 }, (_, i) => `사람${i},${i}`).join('\n')}\n`, 'utf8');
+    const t = await ok('office_merge', { template: p('양식.docx'), roster: p('많음.csv'), outDir: p('많음'), dry_run: true });
+    assert.match(t, /그 밖에 70줄/);
+    assert.ok(t.split('\n').length < 70, t);
+  });
+
+  test('알릴 것이 있는 줄은 50줄에 잘리지 않게 앞에 적고 몇 줄인지 센다', async () => {
+    writeFileSync(p('빈값.csv'), `성명,학번\n${Array.from({ length: 70 }, (_, i) => `사람${i},${[60, 65].includes(i) ? '' : i}`).join('\n')}\n`, 'utf8');
+    const args = { template: p('양식.docx'), roster: p('빈값.csv'), outDir: p('빈값'), name: '{{성명}}' };
+    for (const dry_run of [true, false]) {
+      const t = await ok('office_merge', { ...args, dry_run });
+      assert.match(t.split('\n')[0], /값이 빈 줄 2/);
+      const rows = t.split('\n').filter((l) => l.startsWith('- '));
+      assert.match(rows[0], /62번째 줄 → 사람60\.docx.*값이 빈 칸: 학번/);
+      assert.match(rows[1], /67번째 줄/);
+      assert.match(rows[2], / 2번째 줄/);
+      assert.match(t, /그 밖에 20줄/);
+    }
+  });
+
+  test('못 만든 PDF도 앞에 적고 센다', async () => {
+    await ok('office_create', { output: p('한글.hwpx'), markdown: '성명: {{성명}}' });
+    await limited(async (run) => {
+      const t = textOf(await run('office_merge', { template: p('한글.hwpx'), roster: p('명단.csv'), outDir: p('피디'), pdf: true }));
+      assert.match(t.split('\n')[0], /만듦 2, 실패 0, PDF 0, PDF를 못 만든 줄 2/);
+      assert.match(t, /PDF를 만들지 못했어요/);
+    }, { OFFICEKIT_RHWP_CLI: p('없음.exe'), OFFICEKIT_POWERSHELL: p('없음.exe') });
+  });
+
+  test('숨은 스트림(이름 속 :)에는 쓰지 않는다', async () => {
+    const before = readFileSync(p('양식.docx'));
+    const stream = `${p('양식.docx')}:x.csv`;
+    await fails('office_merge', { template: p('양식.docx'), roster: p('명단.csv'), outDir: p('스트림'), report: stream }, /콜론|':'/);
+    await fails('office_create', { output: `${p('양식.docx')}:x.docx`, markdown: 'x' }, /콜론|':'/);
+    assert.ok(!existsSync(stream) && !existsSync(p('스트림')));
+    assert.deepEqual(readFileSync(p('양식.docx')), before);
+  });
+
+  test('제한 모드: 저장 폴더 거절은 밖에 무엇이 있는지 드러내지 않는다', async () => {
+    writeFileSync(join(outside, '있음'), 'x');
+    await limited(async (run) => {
+      const say = async (name) => textOf(await run('office_merge', { template: p('양식.docx'), roster: p('명단.csv'), outDir: join(outside, name) })).replaceAll(name, '');
+      assert.equal(await say('있음'), await say('없음'));
+      assert.match(await say('있음'), /폴더 안에만 저장/);
+    });
+  });
+
+  test('제한 모드: 허용 폴더 밖의 양식·명단·저장 폴더·보고서는 거절하고 아무것도 만들지 않는다', async () => {
+    await limited(async (run) => {
+      const base = { template: p('양식.docx'), roster: p('명단.csv'), outDir: p('제한') };
+      for (const dry_run of [true, false]) {
+        refused(await run('office_merge', { ...base, dry_run, template: join(outside, '양식.docx') }), /폴더 안의 파일만 읽을 수 있습니다/);
+        refused(await run('office_merge', { ...base, dry_run, roster: join(outside, '명단.csv') }), /폴더 안의 파일만 읽을 수 있습니다/);
+        refused(await run('office_merge', { ...base, dry_run, outDir: join(outside, '결과') }), /폴더 안에만 저장/);
+        refused(await run('office_merge', { ...base, dry_run, outDir: '\\\\host\\share' }), /네트워크 경로/);
+        refused(await run('office_merge', { ...base, dry_run, report: join(outside, '결과.csv') }), /폴더 안에만 저장/);
+        refused(await run('office_merge', { ...base, dry_run, report: p('결과.exe') }), /저장할 수 없습니다/);
+      }
+      assert.ok(!existsSync(p('제한')) && !existsSync(join(outside, '결과')));
+    });
+  });
+
+  test('제한 모드: 만든 파일은 다시 고칠 수 있고, 있던 파일은 그대로다', async () => {
+    mkdirSync(p('대화'));
+    for (const f of ['홍길동.docx', '보고.csv']) writeFileSync(p('대화', f), '사용자 파일', 'utf8');
+    await limited(async (run) => {
+      let r = await run('office_merge', { template: p('양식.docx'), roster: p('명단.csv'), outDir: p('대화'), name: '{{성명}}', report: p('대화', '보고.csv') });
+      assert.ok(!r.isError, textOf(r));
+      r = await run('office_replace', { path: p('대화', '홍길동 (2).docx'), replacements: [{ find: '홍길동', replace: '홍길순' }], engine: 'file' });
+      assert.ok(!r.isError, `이번에 만든 파일: ${textOf(r)}`);
+      r = await run('office_create', { output: p('대화', '홍길동.docx'), markdown: 'x', overwrite: true });
+      refused(r, /이번에 새로 만든 파일만/);
+    });
+    for (const f of ['홍길동.docx', '보고.csv']) assert.equal(readFileSync(p('대화', f), 'utf8'), '사용자 파일');
+  });
+
+  test('제한 모드: 인터넷에서 받은 양식은 Office로 PDF를 만들지 않는다', { skip: process.platform !== 'win32' && 'Zone.Identifier' }, async () => {
+    copyFileSync(p('양식.docx'), p('받은.docx'));
+    writeFileSync(`${p('받은.docx')}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n', 'utf8');
+    await limited(async (run) => {
+      refused(await run('office_merge', { template: p('받은.docx'), roster: p('명단.csv'), outDir: p('받은'), pdf: true }), /인터넷에서 받은 문서/);
+      assert.ok(!existsSync(p('받은')));
     });
   });
 });
