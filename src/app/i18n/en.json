@@ -1047,7 +1047,7 @@
  "이 양식에는 채울 칸이 없어요. 값이 들어갈 자리에 {0}처럼 적거나 한글 누름틀을 넣어 주세요": "This form has no fields to fill. Write something like {0} where a value should go, or add a click-here field in Hangul",
  "이 엑셀 파일은 행·셀 번호가 빠져 있어 프로그램 없이 셀을 쓸 수 없습니다 (Excel이 있으면 engine \"app\")": "This Excel file lacks row and cell numbers, so cells can't be written without the app (use engine \"app\" if Excel is installed)",
  "이 연결은 아직 지원하지 않습니다": "This connection isn't supported yet",
- "이 자리의 칸은 채우지 못해서 만든 문서에 그대로 남아요. 본문이나 표 안의 다른 문단으로 옮기면 채울 수 있어요.": "Fields in these places cannot be filled and stay as they are in the created documents. Moved to another paragraph in the body or in a table, they can be filled.",
+ "이 자리의 칸은 채우지 못해서 만든 문서에 그대로 남아요. 양식에서 칸을 지우고 본문이나 표 안의 빈 문단에 하나씩 새로 만들면 채울 수 있어요.": "Fields in these places cannot be filled and stay as they are in the created documents. To fill them, delete each one in the form and add it again in an empty paragraph of its own in the body or a table.",
  "이 주소로 메일을 쓸까요?": "Write an email to this address?",
  "이 주소를 기본 브라우저로 열까요?": "Open this address in the default browser?",
  "이 창의 편집기는 Ascensio System SIA가 만든 {0}를 바탕으로 합니다. 원 개발사는 ONLYOFFICE(Ascensio System SIA, https://www.onlyoffice.com)입니다.": "The editor in this window is based on {0} by Ascensio System SIA. The original developer is ONLYOFFICE (Ascensio System SIA, https://www.onlyoffice.com).",
