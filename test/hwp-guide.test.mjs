@@ -111,7 +111,13 @@ test('hwp로 옮기며 빠지거나 밀리는 것은 알리고, 그대로인 문
   // 엔진은 글을 고친 .hwp의 메모도 쓰지 못한다
   const src = await make('hwp', memo('적어 둔 말', '참고') + t(' 성명: ') + field('A', ''));
   const [got, r] = await fill(src, { A: '김철수' });
-  assert.deepEqual([got, r.refused ?? []], [['[참고] 성명: [A김철수]'], []]); assert.match(r.note, /^메모 1개는/);
+  assert.deepEqual([got, r.refused ?? []], [['[참고] 성명: [A김철수]'], []]); assert.match(r.note, /^메모는 옮기지 못해/);
+  // .hwp의 메모는 .hwpx로 옮겨도 비므로, 그렇게 하라고 권하지 않고 옮길 때도 알린다
+  assert.doesNotMatch(r.note, /hwpx로 저장/); assert.match(r.note, /한글에서 직접/);
+  const kept = await make('hwp', memo('적어 둔 말', '참고') + t(' 끝')); const h = Hwp.open(kept);
+  try { assert.match(h.lossNote('x.hwpx'), /^메모는 .*한글에서 직접/); assert.equal(h.lossNote('x.hwp'), ''); assert.equal(h.lossNote('x.pdf'), ''); } finally { h.close(); }
+  const x = Hwp.open(await make('hwpx', memo('적어 둔 말', '참고') + t(' 끝')));
+  try { assert.equal(x.lossNote('y.hwpx'), ''); assert.match(x.lossNote('y.hwp'), /hwpx로 저장/); } finally { x.close(); }
 });
 
 test('그대로 둔 문단에서 찾은 글이 겹치면 한 번만 센다', async () => {

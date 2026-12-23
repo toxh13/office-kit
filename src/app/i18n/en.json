@@ -507,6 +507,7 @@
  "멈췄어요. {0}장 가운데 {1}장을 만들었어요": "Stopped. Created {1} of {0} documents",
  "메모": "Notes",
  "메모 {0}개는 .hwp로 옮기지 못해 빠졌습니다 — 메모가 필요하면 .hwpx로 저장하세요": "{0} memos could not be carried over to .hwp and were dropped. Save as .hwpx to keep them.",
+ "메모는 옮기지 못해 내용이 빠졌습니다 — 메모가 필요하면 한글에서 직접 고치거나 변환하세요": "Memos could not be carried over and lost their contents — if you need them, edit or convert the document in Hancom Hangul itself",
  "메시지가 너무 깁니다 (2만 자 이하)": "Message is too long (20,000 characters max)",
  "명단": "List",
  "명단 · 연락처": "Roster · contacts",

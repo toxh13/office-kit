@@ -1821,11 +1821,16 @@ export class Hwp {
     throw new Error(`지원하지 않는 형식: ${format}`);
   }
 
-  /** out에 저장하면 빠지거나 밀리는 것 안내 ('' = 없음): 엔진은 메모를 .hwp에 쓰지 못한다 */
+  /** out에 저장하면 빠지거나 밀리는 것 안내 ('' = 없음): 엔진은 메모를 .hwp에 쓰지 못하고, .hwp에서 읽은 메모는 .hwpx에도 쓰지 못한다 */
   lossNote(out) {
-    if (extname(out).toLowerCase() !== '.hwp' || !(this._isHwpx || this.dirty)) return '';
-    const notes = []; const n = this._memosLost ?? this.aside().filter((a) => a.where === '메모').length;
-    if (n) notes.push(`메모 ${n}개는 .hwp로 옮기지 못해 빠졌습니다 — 메모가 필요하면 .hwpx로 저장하세요`);
+    const to = extname(out).toLowerCase();
+    if (this._isHwpx ? to !== '.hwp' : to !== '.hwpx' && !(to === '.hwp' && this.dirty)) return '';
+    const notes = [];
+    // .hwp의 메모는 문단만 알 수 있어 몇 개인지는 말하지 않는다
+    const inHwp = () => { try { return this._memory().filter((q) => q.key.includes('memo')).length; } catch { return 0; } }; // 안내를 못 만든다고 저장을 막지는 않는다
+    const n = this._isHwpx ? this.aside().filter((a) => a.where === '메모').length : this._memosLost ?? inHwp();
+    if (n) notes.push(this._isHwpx ? `메모 ${n}개는 .hwp로 옮기지 못해 빠졌습니다 — 메모가 필요하면 .hwpx로 저장하세요`
+      : '메모는 옮기지 못해 내용이 빠졌습니다 — 메모가 필요하면 한글에서 직접 고치거나 변환하세요');
     if (this._isHwpx) {
       // 엔진이 HWPX를 읽으며 이미 밀어 놓은 것 (형광펜·숨은 설명 뒤의 누름틀, 각주 바로 뒤의 번호)
       const now = this._memory(); const memos = new Set(now.flatMap((q) => q.toks.filter((t) => t.type === 'MEMO').map((t) => t.no)));

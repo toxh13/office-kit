@@ -355,5 +355,6 @@
  "{0} (겹친 다른 누름틀의 값으로 바뀜)": "{0} (replaced by the value of another field that overlaps it)",
  "문단 {0}개는 .hwp로 옮기며 누름틀·번호·그림의 자리가 밀렸습니다 — 자리가 중요하면 .hwpx로 저장하세요": "In {0} paragraph(s), form fields, numbers or pictures moved when saving as .hwp — save as .hwpx if their positions matter",
  "{0} (고치면 같은 문단의 자동 번호가 밀려남)": "{0} (changing it would move the automatic number in the same paragraph)",
- "{0} (고치면 같은 문단의 그림·표·각주가 밀려남)": "{0} (changing it would move a picture, table or footnote in the same paragraph)"
+ "{0} (고치면 같은 문단의 그림·표·각주가 밀려남)": "{0} (changing it would move a picture, table or footnote in the same paragraph)",
+ "메모는 옮기지 못해 내용이 빠졌습니다 — 메모가 필요하면 한글에서 직접 고치거나 변환하세요": "Memos could not be carried over and lost their contents — if you need them, edit or convert the document in Hancom Hangul itself"
 }
