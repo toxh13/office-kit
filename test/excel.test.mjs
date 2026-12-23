@@ -819,6 +819,33 @@ describe('파일 엔진: csv (값만)', () => {
     assert.equal(readFileSync(src, 'utf8'), '이름,점수,코드\n김철수,90,0123\n이영희,100,1/2\n');
   });
 
+  test('UTF-16 csv는 UTF-16으로, 인코딩을 알 수 없는 csv는 고치지 않음 (글자가 깨지지 않게)', async () => {
+    const src = tmp.path('u16.csv');
+    const text = '이름\t점수\r\n김철수\t90\r\n';
+    const cell = [{ op: 'set_cells', cells: { B2: 95 } }];
+    for (const [bytes, back] of [
+      [Buffer.from(`\ufeff${text}`, 'utf16le'), (b) => b.toString('utf16le')],
+      [Buffer.from(`\ufeff${text}`, 'utf16le').swap16(), (b) => Buffer.from(b).swap16().toString('utf16le')],
+      [Buffer.from(text, 'utf16le'), (b) => b.toString('utf16le')],
+    ]) {
+      writeFileSync(src, bytes);
+      await excelEdit(src, cell, { engine: 'file' });
+      assert.equal(back(readFileSync(src)), '\ufeff이름\t점수\r\n김철수\t95\r\n');
+    }
+    const latin = Buffer.from('Name,Stadt\r\nJos\xe9,M\xfcnchen\r\n', 'latin1');
+    writeFileSync(src, latin);
+    assert.equal((await excelInspect(src)).sheets[0].rows, 2);
+    await assert.rejects(excelEdit(src, cell, { engine: 'file' }), /글자 인코딩을 알 수 없어 고치지 않습니다/);
+    assert.ok(latin.equals(readFileSync(src)));
+  });
+
+  test('구분자는 따옴표 밖에서 센다', async () => {
+    const src = tmp.path('semi.csv');
+    writeFileSync(src, '"서울, 강남";점수\n"부산, 해운대";90\n');
+    await excelEdit(src, [{ op: 'set_cells', cells: { B2: 95 } }], { engine: 'file' });
+    assert.equal(readFileSync(src, 'utf8'), '서울, 강남;점수\n부산, 해운대;95\n');
+  });
+
   test('서식·수식·시트 작업은 csv로 저장할 수 없음', async () => {
     const src = tmp.path('b.csv');
     writeFileSync(src, 'a,b\n1,2\n');

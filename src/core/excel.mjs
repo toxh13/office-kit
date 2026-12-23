@@ -8,6 +8,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { comCall, comAvailableFor, probe } from './com.mjs';
+import { decodeBytes, encodeBytes, guessSeparator } from './csvtext.mjs';
 import { parseCsv } from './officefile.mjs';
 import { assertTrustedForApp, isFromInternet } from './index.mjs';
 import {
@@ -2574,9 +2575,8 @@ async function fileEdit(path, ops, output) {
 // ── csv (파일 엔진: 값만) ─────────────────────────────────
 
 function readCsvFile(path) {
-  const { text, encoding } = decodeCsv(readFileSync(path));
-  const first = text.slice(0, text.search(/\r?\n|$/));
-  const sep = first.includes(',') ? ',' : first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
+  const { text, encoding } = decodeBytes(readFileSync(path));
+  const sep = guessSeparator(text);
   const eol = /\r\n/.test(text) ? '\r\n' : '\n';
   const trailing = /\r?\n$/.test(text);
   return { rows: parseCsv(text, sep), sep, eol, trailing, encoding };
@@ -2587,8 +2587,14 @@ function csvCell(v, sep) {
   return s.includes(sep) || /["\r\n]/.test(s) || /^\s|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+// 어림으로 읽은 글자를 다시 쓰면 원래 글자를 잃는다
+function knownEncoding(path, encoding) {
+  if (encoding === 'unknown') throw new Error(`csv의 글자 인코딩을 알 수 없어 고치지 않습니다: ${basename(path)} — UTF-8(BOM)로 다시 저장한 뒤 하세요`);
+}
+
 function csvEdit(path, ops, output) {
   const f = readCsvFile(path);
+  knownEncoding(path, f.encoding);
   let rows = f.rows.map((r) => [...r]);
   const set = (r, c, v) => { while (rows.length < r) rows.push([]); const row = rows[r - 1]; while (row.length < c) row.push(''); row[c - 1] = v; };
   const asText = (v, where) => {
@@ -2636,8 +2642,7 @@ function csvEdit(path, ops, output) {
   while (rows.length && rows[rows.length - 1].every((x) => x === '')) rows.pop();
   const nc = rows.reduce((n, r) => Math.max(n, r.length), 0);
   const text = rows.map((r) => { const x = [...r]; while (x.length < nc) x.push(''); return x.map((v) => csvCell(v, f.sep)).join(f.sep); }).join(f.eol) + (f.trailing ? f.eol : '');
-  const bom = f.encoding !== 'utf8';
-  atomicWrite(output, Buffer.concat([bom ? Buffer.from([0xef, 0xbb, 0xbf]) : Buffer.alloc(0), Buffer.from(text, 'utf8')]));
+  atomicWrite(output, encodeBytes(text, f.encoding));
   return { details, note: f.encoding === 'cp949' ? 'CP949(EUC-KR) csv를 UTF-8(BOM)로 저장했습니다' : null };
 }
 
@@ -2695,12 +2700,6 @@ async function appInspect(path) {
 }
 
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
-// csv 인코딩: 'utf8bom' | 'utf8' | 'cp949' 와 글
-function decodeCsv(buf) {
-  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return { text: buf.subarray(3).toString('utf8'), encoding: 'utf8bom' };
-  try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(buf), encoding: 'utf8' }; }
-  catch { return { text: new TextDecoder('euc-kr').decode(buf), encoding: 'cp949' }; }
-}
 
 async function appEdit(path, ops, output, { csvSheets = null } = {}) {
   const ext = extOf(path);
@@ -2712,8 +2711,9 @@ async function appEdit(path, ops, output, { csvSheets = null } = {}) {
     // BOM 없는 csv는 Excel이 ANSI(CP949)로 읽어 글자가 깨진다 → UTF-8(BOM) 사본을 같은 이름(=시트 이름)으로 만들어 연다
     let src = path; let encoding = null; let lf = false;
     if (ext === 'csv') {
-      const dec = decodeCsv(readFileSync(path));
+      const dec = decodeBytes(readFileSync(path));
       encoding = dec.encoding;
+      knownEncoding(path, encoding);
       lf = /\n/.test(dec.text) && !/\r\n/.test(dec.text);
       if (encoding !== 'utf8bom') {
         src = join(workDir(), basename(path));
@@ -2754,6 +2754,7 @@ async function appEdit(path, ops, output, { csvSheets = null } = {}) {
       if (encoding === 'cp949') notes.push('CP949(EUC-KR) csv를 UTF-8(BOM)로 저장했습니다');
       // 줄바꿈도 원래대로 (Excel은 CRLF로 쓴다)
       if (lf) buf = Buffer.from(buf.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+      if (encoding?.startsWith('utf16')) buf = encodeBytes(decodeBytes(buf).text, encoding);
       atomicWrite(output, buf);
     }
     return { details: list(res.results), notes };
