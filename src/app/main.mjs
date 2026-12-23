@@ -12,7 +12,7 @@ import { createBackups, createPreviewCache, createPreviewFiles, createSettings, 
 import { createSessionKeeper, promoteCrashed, restorePlan } from './tab-session.mjs';
 import { createTabWindow, PANEL_MAX, PANEL_MIN, reloadBudget, TABSTRIP_H } from './tab-window.mjs';
 import { createTabList, docKey, formatOfTab, tabCommandOf } from './tabs.mjs';
-import { createUpdater, runInstaller } from './updater.mjs';
+import { createUpdater, newerThan, runInstaller } from './updater.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(here, '../..');
@@ -2459,6 +2459,8 @@ async function start() {
   const upd = { phase: null, release: null, file: null, percent: 0, abort: null, checking: null, asking: false };
   // 끝내기가 다 끝나면 띄울 설치 파일 { release, file }. 끝내기를 취소하면 비운다
   let installPending = null;
+  // 끝내기가 다 끝나면 다시 켤 인수 { args } (app:relaunch). 끝내기를 취소하면 비운다
+  let relaunchPending = null;
   const canUpdate = () => app.isPackaged && !SMOKE;
   const updateBusy = () => ['downloading', 'ready', 'installing'].includes(upd.phase);
   const updateState = () => (upd.phase
@@ -2469,17 +2471,27 @@ async function start() {
     for (const tw of tabWindows.values()) sendTo(tw.home?.webContents, 'update:state', updateState());
   }
 
-  /** 릴리스 확인 (저절로·지금 확인이 겹치면 한 번만). 실패해도 확인한 때를 적어 하루 한 번을 지킨다 */
+  /** 확인 기록 적기 (못 적어도 확인은 계속) */
+  function noteUpdate(patch) {
+    try { settings.set({ update: { ...settings.get('update'), ...patch } }); } catch (err) { console.error('[update] 확인 기록 적기 실패:', err?.message ?? err); }
+  }
+
+  /**
+   * 릴리스 확인 (저절로·지금 확인이 겹치면 한 번만). 끝까지 확인했을 때만 확인한 때와 찾은 버전을 적는다:
+   * 실패는 하루 한 번으로 세지 않고, 찾은 버전은 다시 켰을 때 새로 확인하게 한다 (바뀐 내용·주소·해시는 적어 두지 않는다)
+   */
   function checkRelease() {
-    return (upd.checking ??= (async () => {
-      try { settings.set({ update: { ...settings.get('update'), lastCheck: updateDeps.now() } }); } catch (err) { console.error('[update] 확인한 때 적기 실패:', err?.message ?? err); }
-      return updater.check();
-    })().finally(() => { upd.checking = null; }));
+    return (upd.checking ??= updater.check().then((r) => {
+      noteUpdate({ lastCheck: updateDeps.now(), found: r?.version ?? '' });
+      return r;
+    }).finally(() => { upd.checking = null; }));
   }
 
   /** 저절로 확인: 실패는 조용히, 건너뛴 버전은 알리지 않는다 */
   async function autoCheckUpdate() {
-    if (!canUpdate() || updateBusy() || !updater.due(settings.get('update'))) return;
+    const u = settings.get('update');
+    // 이미 띠로 알리고 있으면 찾아 둔 버전 때문에 또 확인하지 않는다 (하루 한 번만)
+    if (!canUpdate() || updateBusy() || !updater.due(upd.phase ? { ...u, found: '' } : u)) return;
     try {
       const r = await checkRelease();
       if (r && r.version !== settings.get('update').skip && !updateBusy()) setUpdate({ phase: 'available', release: r });
@@ -2499,7 +2511,7 @@ async function start() {
 
   async function downloadUpdate() {
     if (upd.phase === 'ready') return { version: upd.release.version };
-    if (upd.phase === 'downloading') throw fail('이미 내려받는 중이에요');
+    if (upd.phase === 'downloading') return { already: true }; // 빠르게 두 번 누름·다른 창
     if (upd.phase !== 'available') throw fail('받을 새 버전이 없어요');
     const { release } = upd;
     const abort = new AbortController();
@@ -2523,7 +2535,9 @@ async function start() {
 
   /** 설치: 묻고 → 파일을 다시 확인하고 → 평소처럼 끝낸다. 설치 프로그램은 끝내기가 다 끝난 뒤에 띄운다 (startInstaller) */
   async function installUpdate(hub) {
-    if (upd.phase !== 'ready' || upd.asking) throw fail('설치할 파일을 먼저 받아 주세요');
+    // 다른 창에서 이미 묻고 있거나 설치하려고 끝내는 중
+    if (upd.asking || upd.phase === 'installing') return { canceled: true };
+    if (upd.phase !== 'ready') throw fail('설치할 파일을 먼저 받아 주세요');
     upd.asking = true;
     try {
       // 설치 프로그램은 설치 폴더에서 도는 프로그램을 모두 닫는다: 이 앱과, 같은 exe를 Node로 띄운 MCP 서버(Claude·Codex 연결)
@@ -2540,8 +2554,6 @@ async function start() {
       installPending = { release: upd.release, file: upd.file };
       setUpdate({ phase: 'installing' });
     } finally { upd.asking = false; }
-    // 새 버전은 평소 시작(지난 세션 복원)이므로 탐색기 시작 세션이어도 지금 탭들을 남긴다 (app:relaunch와 같게)
-    sessionCall('asNormal');
     app.quit();
     return { quitting: true };
   }
@@ -2835,9 +2847,7 @@ async function start() {
   handle('app:relaunch', () => {
     if (SMOKE) return null;
     const args = process.argv.slice(1).filter((a) => { try { return !(isAbsolute(a) && statSync(a).isFile()); } catch { return true; } });
-    // 다시 시작은 평소 시작(지난 세션 복원)이므로, 탐색기 시작 세션이어도 끝낼 때 지금 탭들을 지난 세션으로 남긴다 (RT3)
-    sessionCall('asNormal');
-    app.relaunch({ args });
+    relaunchPending = { args };
     app.quit();
     return null;
   });
@@ -3427,6 +3437,7 @@ async function start() {
   // 끝내기(메뉴·window-all-closed 등): 끝내기를 막고 창마다 차례로 묻는다. 다 닫히면 다시 app.quit() (그때는 막지 않는다)
   let quitBusy = false;
   let updateTimer = null;
+  const quitCanceled = () => { relaunchPending = null; cancelInstall(); cancelQuit(); };
   app.on('before-quit', (e) => {
     // 차례 확인 중에 다시 끝내기(마지막 창이 닫혀 window-all-closed 등) → 확인이 끝날 때까지 막는다
     if (quitBusy) { e?.preventDefault?.(); return; }
@@ -3438,13 +3449,18 @@ async function start() {
     quitBusy = true;
     quitInOrder().then(
       (ok) => {
+        // 설치·다시 시작 뒤에는 평소 시작(지난 세션 복원)이므로, 탐색기 시작 세션이어도 지금 탭들을 지난 세션으로 남긴다 (RT3).
+        // 끝내기가 정해진 뒤에만: 취소할 수 있을 때 적으면 지난 탭들을 잃는다
+        if (ok && (installPending || relaunchPending)) { sessionCall('asNormal'); sessionCall('finalize'); }
         // 새 버전 설치: 다 닫힌 뒤에만 설치 프로그램을 띄우고 끝낸다 (띄우는 동안 온 끝내기는 quitBusy가 막는다)
         if (ok && installPending) return startInstaller().finally(() => { quitBusy = false; app.quit(); });
         quitBusy = false;
-        if (ok) app.quit(); else { cancelInstall(); cancelQuit(); }
+        if (!ok) { quitCanceled(); return undefined; }
+        if (relaunchPending) app.relaunch(relaunchPending);
+        app.quit();
         return undefined;
       },
-      (err) => { quitBusy = false; console.error('[quit] 끝내기 차례 확인 실패:', err); cancelInstall(); cancelQuit(); },
+      (err) => { quitBusy = false; console.error('[quit] 끝내기 차례 확인 실패:', err); quitCanceled(); },
     );
   });
 
@@ -3507,6 +3523,9 @@ async function start() {
   // 새 버전이 막 켜졌으면 설치 프로그램이 아직 제 파일을 쥐고 있어 못 지우므로 첫 확인 때 한 번 더 지운다
   if (!SMOKE) {
     updater.clean();
+    // 찾아 둔 버전을 이미 설치했으면 잊는다
+    const { found } = settings.get('update');
+    if (canUpdate() && found && !newerThan(found, app.getVersion())) noteUpdate({ found: '' });
     updateTimer = setTimeout(() => {
       if (!updateBusy()) updater.clean();
       void autoCheckUpdate();

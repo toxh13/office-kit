@@ -298,12 +298,14 @@ createUpdater({ version, dir, fetch, now })           // dir = userData/updates
 runInstaller(file, { spawn })                         // --updated /S --force-run, 앱과 떨어뜨려
 ```
 - 확인: `api.github.com/repos/toxh13/office-kit/releases/latest`만 (Node의 `fetch` — Chromium 이름 막기와 상관없음). 버전·문서·사용 정보는 보내지 않는다.
-  시작 10초 뒤와 그 뒤 한 시간마다 때를 보고 **24시간에 한 번만** 확인한다 (실패도 한 번으로 센다). 설정 `update: { auto, lastCheck, skip }`. 개발 실행·확인용 캡처는 확인하지 않는다.
+  시작 10초 뒤와 그 뒤 한 시간마다 때를 보고 **24시간에 한 번만** 확인한다. 실패는 세지 않고 다음에 살펴볼 때(한 시간 뒤) 다시 한다. 개발 실행·확인용 캡처는 확인하지 않는다.
+  설정 `update: { auto, lastCheck, skip, found }` (화면에는 `auto`만). `found` = 찾아 둔 새 버전 글자: 다시 켰을 때 아직 새것이고 건너뛰지 않았으면 24시간 안이어도 **새로 확인해** 띠를 띄운다.
+  바뀐 내용·주소·해시는 적어 두지 않는다. 이제 새것이 아니면 비운다.
 - 받기: 이름·주소가 정확히 이 저장소 릴리스의 `OfficeKit-Setup-<버전>.exe`이고 `sha256:` digest가 있어야 한다 (아니면 `BAD_RELEASE`). 넘어가는 주소는 https의
   `github.com`·`*.githubusercontent.com`만. `.part`로 흘려 쓰며 크기·해시를 재고 맞을 때만 이름을 바꾼다 (아니면 지우고 `BAD_FILE`).
 - 채널: `update:check`·`update:download`·`update:cancel`·`update:install`·`update:skip`, 상태는 `update:state`(홈 탭에만)와 `app:init`의 `update`.
 - 설치 차례: 확인 창 → 파일 다시 확인 → `app.quit()` → `quitInOrder`(AI 확인·저장 확인·세션 확정·창 닫기)가 끝나면 `startInstaller`가 **한 번 더 확인하고** 띄운 뒤 끝낸다.
-  끝내기를 취소하면 설치도 취소한다. 못 띄우면 파일 자리를 알린다. 받은 파일은 다음 시작 때 지운다.
+  끝내기를 취소하면 설치도 취소한다. 탐색기 시작 세션을 평소 세션으로 바꿔 지난 세션을 덮는 일(`asNormal` → 다시 확정)은 끝내기가 정해진 뒤, 설치·다시 시작(`app:relaunch`) 직전에만 한다. 못 띄우면 파일 자리를 알린다. 받은 파일은 다음 시작 때 지운다.
 - NSIS(electron-builder)는 설치 폴더에서 도는 프로세스를 **모두 강제로** 끝낸다 (이 앱, 같은 exe를 Node로 띄운 MCP 서버, rhwp.exe) → 확인 창에 적어 둔다.
 
 ### 화면 언어 (src/app/i18n)

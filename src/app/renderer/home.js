@@ -128,7 +128,8 @@
   async function actUpdateGet() {
     try {
       const r = await call(K.update.download());
-      if (!r?.canceled) await call(K.update.install());
+      // 버전이 없으면 취소했거나 이미 받는 중 (빠르게 두 번 누름)
+      if (r?.version) await call(K.update.install());
     } catch (err) { showError(err); }
   }
 

@@ -173,9 +173,11 @@ export function createUpdater({ version, dir, fetch, now = Date.now }) {
           await new Promise((r) => setTimeout(r, 100 * (i + 1)));
         }
       }
+      signal?.throwIfAborted();
       return file;
     } catch (err) {
-      await rm(part, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+      // 이름을 바꾸는 사이에 취소했으면 다 받은 파일도 지운다
+      for (const p of signal?.aborted ? [part, file] : [part]) await rm(p, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
       if (signal?.aborted) throw fault('CANCELED', '내려받기를 취소했어요');
       throw err?.code === 'BAD_FILE' ? err : downloadFailed(err);
     }
@@ -186,10 +188,13 @@ export function createUpdater({ version, dir, fetch, now = Date.now }) {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* 다음에 지운다 */ }
   }
 
-  /** 지금 저절로 확인할 때인가 (설정 update). 마지막 확인이 앞날이면(시계를 되돌림) 확인한다 */
-  function due({ auto, lastCheck }) {
+  /**
+   * 지금 저절로 확인할 때인가 (설정 update). 마지막 확인이 앞날이면(시계를 되돌림) 확인한다.
+   * 찾아 둔 새 버전(found)이 있으면 24시간 안이어도 확인한다: 버전 글자만 적어 두므로 띠에 보일 것은 새로 받아야 한다
+   */
+  function due({ auto, lastCheck, found, skip }) {
     const past = now() - lastCheck;
-    return auto === true && (past < 0 || past >= CHECK_EVERY_MS);
+    return auto === true && (past < 0 || past >= CHECK_EVERY_MS || (newerThan(found, version) && found !== skip));
   }
 
   return { check, download, recheck, clean, due };

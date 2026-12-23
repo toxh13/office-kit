@@ -178,6 +178,17 @@ test('download: 취소하면 CANCELED, 연결이 끊기면 DOWNLOAD_FAILED, 둘 
   assert.deepEqual(files(dir), []);
 });
 
+test('download: 다 받아 이름을 바꾸는 사이에 취소해도 CANCELED, 파일이 남지 않는다', async (t) => {
+  const dir = tempDir(t);
+  const up = make(dir, fakeFetch());
+  const r = await up.check();
+  const ac = new AbortController();
+  // 해시를 견주는 때 = 흘려 쓰기가 끝나고 이름을 바꾸기 직전
+  const asset = { ...r.asset, get sha256() { ac.abort(); return r.asset.sha256; } };
+  await assert.rejects(up.download({ ...r, asset }, { signal: ac.signal }), { code: 'CANCELED' });
+  assert.deepEqual(files(dir), []);
+});
+
 test('recheck: 실행 직전에 다시 확인하고, 다르거나 없으면 지우고 BAD_FILE', async (t) => {
   const dir = tempDir(t);
   const up = make(dir, fakeFetch());
@@ -211,6 +222,16 @@ test('due: 저절로 확인은 켜져 있고 24시간이 지났을 때만 (시�
   assert.equal(up.due({ auto: false, lastCheck: 0, skip: '' }), false);
 });
 
+test('due: 찾아 둔 새 버전이 있으면 24시간 안이어도 (건너뛴 버전·이제 새것이 아닌 버전·끔은 아니다)', (t) => {
+  const up = make(tempDir(t), fakeFetch());
+  const at = { auto: true, lastCheck: 5 * DAY, skip: '' };
+  assert.equal(up.due({ ...at, found: '0.3.1' }), true);
+  assert.equal(up.due({ ...at, found: '0.3.2', skip: '0.3.1' }), true);
+  assert.equal(up.due({ ...at, found: '0.3.1', skip: '0.3.1' }), false);
+  for (const found of ['0.3.0', '0.2.9', '', undefined, 'x']) assert.equal(up.due({ ...at, found }), false, String(found));
+  assert.equal(up.due({ ...at, auto: false, found: '0.3.1' }), false);
+});
+
 test('runInstaller: 조용히 설치하고 다시 켜기 인수로, 앱과 떨어뜨려 띄운다. 못 띄우면 던진다', async () => {
   const calls = [];
   const spawn = (how) => (...args) => {
@@ -239,8 +260,8 @@ test('설정 update: 기본값, 잘못된 값은 기본으로, 모양이 맞으�
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'settings.json');
   const read = (update) => { writeFileSync(file, JSON.stringify(update === undefined ? {} : { update })); return createSettings(dir).get('update'); };
-  const base = { auto: true, lastCheck: 0, skip: '' };
+  const base = { auto: true, lastCheck: 0, skip: '', found: '' };
   assert.deepEqual(read(undefined), base);
-  for (const bad of [null, 'x', [], { auto: 'false', lastCheck: 'x', skip: 3 }, { lastCheck: -1, skip: '<b>' }]) assert.deepEqual(read(bad), base, JSON.stringify(bad));
-  assert.deepEqual(read({ auto: false, lastCheck: 123, skip: '0.3.1', other: 1 }), { auto: false, lastCheck: 123, skip: '0.3.1' });
+  for (const bad of [null, 'x', [], { auto: 'false', lastCheck: 'x', skip: 3 }, { lastCheck: -1, skip: '<b>', found: 'v0.3.1' }, { found: 31 }, { found: '0.3.1-beta' }]) assert.deepEqual(read(bad), base, JSON.stringify(bad));
+  assert.deepEqual(read({ auto: false, lastCheck: 123, skip: '0.3.1', found: '0.3.2', other: 1 }), { auto: false, lastCheck: 123, skip: '0.3.1', found: '0.3.2' });
 });
