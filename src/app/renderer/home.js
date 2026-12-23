@@ -785,10 +785,11 @@
     }
     btn.hidden = true;
     const left = r.remaining.length;
-    $('#pii-stats').replaceChildren(h('span', { class: `pill ${left ? 'warn' : 'on'}`, text: left ? `남은 것 ${left}가지` : '모두 가림' }));
+    $('#pii-stats').replaceChildren(h('span', { class: `pill ${left || r.unchecked ? 'warn' : 'on'}`, text: left ? `남은 것 ${left}가지` : r.unchecked ? '확인 필요' : '모두 가림' }));
     $('#pii-body').replaceChildren(h('div', { class: 'pii-result' },
       h('p', { text: `가린 사본을 만들었어요: ${baseName(r.output)}` }),
       h('p', { class: 'help', text: `${r.items.reduce((n, it) => n + it.count, 0)}곳을 가렸어요. 원본은 그대로예요.` }),
+      ...(r.notes ?? []).map((n) => h('p', { class: 'help', text: n })),
       left ? h('div', { class: 'warn-note' }, icon('alert'), h('div', {},
         h('p', { text: '가리지 못하고 남은 것이 있어요. 시트 이름이나 안에 든 개체처럼 가릴 수 없는 곳이에요. 사본을 열어 직접 고쳐 주세요.' }),
         ...r.remaining.map((x) => h('p', { class: 'help' }, h('span', { 'data-no-i18n': '', text: `${x.value} — ` }), ...x.where.split(', ').flatMap((w, i) => [i ? ', ' : null, h('span', { text: w })]))))) : null,

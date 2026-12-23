@@ -567,8 +567,9 @@ export function createServer() {
     const lines = r.items.map((it) => `- ${it.label}: ${it.value} → ${it.masked} (${it.count}곳)`);
     const left = r.remaining.length
       ? `\n주의: 가리지 못하고 남은 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => `${x.value} (${x.where})`).join(', ')} — 괄호 안은 남은 자리다. 시트 이름이나 OLE 개체처럼 가릴 수 없는 곳일 수 있으니 직접 확인하세요`
-      : '\n확인: 가린 사본을 다시 읽어 고른 개인정보가 남지 않은 것을 확인함';
-    return text(`가린 사본 저장: ${r.output}\n${lines.join('\n')}${left}`);
+      : r.unchecked ? '' : '\n확인: 가린 사본을 다시 읽어 고른 개인정보가 남지 않은 것을 확인함';
+    const notes = r.notes.map((n) => `\n참고: ${n}`).join('');
+    return text(`가린 사본 저장: ${r.output}\n${lines.join('\n')}${notes}${left}`);
   }));
 
   server.registerTool('office_hwpx_batch', {

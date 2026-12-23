@@ -92,7 +92,7 @@ function formatters(xml) {
 
 // ── 시트 ─────────────────────────────────────────────────
 
-const areaOf = (ref) => {
+export const areaOf = (ref) => {
   const m = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/.exec(ref.replace(/\$/g, ''));
   return m && { c1: colNum(m[1]), r1: Number(m[2]), c2: colNum(m[3] ?? m[1]), r2: Number(m[4] ?? m[2]) };
 };
@@ -183,7 +183,7 @@ export async function readBook(zip, { details = false } = {}) {
         number = Number.isFinite(n);
         shown = number ? show[Number(/\ss="(\d+)"/.exec(attrs)?.[1] ?? 0)]?.(n, d1904) ?? String(n) : unescapeText(v);
       }
-      const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown };
+      const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown, ...(type === 'str' && !f ? { arrayed: true } : {}) };
       if (f) {
         const si = /\ssi="(\d+)"/.exec(f[1])?.[1];
         if (f[2]) { cell.formula = decodeXml(f[2]); if (si) masters.set(si, { r, c, f: cell.formula }); } else if (si) slides.push([cell, si]);
