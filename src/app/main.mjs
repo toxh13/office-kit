@@ -744,7 +744,8 @@ async function start() {
   async function mergeSeed(desk, hub, tw) {
     const p = hub?.current?.path ?? tw?.tabs.get(tw.lastDocTab)?.path;
     // 만든 문서를 열어 보고 돌아왔다: 양식은 그대로 둔다
-    if (p && desk.results?.some((r) => r.status === 'ok' && key(r.out) === key(p))) return;
+    const made = (desk.results ?? []).filter((r) => r.status === 'ok').flatMap((r) => [r.out, r.pdf]).filter(Boolean);
+    if (p && made.some((x) => key(x) === key(p))) return;
     let form = null;
     if (p && (await loadMerge()).MERGE_TEMPLATE_EXTS.includes(extOf(p))) {
       const it = desk.form?.path === p ? desk.form : { path: p };

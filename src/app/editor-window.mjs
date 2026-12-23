@@ -862,6 +862,8 @@ export function createEditorManager({
     const err = await shell?.openPath?.(file);
     if (typeof err === 'string' && !err) return { opened: true, path: file };
     log('PDF 앱으로 열지 못했습니다:', err);
+    // 아무도 열지 않은 사본이다 (저장은 받은 바이트로 한다)
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
     const target = await askTarget(entry, {
       title: '인쇄용 PDF 저장', defaultPath: join(folderOf(entry), `${stem}.pdf`), ext: 'pdf', filterName: 'PDF 문서 (.pdf)',
     });

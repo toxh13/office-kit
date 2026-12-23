@@ -925,6 +925,7 @@
       batch.running = false;
       batch.stopping = false;
       batch.done = true;
+      $('#batch-live').textContent = '';
       $('#batch-cancel').removeAttribute('aria-disabled');
       clearBusy('batch');
       $('#batch-cancel').textContent = '닫기';
@@ -961,6 +962,9 @@
   function batchStopping(text) {
     batch.stopping = true;
     $('#batch-note').textContent = text;
+    // 파일마다 바뀌는 수까지 읽지 않게 이 글만 따로 읽어 준다
+    $('#batch-live').textContent = '';
+    requestAnimationFrame(() => { $('#batch-live').textContent = text; });
     $('#batch-cancel').setAttribute('aria-disabled', 'true'); // disabled로 하면 초점을 잃는다
   }
 

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -627,7 +627,10 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     assert.equal(r.value.saved, true);
     assert.equal(readFileSync(join(docs, '인쇄본.pdf'), 'utf8'), '%PDF-1.4\n인쇄');
     fake.openPathResult = '';
+    assert.notEqual(fake.opened.at(-1), file);
+    assert.equal(existsSync(dirname(fake.opened.at(-1))), false, '열지 못한 인쇄용 사본은 남기지 않는다');
     rmSync(dirname(file), { recursive: true, force: true });
+    try { rmdirSync(dirname(dirname(file))); } catch {} // 다른 사본이 있으면 둔다
   });
 
   await t.test('editor:state: 설정 get/set, 값마다 8KB, 이름 확인', async () => {

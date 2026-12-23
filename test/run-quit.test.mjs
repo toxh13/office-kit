@@ -2,7 +2,7 @@
 // 진짜 main.mjs + 가짜 electron. 프로그램(COM)·인터넷·진짜 AI는 쓰지 않는다
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -278,9 +278,27 @@ test('만든 문서를 열어 보고 돌아와도 양식은 그대로다', async
     fake.openDialogAnswers.push({ canceled: false, filePaths: [p] });
     assert.equal((await app.call(ch)).ok, true, ch);
   }
-  const r = (await app.call('merge:start', { map: {} })).value;
-  assert.equal((await app.call('doc:open', r.results[0].out)).ok, true);
-  assert.equal(await seen(), form);
+  const r = (await app.call('merge:start', { map: {}, pdf: true })).value;
+  for (const p of [r.results[0].out, r.results[0].pdf]) {
+    assert.equal((await app.call('doc:open', p)).ok, true, p);
+    assert.equal(await seen(), form, p);
+  }
+});
+
+test('일괄 변환 창: 멈추고 닫는다는 글만 읽어 준다 (파일마다 바뀌는 수는 읽지 않는다)', () => {
+  const read = (f) => readFileSync(join(ROOT, 'src', 'app', 'renderer', f), 'utf8');
+  const html = read('index.html');
+  const dlg = html.slice(html.indexOf('id="dlg-batch"'), html.indexOf('</dialog>', html.indexOf('id="dlg-batch"')));
+  assert.match(dlg, /<div class="sr-only" id="batch-live" role="status"><\/div>/);
+  assert.doesNotMatch(dlg.match(/<[^>]*id="batch-note"[^>]*>/)[0], /role=|aria-live/);
+  const src = read('home.js').replace(/\r\n/g, '\n');
+  const body = (name) => src.match(new RegExp(`\\n  function ${name}\\([^\\n]*\\{\\n[\\s\\S]*?\\n  \\}\\n`))[0];
+  const els = {};
+  const $ = (s) => (els[s] ??= { textContent: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } });
+  new Function('$', 'batch', 'requestAnimationFrame', `${body('batchStopping')}; batchStopping('지금 파일까지 하고 닫아요…');`)($, {}, (fn) => fn());
+  assert.equal(els['#batch-live'].textContent, '지금 파일까지 하고 닫아요…');
+  assert.equal(els['#batch-note'].textContent, '지금 파일까지 하고 닫아요…');
+  assert.doesNotMatch(body('onBatchProgress'), /batch-live/);
 });
 
 test('일괄 변환도 같다: 끝내기에서 묻고, 취소하면 이어 하고, 멈추면 하던 문서까지 마친다', async () => {
