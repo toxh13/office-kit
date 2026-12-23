@@ -305,7 +305,7 @@ export function createServer() {
         + (p.hancom && !p.hancomSecurityModule ? ' → 한글 문서는 rhwp(파일 엔진)로 처리. 한컴오피스로 처리하려면 Office Kit 설정의 "한글 자동화 연결"' : ''),
       '',
       '엔진 안내:',
-      '- 파일 엔진(기본 읽기): hwp/hwpx는 rhwp, docx/pptx는 XML 직접 처리, xlsx는 exceljs. 프로그램 없이 빠르게 동작',
+      '- 파일 엔진(기본 읽기): hwp/hwpx는 rhwp, docx/pptx/xlsx는 XML 직접 처리(xlsx 편집은 exceljs도 씀). 프로그램 없이 빠르게 동작',
       `- 프로그램 엔진(기본 쓰기): 설치된 프로그램을 COM으로 조작해 원본 서식을 그대로 유지. 한글 ${hwpApp ? '가능' : '불가'}, Word ${p.word ? '가능' : '불가'}, PowerPoint ${p.powerpoint ? '가능' : '불가'}, Excel ${p.excel ? '가능' : '불가'}`,
       '- hwp↔hwpx 변환과 한글 쪽 그림(office_page_image)은 프로그램 없이 가능',
       `- 한글→PDF: ${hwpApp ? '한컴오피스로 (원본 그대로)' : hwpPdf.ok ? '내장 엔진(rhwp)으로, 한컴오피스 없이 — 앱 미리보기와 같은 모양 (글꼴·줄바꿈이 한컴과 조금 다를 수 있음)' : `불가 (${hwpPdf.reason})`}`,

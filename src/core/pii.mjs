@@ -131,7 +131,7 @@ const RULES = [
   },
   { // 카드번호 1234-5678-9012-3456, 3782-822463-10005 (첫 자리와 Luhn 검사)
     re: rx(`${HEAD}(?:(?:[3-69]\\d{3}|2[2-7]\\d{2})(?:([- ])\\d{4}\\1\\d{4}\\1\\d{4}|\\d{12})|3[47]\\d{2}([- ])\\d{6}\\2\\d{5})${TAIL}`),
-    type: (m) => (luhn(digits(m[0])) ? 'card' : null),
+    type: (m, text) => (!inDecimal(m, text) && luhn(digits(m[0])) ? 'card' : null),
     mask: (v) => maskDigits(v, 4, 4),
   },
   { // 여권번호 M12345678 / M123A4567
