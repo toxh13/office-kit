@@ -38,6 +38,7 @@
     office_find_pii: ['개인정보 찾는 중', '개인정보 찾기'],
     office_mask_pii: ['개인정보 가리는 중', '개인정보 가린 사본'],
     office_hwpx_batch: ['HWPX로 바꾸는 중', 'HWPX 일괄 변환'],
+    office_merge: ['명단으로 만드는 중', '명단으로 여러 장 만들기'],
     hwp_edit: ['한글 편집 중', '한글 편집'],
     word_edit: ['Word 편집 중', 'Word 편집'],
     ppt_edit: ['슬라이드 편집 중', '슬라이드 편집'],
