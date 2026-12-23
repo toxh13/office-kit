@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import { initSync, HwpDocument, version as engineVersion } from '@rhwp/core';
 import { carryZone, copyFileAtomic, writeFileAtomic } from './atomic.mjs';
 import { asideParts, isTrackedHwpx, sectionXmls, TRACKED_MESSAGE } from './hwpxsection.mjs';
+import { planPairs } from './pairs.mjs';
 import { cleanText } from './text.mjs';
 
 const require = createRequire(import.meta.url);
@@ -238,6 +239,12 @@ export class Hwp {
     const all = n + (find && caseSensitive ? this._replaceAside(find, replacement) : 0);
     if (all) this.dirty = true;
     return all;
+  }
+
+  /** 여러 쌍을 차례로 바꾸기 → 쌍마다 바꾼 수. 앞에서 넣은 글은 뒤 쌍이 다시 바꾸지 않는다 */
+  replaceAll(pairs) {
+    const plan = planPairs(pairs);
+    return plan.counts(plan.pairs.map(([f, r]) => this.replace(f, r)));
   }
 
   // ── 본문 밖의 글 (머리말·꼬리말·각주·미주 …) ─────────────

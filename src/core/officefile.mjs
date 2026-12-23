@@ -29,8 +29,8 @@ async function partText(zip, name, path) {
   return f.async('string');
 }
 // 임시 파일에 쓴 뒤 바꿔 넣는다 — 저장이 실패해도 원본은 그대로. 잠김·권한 오류는 한국어로 감싼다(cause 유지)
-export async function saveZip(zip, output) {
-  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+export const saveZip = async (zip, output) => writeDocument(await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), output);
+export function writeDocument(buf, output) {
   try { writeFileAtomic(output, buf); } catch (e) {
     if (['EBUSY', 'EPERM', 'EACCES'].includes(e?.code)) {
       throw new Error(`‘${basename(output)}’ 파일을 다른 프로그램이 쓰고 있거나 쓸 권한이 없어 저장하지 못했습니다.`, { cause: e });
@@ -555,6 +555,25 @@ function setCellInSheet(xml, addr, value) {
 }
 
 /** 엑셀 셀 쓰기 (파일 엔진). 차트·그림·피벗 등은 그대로 남는다 */
+/** 병합돼 가려진 셀: 쓸 셀 주소들 가운데 → [{ addr, top: 보이는(왼쪽 위) 셀 }] */
+export async function coveredCells(path, addrs, sheet) {
+  const zip = await loadZip(path);
+  const all = await xlsxSheets(zip, path);
+  const ws = sheet ? all.find((s) => s.name === sheet) : all.find((s) => s.kind === 'worksheet');
+  if (!ws?.part || !zip.file(ws.part)) return [];
+  const at = (a) => {
+    const m = /^\$?([A-Z]{1,3})\$?(\d+)$/i.exec(a.trim());
+    return m && [[...m[1].toUpperCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0), Number(m[2])];
+  };
+  const merged = [...(await zip.file(ws.part).async('string')).matchAll(/<(?:\w+:)?mergeCell\s[^>]*ref="([^":]+):([^"]+)"/g)]
+    .map((m) => ({ top: m[1], from: at(m[1]), to: at(m[2]) })).filter((r) => r.from && r.to);
+  return addrs.flatMap((addr) => {
+    const c = at(addr);
+    const r = c && merged.find(({ from, to }) => c[0] >= from[0] && c[0] <= to[0] && c[1] >= from[1] && c[1] <= to[1]);
+    return r && (c[0] !== r.from[0] || c[1] !== r.from[1]) ? [{ addr, top: r.top }] : [];
+  });
+}
+
 export async function setXlsxCells(path, cells, { sheet, output = path } = {}) {
   const zip = await loadZip(path);
   const all = await xlsxSheets(zip, path);

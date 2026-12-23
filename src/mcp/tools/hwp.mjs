@@ -216,18 +216,13 @@ export function applyHwpOp(h, op, { resolvePath = (p) => resolve(p) } = {}) {
       // {{ 이름 }}처럼 띄어 쓴 자리표시자도 문서에 쓰인 표기 그대로 바꾼다
       const spell = new Map();
       for (const m of h.searchText().matchAll(PLACEHOLDER)) { if (!spell.has(m[1])) spell.set(m[1], new Set()); spell.get(m[1]).add(m[0]); }
-      const filled = []; const missing = [];
-      for (const [name, value] of Object.entries(op.values)) {
-        if (own.has(name)) {
-          h.fill({ [name]: value });
-          const k = h.lastFillCounts?.[name] ?? 1;
-          filled.push(k > 1 ? `${name}(${k}곳)` : name);
-          continue;
-        }
-        let n = 0;
-        for (const raw of spell.get(name) ?? []) n += h.replace(raw, value, { caseSensitive: true });
-        (n > 0 ? filled : missing).push(name);
-      }
+      const names = Object.keys(op.values); const hits = Object.fromEntries(names.map((n) => [n, 0]));
+      // 자리표시자를 먼저: 누름틀에 넣은 값 속 {{…}}를 다시 채우지 않게
+      const pairs = names.flatMap((n) => [...(spell.get(n) ?? [])].map((raw) => ({ n, pair: [raw, String(op.values[n] ?? '')] })));
+      h.replaceAll(pairs.map((x) => x.pair)).forEach((c, i) => { hits[pairs[i].n] += c; });
+      for (const n of names.filter((x) => own.has(x))) { h.fill({ [n]: op.values[n] }); hits[n] += h.lastFillCounts?.[n] ?? 1; }
+      const filled = names.filter((n) => hits[n]).map((n) => (hits[n] > 1 ? `${n}(${hits[n]}곳)` : n));
+      const missing = names.filter((n) => !hits[n]);
       const left = h.unreached([], Object.keys(op.values));
       return `채우기: ${filled.join(', ') || '없음'}${missing.length ? ` / 못 찾음: ${missing.join(', ')}` : ''}${leftText(left)}`;
     }
