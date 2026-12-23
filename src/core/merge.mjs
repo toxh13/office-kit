@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
-import { convertDocument, extOf, fillFields, Hwp, isHwp, listFields, unreachedNote } from './index.mjs';
+import { convertDocument, convertHwpBuiltIn, extOf, fillFields, Hwp, isHwp, listFields, unreachedNote } from './index.mjs';
 import { decodeText, parseCsv, PLACEHOLDER } from './officefile.mjs';
 import { cleanDocName, fileNameProblem } from './create.mjs';
 import { BUILTIN_FORMATS, showValue } from './cellshow.mjs';
@@ -308,7 +308,7 @@ function freePath(folder, stem, ext, taken, last) {
 }
 
 /**
- * 만들기 전 계획 → { template, roster(명단 경로), outDir, fields, unreachable: ['이름 (자리)'], hidden, unmatched, items: [{ line, out, values: {칸: 값}, empty: [값이 빈 칸] }] }
+ * 만들기 전 계획 → { template, roster(명단 경로), outDir, fields, unreachable: ['이름 (자리)'], hidden, pairs: [[칸, 열 | '' (비워 두기) | null (짝 없음)]], unmatched, items: [{ line, out, values: {칸: 값}, empty: [값이 빈 칸] }] }
  * roster: readRoster() 결과. map: { 칸: 열 이름 | '' (비워 두기) }, 없는 칸은 이름으로 짝짓는다.
  * name: 파일 이름 틀 ({{열 이름}}, {{번호}})
  */
@@ -330,12 +330,12 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
   if (rows.length > MERGE_MAX_ROWS) throw fail('TOO_MANY', `한 번에 ${MERGE_MAX_ROWS}줄까지 만들 수 있어요 (지금 ${rows.length}줄). 명단을 나눠 주세요`);
 
   for (const [field, column] of Object.entries(map)) {
-    if (!fields.includes(field)) throw fail('BAD_MAP', `양식에 없는 칸이에요: ${field}`);
+    if (!fields.includes(field)) throw Object.assign(fail('BAD_MAP', `양식에 없는 칸이에요: ${field}`), { fields });
     if (column !== '' && !columns.includes(column)) throw fail('BAD_MAP', `명단에 없는 열이에요: ${column}`);
   }
   const auto = matchFields(fields, columns);
-  const chosen = fields.map((f) => [f, Object.hasOwn(map, f) ? map[f] : auto[f]]);
-  const unmatched = chosen.filter(([, c]) => c === null).map(([f]) => f);
+  const pairs = fields.map((f) => [f, Object.hasOwn(map, f) ? map[f] : auto[f]]);
+  const unmatched = pairs.filter(([, c]) => c === null).map(([f]) => f);
 
   const ext = extOf(template);
   const base = basename(template, extname(template));
@@ -360,11 +360,11 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
     return {
       line: row.line,
       out,
-      values: Object.fromEntries(chosen.map(([f, c]) => [f, at(c)])),
-      empty: chosen.filter(([, c]) => c && isBlank(at(c))).map(([f]) => f),
+      values: Object.fromEntries(pairs.map(([f, c]) => [f, at(c)])),
+      empty: pairs.filter(([, c]) => c && isBlank(at(c))).map(([f]) => f),
     };
   });
-  return { template, roster: roster.path ?? null, outDir, fields, unreachable, hidden: roster.hidden ?? 0, unmatched, items };
+  return { template, roster: roster.path ?? null, outDir, fields, unreachable, hidden: roster.hidden ?? 0, pairs, unmatched, items };
 }
 
 // ── 만들기 ───────────────────────────────────────────────
@@ -385,13 +385,19 @@ function placeNew(tmp, want) {
 const tempIn = (folder, ext) => join(folder, `~officekit-${randomBytes(4).toString('hex')}.${ext}`);
 const drop = (path) => { try { rmSync(path, { force: true }); } catch {} };
 
-function reason(err) {
-  if (busy(err)) return '저장하지 못했어요 — 파일을 다른 프로그램이 쓰고 있거나 쓰기 권한이 없어요';
-  if (err?.code === 'ENOENT') return '파일이나 폴더를 찾지 못했어요';
-  if (err?.code === 'ENAMETOOLONG') return '파일 이름이 너무 길어요';
-  if (err?.code === 'ENOSPC') return '디스크에 남은 공간이 없어요';
-  return String(err?.message ?? err);
+// err: 엔진이 우리말로 감싼 오류면 원래 오류(cause)의 번호를 본다. out: 임시 파일 이름 대신 보여 줄 파일
+function reason(err, out) {
+  const code = err?.code ?? err?.cause?.code;
+  if (busy({ code })) return '저장하지 못했어요 — 파일을 다른 프로그램이 쓰고 있거나 쓰기 권한이 없어요';
+  if (code === 'ENOENT') return '파일이나 폴더를 찾지 못했어요';
+  if (code === 'ENAMETOOLONG') return '파일 이름이 너무 길어요';
+  if (code === 'ENOSPC') return '디스크에 남은 공간이 없어요';
+  const text = String(err?.message ?? err);
+  return out ? text.replace(/~officekit-[0-9a-f]{8}\.\w+/g, () => basename(out)) : text;
 }
+
+/** 채우지 못하는 자리 알림 (양식의 문제라 모든 줄에 똑같이 붙는다) */
+export const leftNote = (where) => `채우지 못하는 자리라 그대로 남았어요: ${where}`;
 
 async function makeOne(plan, item) {
   if (!existsSync(plan.template)) throw new Error(`양식 파일이 없어졌어요: ${basename(plan.template)}`);
@@ -404,25 +410,26 @@ async function makeOne(plan, item) {
     const notes = [];
     if (out !== item.out) notes.push(`같은 이름의 파일이 이미 있어 ‘${basename(out)}’로 저장`);
     if (item.empty.length) notes.push(`값이 빈 칸: ${item.empty.join(', ')}`);
-    for (const where of plan.unreachable) notes.push(`채우지 못하는 자리라 그대로 남았어요: ${where}`);
+    for (const where of plan.unreachable) notes.push(leftNote(where));
     if (!plan.unreachable.length && r.unreached) notes.push(unreachedNote(r.unreached));
     return { out, notes };
   } finally { drop(tmp); }
 }
 
+const pdfOf = (out) => join(dirname(out), `${basename(out, extname(out))}.pdf`);
 async function makePdf(out, convert) {
   const tmp = tempIn(dirname(out), 'pdf');
   try {
     const r = await convert(out, tmp);
-    return { pdf: placeNew(tmp, join(dirname(out), `${basename(out, extname(out))}.pdf`)), note: r?.note };
+    return { pdf: placeNew(tmp, pdfOf(out)), note: r?.note };
   } finally { drop(tmp); }
 }
 
 /**
- * 계획대로 만들기. opts: pdf, onProgress({ index, total, result }), isCancelled(), convert(PDF 변환, 시험용)
+ * 계획대로 만들기. 한글의 PDF는 늘 내장 엔진으로 (한컴을 줄마다 띄우지 않게), 나머지는 설치된 Office로. opts: pdf, onProgress({ index, total, result }), isCancelled(), convert(PDF 변환, 시험용)
  * → { results: [{ line, out, status: 'ok'|'fail'|'cancelled', notes, pdf }], summary: { total, ok, fail, cancelled } }
  */
-export async function runMerge(plan, { pdf = false, onProgress, isCancelled, convert = convertDocument } = {}) {
+export async function runMerge(plan, { pdf = false, onProgress, isCancelled, convert = isHwp(extOf(plan.template)) ? convertHwpBuiltIn : convertDocument } = {}) {
   if (plan.unmatched.length) throw fail('UNMATCHED', `짝이 없는 칸이 있어요. 열을 고르거나 비워 두기를 골라 주세요: ${plan.unmatched.join(', ')}`);
   if (plan.roster && !existsSync(plan.roster)) throw fail('NO_ROSTER', `명단 파일이 없습니다: ${plan.roster}`);
   const now = await inspectTemplate(plan.template);
@@ -442,7 +449,7 @@ export async function runMerge(plan, { pdf = false, onProgress, isCancelled, con
     try {
       Object.assign(result, await makeOne(plan, item), { status: 'ok' });
     } catch (err) {
-      Object.assign(result, { status: 'fail', notes: [reason(err)] });
+      Object.assign(result, { status: 'fail', notes: [reason(err, item.out)] });
     }
     if (pdf && result.status === 'ok' && isCancelled?.()) result.notes.push('멈춰서 PDF는 만들지 않았어요');
     else if (pdf && result.status === 'ok') {
@@ -450,7 +457,7 @@ export async function runMerge(plan, { pdf = false, onProgress, isCancelled, con
         const made = await makePdf(result.out, convert);
         result.pdf = made.pdf;
         if (made.note) result.notes.push(made.note);
-      } catch (err) { result.notes.push(`PDF를 만들지 못했어요: ${reason(err)}`); }
+      } catch (err) { result.notes.push(`PDF를 만들지 못했어요: ${reason(err, pdfOf(result.out))}`); }
     }
     try { onProgress?.({ index, total, result }); } catch {}
   }
@@ -460,13 +467,13 @@ export async function runMerge(plan, { pdf = false, onProgress, isCancelled, con
 
 // ── 보고서 ───────────────────────────────────────────────
 
-const STATUS_KO = { ok: '만듦', fail: '실패', cancelled: '취소' };
+export const MERGE_STATUS_KO = { ok: '만듦', fail: '실패', cancelled: '취소' };
 
 /** 결과 보고서 (CSV, 엑셀에서 바로 열리게 UTF-8 BOM) */
 export function mergeReportCsv(results) {
   const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const head = ['결과', '줄', '파일', 'PDF', '메모'];
-  const rows = results.map((r) => [STATUS_KO[r.status] ?? r.status, r.line, r.status === 'ok' ? r.out : '', r.pdf ?? '', (r.notes ?? []).join(' / ')]);
+  const rows = results.map((r) => [MERGE_STATUS_KO[r.status] ?? r.status, r.line, r.status === 'ok' ? r.out : '', r.pdf ?? '', (r.notes ?? []).join(' / ')]);
   return `\ufeff${[head, ...rows].map((row) => row.map(q).join(',')).join('\r\n')}\r\n`;
 }
 

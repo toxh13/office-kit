@@ -451,6 +451,7 @@ describe('merge: 명단 한 줄마다 양식 한 장', () => {
     assert.match(r.stdout, /2번째 줄 → 홍길동_신청서\.hwpx/);
     assert.match(r.stdout, /3번째 줄 → 김철수_신청서\.hwpx.*값이 빈 칸: 학번/);
     assert.match(r.stdout, /만들지 않았/);
+    assert.match(r.stdout, /문서 2장, 값이 빈 줄 1/);
     assert.equal(existsSync(tmp.path('새')), false);
   });
 
@@ -459,7 +460,7 @@ describe('merge: 명단 한 줄마다 양식 한 장', () => {
     const args = ['merge', '양식.hwpx', '명단.csv', '--out', '결과물', '--name', '{{성명}}_신청서', '--report', '보고/결과.csv'];
     let r = await cli(args);
     ok(r);
-    assert.match(r.stdout, /완료: 만듦 2, 실패 0/);
+    assert.match(r.stdout, /완료: 만듦 2, 실패 0, 값이 빈 줄 1$/m);
     assert.match(r.stdout, /보고서: .*결과\.csv/);
     assert.deepEqual(made('결과물'), ['김철수_신청서.hwpx', '홍길동_신청서.hwpx']);
     const t = await bodyOf('결과물/홍길동_신청서.hwpx');
@@ -479,7 +480,7 @@ describe('merge: 명단 한 줄마다 양식 한 장', () => {
     const r = await cli(['merge', '양식.hwpx', '명단.csv', '--out', '피디에프', '--pdf'], { env });
     assert.equal(r.code, 1, r.stdout);
     assert.match(r.stdout, /만듦 {2}2번째 줄 → 양식_1\.hwpx — PDF를 만들지 못했어요: .*[가-힣]/);
-    assert.match(r.stdout, /완료: 만듦 2, 실패 0, PDF 0/);
+    assert.match(r.stdout, /완료: 만듦 2, 실패 0, PDF 0, PDF를 못 만든 줄 2, 값이 빈 줄 1$/m);
     assert.deepEqual(made('피디에프'), ['양식_1.hwpx', '양식_2.hwpx']);
   });
 
@@ -528,6 +529,30 @@ describe('merge: 명단 한 줄마다 양식 한 장', () => {
     assert.equal(made('틀림'), null);
   });
 
+  test('다른 명령에 merge 옵션을 쓰면 아무것도 바꾸지 않고 멈춘다', async () => {
+    await createDocument(tmp.path('원본.docx'), '신청서 본문');
+    const before = bytes('원본.docx');
+    for (const extra of [['--dry-run'], ['--pdf'], ['--name', 'x'], ['--map', 'a=b'], ['--map=a=b']]) {
+      const r = await cli(['replace', '원본.docx', '신청서', '바뀜', '--engine', 'file', ...extra]);
+      fails(r, new RegExp(`replace.*없는 옵션.*${extra[0].slice(0, 5)}`));
+      assert.deepEqual(bytes('원본.docx'), before, extra.join(' '));
+    }
+    fails(await cli(['fill', '없음.docx', '{}', '--dry-run']), /없는 옵션.*--dry-run/);
+    // 거꾸로 merge가 쓰지 않는 옵션도 조용히 넘기지 않는다
+    for (const extra of [['--overwrite'], ['--engine', 'app'], ['--json']]) {
+      fails(await cli(['merge', '양식.hwpx', '명단.csv', '--out', '틀림', ...extra]), new RegExp(`merge.*없는 옵션.*${extra[0]}`));
+    }
+    assert.equal(made('틀림'), null);
+  });
+
+  test('--map: 거꾸로 쓰면 양식의 칸을, 같은 칸을 두 번 쓰면 오류를 알린다', async () => {
+    list('거꾸로.csv', '이름,학번\n가,1\n');
+    const r = await cli(['merge', '양식.hwpx', '거꾸로.csv', '--out', '틀림', '--map', '이름=성명']);
+    fails(r, /양식에 없는 칸이에요: 이름 \(양식의 칸: 성명, 학번\)/);
+    fails(await cli(['merge', '양식.hwpx', '거꾸로.csv', '--out', '틀림', '--map', '성명=이름', '--map', ' 성명 =학번']), /--map.*두 번.*성명/);
+    assert.equal(made('틀림'), null);
+  });
+
   test('시트 고르기, 숨긴 줄과 채우지 못하는 자리 알리기', async () => {
     const wb = new ExcelJS.Workbook();
     wb.addWorksheet('안내').addRow(['읽어 주세요']);
@@ -535,13 +560,13 @@ describe('merge: 명단 한 줄마다 양식 한 장', () => {
     ws.addRows([['성명', '학번'], ['가', 1], ['나', 2], ['다', 3]]);
     ws.getRow(3).hidden = true;
     await wb.xlsx.writeFile(tmp.path('반.xlsx'));
-    await makeHwpx(tmp.path('숨은.hwpx'), { body: '{{성명}}', extra: hidden('{{학번}}') });
+    await makeHwpx(tmp.path('숨은.hwpx'), { body: '{{성명}}', extra: hidden('{{학번}}') + hidden('{{부서}}') });
     for (const extra of [['--dry-run'], []]) {
       const r = await cli(['merge', '숨은.hwpx', '반.xlsx', '--sheet', '1반', '--out', '반별', '--name', '{{성명}}', ...extra]);
       ok(r);
       assert.match(r.stdout, /1반/);
       assert.match(r.stdout, /숨긴 줄 1개는 뺐어요/);
-      assert.equal(r.stdout.match(/학번 \(숨은 설명\)/g).length, 1, '줄마다 되풀이하지 않는다');
+      for (const f of ['학번', '부서']) assert.equal(r.stdout.split(`${f} (숨은 설명)`).length, 2, '줄마다 되풀이하지 않는다');
     }
     assert.deepEqual(made('반별'), ['가.hwpx', '다.hwpx']);
     fails(await cli(['merge', '숨은.hwpx', '반.xlsx', '--sheet', '2반', '--out', '반별']), /‘2반’ 시트가 없어요.*안내, 1반/);

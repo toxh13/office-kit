@@ -112,6 +112,16 @@ export function parseArgs(argv) {
   return { pos, opt };
 }
 
+// merge만 쓰는 옵션과 merge가 쓰는 옵션 전부. 조용히 넘기면 '--dry-run'을 믿고 원본을 바꿀 수 있어, 파일을 열기 전에 막는다
+const MERGE_ONLY = ['dryRun', 'pdf', 'name', 'map'];
+const MERGE_OPTS = [...MERGE_ONLY, 'out', 'sheet', 'report'];
+function checkOptions(cmd, opt) {
+  const bad = Object.keys(opt).find((k) => (cmd === 'merge' ? !MERGE_OPTS.includes(k) : MERGE_ONLY.includes(k)));
+  if (!bad) return;
+  const all = { ...VALUED, ...FLAGS };
+  throw new Error(`${cmd} 명령에는 없는 옵션입니다: ${Object.keys(all).find((k) => all[k] === bad)} (도움말: office-kit help)`);
+}
+
 function need(pos, n, usage) {
   if (pos.length < n) throw new Error(`인수가 부족합니다. 사용법: office-kit ${usage}`);
 }
@@ -551,11 +561,14 @@ const COMMANDS = {
 
   async merge([template, roster], opt) {
     if (!template || !roster || !opt.out) throw new Error('인수가 부족합니다. 사용법: office-kit merge <양식> <명단> --out <폴더> [--name 틀] [--map "칸=열"]... [--sheet 이름] [--pdf] [--report 보고서.csv] [--dry-run]');
-    const map = Object.fromEntries((opt.map ?? []).map((pair) => {
+    const map = {};
+    for (const pair of opt.map ?? []) {
       const at = pair.indexOf('=');
       if (at < 1) throw new Error(`--map 은 "칸=열" 꼴이어야 합니다 (비워 두려면 "칸="): ${pair}`);
-      return [pair.slice(0, at).trim(), pair.slice(at + 1).trim()];
-    }));
+      const field = pair.slice(0, at).trim();
+      if (Object.hasOwn(map, field)) throw new Error(`--map 에 같은 칸을 두 번 적었습니다: ${field}`);
+      map[field] = pair.slice(at + 1).trim();
+    }
     const report = opt.report ? resolve(opt.report) : null;
     if (report && extname(report).toLowerCase() !== '.csv') throw new Error(`보고서 파일 이름은 .csv로 끝나야 합니다: ${opt.report}`);
     const t = await import('./core/mergetext.mjs');
@@ -566,13 +579,14 @@ const COMMANDS = {
     for (const l of lines) print(l);
     if (opt.dryRun) {
       for (const it of plan.items) print(`  ${t.planItemText(it)}`);
-      print(`확인만 하고 만들지 않았습니다. --dry-run 을 빼면 문서 ${plan.items.length}장${opt.pdf ? '과 PDF' : ''} 만들기를 시작합니다`);
+      print(`확인만 하고 만들지 않았습니다. --dry-run 을 빼면 만듭니다: ${t.planSummary(plan)}${opt.pdf ? ', PDF도 함께' : ''}`);
       return;
     }
     const m = await import('./core/merge.mjs');
     if (report) mkdirSync(dirname(report), { recursive: true });
     const r = await m.runMerge(plan, { pdf: !!opt.pdf, onProgress: ({ index, total, result }) => print(`[${index + 1}/${total}] ${t.resultText(plan, result)}`) });
-    print(`완료: ${t.summaryText(r, opt.pdf)}`);
+    print(`완료: ${t.summaryText(plan, r, opt.pdf)}`);
+    for (const n of t.commonNotes(r)) print(`참고: ${n}`);
     if (r.summary.fail || (opt.pdf && r.results.some((x) => !x.pdf))) process.exitCode = 1;
     if (report) print(`보고서: ${m.writeMergeReport(report, r.results)}`);
   },
@@ -706,6 +720,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (opt.help || cmd === '--help') { print(HELP); return 0; }
     const run = Object.hasOwn(COMMANDS, cmd) ? COMMANDS[cmd] : null;
     if (!run) throw new Error(`알 수 없는 명령: ${cmd} (도움말: office-kit help)`);
+    checkOptions(cmd, opt);
     await run(rest, opt);
     return 0;
   } catch (e) {

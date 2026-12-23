@@ -17,7 +17,7 @@ import { pageImage } from '../core/render.mjs';
 import { PII_TYPES, scanDocument, maskDocument, maskedPathFor } from '../core/pii.mjs';
 import { collectHwpFiles, convertHwpBatch, planBatchOutputs, writeBatchReport, BATCH_STATUS_KO } from '../core/batch.mjs';
 import { runMerge, writeMergeReport, MERGE_MAX_ROWS } from '../core/merge.mjs';
-import { planItemText, prepareMerge, resultText, summaryText } from '../core/mergetext.mjs';
+import { commonNotes, noticeFirst, planItemText, planSummary, prepareMerge, resultText, rowNotes, summaryText } from '../core/mergetext.mjs';
 import { register as registerHwp } from './tools/hwp.mjs';
 import { register as registerWord } from './tools/word.mjs';
 import { register as registerPpt } from './tools/ppt.mjs';
@@ -134,6 +134,15 @@ export function writeRoots(env = process.env) { return rootsOf('OFFICEKIT_WRITE_
 // 덮어쓰기 잠금: OFFICEKIT_EDIT_FILES 값이 있기만 하면(빈 배열 "[]"이어도) 켠다 (createdHere 위 설명 참고)
 const editLocked = () => String(process.env.OFFICEKIT_EDIT_FILES ?? '').trim() !== '';
 
+/** 저장해도 되는 자리인지: 숨은 스트림(문서.docx:이름)이 아니고, 허락된 폴더 안 */
+function guardWrite(full) {
+  if (process.platform === 'win32' && full.slice(2).includes(':')) throw new Error(`파일 이름에 콜론(:)은 쓸 수 없습니다: ${full}`);
+  const roots = writeRoots();
+  if (roots.length && !roots.some((r) => inside(realOf(full), r))) {
+    throw new Error(`이 대화에서는 다음 폴더 안에만 저장할 수 있습니다: ${roots.join(', ')} (요청한 경로: ${full})`);
+  }
+}
+
 /**
  * 저장 경로 확인: 형식(확장자), 허락된 폴더, 이미 있는 다른 파일 덮어쓰기.
  * 모두 통과한 뒤에만 폴더를 만든다.
@@ -146,13 +155,10 @@ function outPath(output, { source, allow, overwrite = false, checkOnly = false }
   try { if (lstatSync(full).isSymbolicLink()) throw new Error(`링크 파일에는 저장하지 않습니다: ${full}`); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
   const ext = extOf(full);
   if (!allow.has(ext)) throw new Error(`.${ext || '(확장자 없음)'} 파일로는 저장할 수 없습니다 (가능: ${[...allow].join(', ')})`);
-  const roots = writeRoots();
   const editable = rootsOf('OFFICEKIT_EDIT_FILES');
   const mayEdit = editable.some((f) => keyOfPath(f) === keyOfPath(full));
   // 앱이 고치라고 넘긴 문서는 저장 폴더 밖이어도 된다 (옛 형식에서 바꿔 연 임시 사본)
-  if (roots.length && !mayEdit && !roots.some((r) => inside(realOf(full), r))) {
-    throw new Error(`이 대화에서는 다음 폴더 안에만 저장할 수 있습니다: ${roots.join(', ')} (요청한 경로: ${full})`);
-  }
+  if (!mayEdit) guardWrite(full);
   if (checkOnly) return full;
   const exists = existsSync(full);
   if (editLocked() && exists && !mayEdit && !createdHere.has(keyOfPath(full))) {
@@ -625,8 +631,11 @@ export function createServer() {
     const form = mustExist(template);
     const list = mustExist(roster);
     const dir = abs(outDir);
+    // 저장할 자리는 계획보다 먼저 확인한다 (거절하는 글이 그 폴더에 무엇이 있는지 드러내지 않게)
     guardUnc(dir);
-    // 채운 사본에는 인터넷 표시가 남지 않으므로 양식에서 막는다 (office_convert와 같은 규칙)
+    guardWrite(dir);
+    const reportPath = report ? outPath(report, { allow: new Set(['csv']), checkOnly: true }) : null;
+    // 인터넷에서 받은 양식은 채운 사본에도 그 표시가 남아 줄마다 PDF가 실패한다 → 시작하기 전에 알린다 (office_convert와 같은 규칙)
     if (pdf && restricted() && !isHwp(extOf(form)) && isFromInternet(form)) throw new Error(UNTRUSTED_APP_MESSAGE);
     const { plan, lines } = await prepareMerge({
       template: form, roster: list, outDir: dir, name, map, sheet,
@@ -637,10 +646,9 @@ export function createServer() {
       outPath(out, { allow: new Set([extOf(form)]), checkOnly: true });
       if (pdf) outPath(out.replace(/\.[^.]+$/, '.pdf'), { allow: new Set(['pdf']), checkOnly: true });
     }
-    const reportPath = report ? outPath(report, { allow: new Set(['csv']), checkOnly: true }) : null;
     // 줄이 많으면 답이 길어지지 않게 앞부분만
     const some = (all) => [...all.slice(0, 50), ...(all.length > 50 ? [`… 그 밖에 ${all.length - 50}줄`] : [])].map((l) => `- ${l}`);
-    if (dry_run) return text([`확인만 함 (만든 파일 없음). 만들 문서 ${plan.items.length}장`, ...lines, ...some(plan.items.map(planItemText))].join('\n'));
+    if (dry_run) return text([`확인만 함 (만든 파일 없음). 만들 것: ${planSummary(plan)}`, ...lines, ...some(noticeFirst(plan.items, (it) => it.empty.length).map(planItemText))].join('\n'));
 
     if (reportPath) mkdirSync(dirname(reportPath), { recursive: true });
     const r = await runMerge(plan, { pdf });
@@ -651,9 +659,10 @@ export function createServer() {
     const done = r.results.filter((x) => x.status === 'ok');
     // 실제로 만든 파일만 이 대화에서 다시 고칠 수 있게 (이름이 계획과 달라질 수 있다)
     if (editLocked()) for (const f of [...done.flatMap((x) => [x.out, x.pdf]), written]) if (f) creating.getStore()?.add(f);
-    // 실패한 줄을 먼저 보여 준다
-    const rows = [...r.results.filter((x) => x.status !== 'ok'), ...done].map((x) => resultText(plan, x));
-    const res = text([`명단으로 만들기 ${r.summary.total}장: ${summaryText(r, pdf)}`, ...(reportLine ? [reportLine] : []), ...lines, ...some(rows)].join('\n'));
+    // 실패한 줄, 알릴 것이 있는 줄, 나머지 순서로 (줄여도 문제가 있는 줄이 남게)
+    const rows = noticeFirst(r.results, (x) => x.status !== 'ok', (x) => rowNotes(plan, x).length).map((x) => resultText(plan, x));
+    const res = text([`명단으로 만들기 ${r.summary.total}장: ${summaryText(plan, r, pdf)}`, ...(reportLine ? [reportLine] : []),
+      ...commonNotes(r).map((n) => `참고: ${n}`), ...lines, ...some(rows)].join('\n'));
     return done.length ? res : { ...res, isError: true };
   }));
 
