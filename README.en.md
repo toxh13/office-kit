@@ -29,11 +29,13 @@ A Windows desktop app to **open, check and edit** Hangul (HWP/HWPX), Word, Power
 2. Run it. It installs for the current user only, no admin rights needed (`%LOCALAPPDATA%\Programs\Office Kit`).
 3. If "Windows protected your PC" appears, click **More info → Run anyway**. The installer is not code-signed.
 
-The installer adds shortcuts, an **"Open with Office Kit"** context-menu entry and registers Office Kit as a *candidate* default app (you choose whether to make it the default). Uninstall from Settings → Apps. There is no auto-update; install a newer release over the old one.
+The installer adds shortcuts, an **"Open with Office Kit"** context-menu entry and registers Office Kit as a *candidate* default app (you choose whether to make it the default). Uninstall from Settings → Apps.
+
+When a new version is out, a bar in the Home tab tells you. It is downloaded and installed only when you press the button (see [New versions](#new-versions)). You can also download it from Releases and install it over the old one. Versions up to 0.2.0 do not have this notice, so get 0.3.0 from Releases yourself.
 
 ## Features
 
-**Tabs for many documents, and AI that reads several at once** — open Hangul, Word, Excel, PowerPoint and PDF files as tabs in one window, like browser tabs (Ctrl+Tab, Ctrl+1–9, Ctrl+W, Ctrl+T for the home tab, Ctrl+N for another window). In the AI panel, **Add open tab** passes other tabs as read-only material, so you can say "fill this letter from the list in 명단.xlsx". Your tabs come back the next time you start the app. Office files downloaded from the internet open in a safe text preview tab with **Open in Windows program**.
+**Tabs for many documents, and AI that reads several at once** — open Hangul, Word, Excel, PowerPoint and PDF files as tabs in one window, like browser tabs (Ctrl+Tab, Ctrl+1–9, Ctrl+W, Ctrl+T for the home tab, Ctrl+N for another window). In the AI panel, **Add open tab** passes other tabs as read-only material, so you can say "fill this letter from the list in 명단.xlsx". Your tabs come back the next time you start the app. Every tab shows a format badge (한 for Hangul, W, X, P, PDF), and Settings → Preview · display → **Group tabs by format** keeps the same formats together (off by default). Office files downloaded from the internet open in a safe text preview tab with **Open in Windows program**.
 
 **Preview and AI chat** — drop a document on the window; ask the AI things like "Fill the 담당자 field with Hong Gildong". Changes show up in the preview right away, with **View changes** and **Undo this chat**.
 
@@ -50,11 +52,32 @@ The installer adds shortcuts, an **"Open with Office Kit"** context-menu entry a
 |---|---|---|
 | ![Document editor](site/images/edit-docx.png) | ![Spreadsheet editor](site/images/edit-xlsx.png) | ![Slide editor](site/images/edit-pptx.png) |
 
+**Create many documents from a list** — one form and one Excel or CSV list give you one document per row. Use it for certificates, notices or application forms. It works offline, without the AI, and never changes the form or the list.
+
+![Creating many documents from a list: each field of the form is matched to a column](site/images/merge.png)
+
+Put `{{name}}`-style fields in the form where the values go (Hangul form fields work too). The first row of the list holds the column names.
+
+1. Open the tools menu (🔧) → **Create many documents from a list**, then pick the form and the list.
+2. Check which column fills each field. Matching names are paired for you; for the rest, pick a column or **Leave blank**. Set the file name (for example `{{성명}}_수료증`) and the folder.
+3. Check one with **Preview the first**, then make them all.
+
+| Item | Details |
+|---|---|
+| Form | hwp hwpx hwt docx pptx xlsx. The new documents have the same format |
+| List | xlsx xlsm csv, at most 1,000 rows at a time |
+| PDF (optional) | Hangul forms need no other program. Word, Excel and PowerPoint forms need that program. If a PDF cannot be made, the document is kept and the reason is shown |
+
+- The form, the list and existing files are never overwritten; a number is added to the name instead.
+- Hidden or filtered rows are left out, and you are told how many.
+- Blank values, and places that cannot be filled (comments, charts), are reported.
+- If one row fails, the rest are still made. You can save the result of every row as a CSV report.
+
 **Find and mask personal data** — Korean resident registration numbers, phone numbers, e-mail, card, account, passport and driver's licence numbers. Creates a masked copy and leaves the original untouched. Works offline.
 
 ![Find and mask personal data](site/images/pii.png)
 
-> Detection is pattern-based and **can miss things** (text inside images, numbers with unusual spacing or formats). Always open the masked copy and check it before sharing.
+> Detection is pattern-based and **can miss things** (text inside images, numbers in unusual formats). Sheet names and embedded OLE objects cannot be masked; you are told where a value is left. Always open the masked copy and check it before sharing.
 
 **New documents** — blank, from templates, or "ask the AI to write it".
 
@@ -64,11 +87,22 @@ The installer adds shortcuts, an **"Open with Office Kit"** context-menu entry a
 
 ![PDF tools](site/images/pdf-tools.png)
 
+## New versions
+
+- While the app is running, it asks GitHub once a day for the newest release. If there is one, a bar appears in the Home tab. A failed check is tried again an hour later, and a new version you have not installed or skipped is looked up again when the app starts.
+- Read **Changes**, then choose **Download and install** or **Skip this version**. Nothing is downloaded or installed until you press the button.
+- The file is installed only if its size and SHA-256 match the values GitHub gives; otherwise it is deleted and you are told. The app asks once more before installing.
+- Office Kit closes during the install. Document tools connected to Claude or Codex stop too; restart that program to reconnect them.
+- **Turn it off** in Settings → Preview · display → **New version notices**. **Check now** still works when it is off.
+- The check sends no document, usage or version information. As with any web request, GitHub sees things like your IP address.
+- The installer is not code-signed. On networks that need a proxy the check may fail; download from Releases instead.
+
 ## Data notice
 
 - **When you use the AI features, document contents are sent to Anthropic (Claude Code) or OpenAI (Codex) under your own account**, and are handled under their terms and privacy policies.
 - Without the AI, documents stay on your PC. Office Kit has no server of its own and sends no telemetry.
-- Network access happens only when you ask for it: downloading the Hancom automation security module (from Hancom's official GitHub), or opening a link in your default browser.
+- Only one thing uses the network by itself: the once-a-day check for a new version on GitHub. It sends no document, usage or version information, and you can turn it off ([New versions](#new-versions)).
+- Everything else happens only when you ask for it: the AI chat, downloading a new version (from GitHub), downloading the Hancom automation security module (from Hancom's official GitHub), or opening a link in your default browser.
 
 ## Use it from Claude Desktop, Claude Code or Codex (MCP)
 
@@ -95,14 +129,32 @@ Manual config (Claude Desktop):
 }
 ```
 
-No separate Node.js is needed. The 22 tools:
+No separate Node.js is needed. The 23 tools:
 
 | Group | Tools |
 |---|---|
 | Common | `office_status` `office_info` `office_read` `office_fields` `office_fill` `office_replace` `office_set_cells` `office_convert` `office_create` `office_page_image` |
 | Personal data | `office_find_pii` `office_mask_pii` |
-| Batch / PDF | `office_hwpx_batch` `office_pdf_tools` |
+| Batch / PDF | `office_hwpx_batch` `office_merge` `office_pdf_tools` |
 | Per format | `hwp_inspect` `hwp_edit` `word_inspect` `word_edit` `ppt_inspect` `ppt_edit` `excel_inspect` `excel_edit` |
+
+Example arguments for `office_merge` (many documents from a list). With `dry_run` set to `true` it only shows the matches and file names and makes nothing:
+
+```json
+{
+  "template": "C:/문서/신청서.hwpx",
+  "roster": "C:/문서/명단.xlsx",
+  "outDir": "C:/문서/신청서들",
+  "name": "{{성명}}_신청서",
+  "dry_run": true
+}
+```
+
+The same from a terminal, after turning on the command line in Settings → **Connections**:
+
+```powershell
+office-kit merge 신청서.hwpx 명단.xlsx --out 신청서들 --name "{{성명}}_신청서"
+```
 
 Tool messages and the command line (`office-kit help`) are in Korean.
 

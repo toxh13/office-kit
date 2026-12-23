@@ -1,6 +1,38 @@
 # TODOS
 
-## v0.2.1 이후
+## v0.3.0에서 남은 것 (알려진 한계)
+
+### 코드 서명
+- **What:** 설치 파일과 `Office Kit.exe`에 코드 서명.
+- **Why:** 처음 실행할 때 SmartScreen 경고가 뜬다. 앱 안 업데이트는 크기와 SHA-256을 GitHub가 알려 준 값과 맞춰 보지만, 만든 사람을 증명하지는 못한다.
+- **Context:** docs/CODE-SIGNING-POLICY.md (SignPath Foundation 신청 예정).
+
+### 옛 한글(.hwp)의 변경 추적 알아보기
+- **What:** .hwp 문서에 변경 추적이 들어 있는지 알아내기.
+- **Why:** .hwpx는 변경 추적이 있으면 저장을 막는데, .hwp는 알아보지 못해 저장하면 표시가 사라질 수 있다.
+- **Context:** src/core/hwpxsection.mjs `TRACKED_MESSAGE`.
+
+### 시트 이름과 OLE 개체의 개인정보 가리기
+- **What:** Excel 시트 이름과 문서 안에 넣은 개체(OLE) 속 값도 가리기.
+- **Why:** 지금은 가리지 못하고, 값이 남은 곳만 알린다.
+- **Context:** src/core/ooxmlmask.mjs.
+
+### 바꿔 연 사본의 AI 수정 지키기
+- **What:** 옛 형식을 새 형식으로 바꿔 연 임시 사본을 AI가 고친 뒤 앱이 갑자기 꺼져도 되살리기.
+- **Why:** 임시 사본은 다시 켤 때 지워져서, 저장하기 전에 앱이 죽으면 AI가 고친 내용이 사라진다.
+- **Context:** src/app/tab-session.mjs `restorePlan` (convertedFrom).
+
+### 아주 긴 HWPX 가리기 속도
+- **What:** 아주 긴 .hwpx에서 개인정보를 가릴 때 걸리는 시간 줄이기.
+- **Why:** 문서가 아주 길면 느리다.
+- **Context:** src/core/pii.mjs, src/core/hwpxsection.mjs.
+
+### 칸 주소가 없는 xlsx
+- **What:** 셀에 주소(`r` 속성)가 없는 xlsx도 읽기.
+- **Why:** 몇몇 프로그램이 이렇게 저장한다. 지금은 열지 않고 거절한다. Excel에서 열어 다시 저장하면 쓸 수 있다.
+- **Context:** src/core/officefile.mjs, src/core/merge.mjs.
+
+## 다음 후보
 
 ### 탭 잠재우기 (뷰 내리기)
 - **What:** 오래 안 쓴 저장된 Office 탭의 뷰를 메모리에서 내리고, 누르면 다시 불러오기.

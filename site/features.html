@@ -39,6 +39,7 @@
       <li><a href="#edit-office">Word, Excel, PowerPoint 편집 탭</a></li>
       <li><a href="#pii">개인정보 찾아 가리기</a></li>
       <li><a href="#new-doc">새 문서</a></li>
+      <li><a href="#merge">명단으로 여러 장 만들기</a></li>
       <li><a href="#pdf">PDF 합치기, 나누기, 돌리기</a></li>
       <li><a href="#settings">설정 · AI</a></li>
       <li><a href="#connect">설정 · 외부 연결</a></li>
@@ -91,7 +92,7 @@
         <li data-n="8"><strong>프로그램에서 열기</strong> 설치된 Word·Excel·PowerPoint·한컴오피스에서 엽니다.</li>
         <li data-n="9"><strong>PDF로 저장</strong> 지금 문서를 PDF로 저장합니다. 한글 문서는 한컴오피스 없이도 됩니다.</li>
         <li data-n="10"><strong>폴더 열기</strong> 문서가 있는 폴더를 탐색기로 엽니다.</li>
-        <li data-n="11"><strong>도구</strong> 개인정보 찾아 가리기, PDF 합치기·나누기·돌리기, 한글→HWPX 일괄 변환.</li>
+        <li data-n="11"><strong>도구</strong> 명단으로 여러 장 만들기, 개인정보 찾아 가리기, PDF 합치기·나누기·돌리기, 한글→HWPX 일괄 변환.</li>
         <li data-n="12"><strong>AI 창 열고 닫기</strong> 오른쪽 AI 도우미를 보이거나 숨깁니다.</li>
         <li data-n="13"><strong>설정</strong> AI 프로그램, 화면 언어, 파일 열기 방식, 외부 연결을 정합니다(Ctrl+,).</li>
         <li data-n="14"><strong>AI 고르기</strong> 내 PC에 로그인해 둔 Claude Code 또는 Codex 중 하나를 고릅니다.</li>
@@ -110,6 +111,7 @@
         <li>한글·Word·Excel·PowerPoint는 편집 탭으로, PDF·옛 형식·암호 문서는 미리보기 탭으로 엽니다. 이미 열린 문서를 다시 열면 그 탭으로 갑니다.</li>
         <li>Ctrl+Tab·Ctrl+Shift+Tab으로 다음·이전 탭, Ctrl+1~9로 그 자리의 탭, Ctrl+W로 탭 닫기, Ctrl+T로 홈 탭, Ctrl+N으로 새 창을 엽니다.</li>
         <li>껐다 켜면 지난 탭이 다시 열립니다.</li>
+        <li>탭 이름 앞에 형식 표시(한·W·X·P·PDF)가 붙습니다. 설정에서 <strong>탭을 형식별로 묶기</strong>를 켜면 같은 형식끼리 모입니다.</li>
         <li>AI 도우미의 <strong>+ 열린 탭 추가</strong>로 다른 탭을 읽기 재료로 넘기면, 여러 문서를 보고 한 문서를 고칩니다. 자세한 내용은 <a href="guide.html#tabs">사용 안내</a>에 있습니다.</li>
       </ul>
     </section>
@@ -313,6 +315,42 @@
       </ol>
     </section>
 
+    <section class="tour-sec" id="merge" aria-labelledby="h-merge">
+      <h2 id="h-merge">명단으로 여러 장 만들기</h2>
+      <p class="lead">양식 하나와 Excel·CSV 명단 하나로, 명단 한 줄마다 문서 한 장을 만듭니다. 수료증, 안내문, 신청서에 씁니다. 인터넷과 AI 없이 동작합니다.</p>
+      <figure class="tour">
+        <div class="tour__tools">
+          <button type="button" class="btn btn--ghost btn--s" data-pins-toggle aria-pressed="false">번호 숨기기</button>
+          <button type="button" class="btn btn--ghost btn--s" data-zoom>크게 보기</button>
+        </div>
+        <div class="tour__stage">
+        <img src="images/merge.png" width="1283" height="924" loading="lazy" alt="명단으로 여러 장 만들기 창. 양식과 명단 고르기, 칸마다 명단의 열을 짝짓는 표, 첫 장 미리보기와 만들기 단추.">
+        <span class="pin" data-n="1" style="left:14.40%;top:20.50%" aria-hidden="true">1</span>
+        <span class="pin" data-n="2" style="left:14.40%;top:31.20%" aria-hidden="true">2</span>
+        <span class="pin" data-n="3" style="left:39.00%;top:45.30%" aria-hidden="true">3</span>
+        <span class="pin" data-n="4" style="left:14.40%;top:50.30%" aria-hidden="true">4</span>
+        <span class="pin" data-n="5" style="left:82.40%;top:74.50%" aria-hidden="true">5</span>
+        <span class="pin" data-n="6" style="left:60.00%;top:86.60%" aria-hidden="true">6</span>
+        <span class="pin" data-n="7" style="left:73.90%;top:86.60%" aria-hidden="true">7</span>
+        </div>
+      <figcaption>예시 명단의 정보는 모두 가짜입니다.</figcaption>
+      </figure>
+      <ol class="tour__legend">
+        <li data-n="1"><strong>양식</strong> 값이 들어갈 자리에 {{성명}}처럼 적은 문서. 한글은 누름틀도 됩니다. 한글(hwp, hwpx, hwt), Word(docx), PowerPoint(pptx), Excel(xlsx)을 씁니다.</li>
+        <li data-n="2"><strong>명단</strong> Excel(xlsx, xlsm)이나 CSV. 첫 줄은 열 이름입니다. 한 번에 1,000줄까지 만듭니다.</li>
+        <li data-n="3"><strong>시트와 줄 수</strong> 숨기거나 거른 줄은 빼고, 몇 줄 뺐는지 보여 줍니다.</li>
+        <li data-n="4"><strong>짝짓기</strong> 양식의 칸마다 넣을 명단의 열입니다. 이름이 같으면 저절로 짝지어집니다.</li>
+        <li data-n="5"><strong>골라 주세요</strong> 맞는 열이 없는 칸입니다. 열을 고르거나 비워 두기를 고르면 만들 수 있습니다.</li>
+        <li data-n="6"><strong>첫 장 미리보기</strong> 저장하기 전에 첫 장을 봅니다. Word·Excel·PowerPoint는 글자만 보입니다.</li>
+        <li data-n="7"><strong>만들기</strong> 줄마다 한 장씩 만듭니다. 있던 파일은 덮어쓰지 않고 번호를 붙입니다.</li>
+      </ol>
+      <ul>
+        <li>아래로 내리면 파일 이름, 저장 폴더, <strong>PDF도 만들기</strong>를 정할 수 있습니다. Word·Excel·PowerPoint 양식의 PDF는 그 프로그램이 있어야 합니다.</li>
+        <li>다 만들면 줄마다 결과가 나옵니다. 값이 빈 칸과 채우지 못한 자리를 알려 주고, 결과를 CSV 보고서로 저장할 수 있습니다.</li>
+        <li>순서대로 따라 하려면 <a href="guide.html#merge">사용 안내</a>를 보세요.</li>
+      </ul>
+    </section>
+
     <section class="tour-sec" id="pdf" aria-labelledby="h-pdf">
       <h2 id="h-pdf">PDF 합치기, 나누기, 돌리기</h2>
       <p class="lead">원본은 그대로 두고 결과를 새 PDF로 저장합니다. 인터넷 없이 동작합니다.</p>
@@ -355,7 +393,7 @@
         </div>
       </figure>
       <ol class="tour__legend">
-        <li data-n="1"><strong>설정 메뉴</strong> AI, 미리보기·화면(화면 언어 포함), 파일 열기, 외부 연결, 한글 자동화.</li>
+        <li data-n="1"><strong>설정 메뉴</strong> AI, 미리보기·화면(화면 언어, 탭 묶기, <a href="guide.html#update">새 버전 알림</a> 포함), 파일 열기, 외부 연결, 한글 자동화.</li>
         <li data-n="2"><strong>Claude</strong> 내 Claude Code 로그인을 씁니다. 설치되어 있으면 버전이 보입니다.</li>
         <li data-n="3"><strong>Codex</strong> 내 ChatGPT 계정으로 로그인한 Codex를 씁니다.</li>
         <li data-n="4"><strong>다시 확인</strong> 설치·로그인 상태를 다시 찾습니다.</li>
