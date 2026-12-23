@@ -97,4 +97,9 @@ test('임시 표: 쌍이 수천 개여도 빠르고, 하나씩 견준 것과 같
   const t = performance.now();
   planPairs(many);
   assert.ok(performance.now() - t < 1000, `${performance.now() - t}ms`);
+  // 바꿀 말이 아주 길 때
+  const long = Array.from({ length: 1000 }, (_, i) => [`{{이름${i}}}`, `값${i} `.repeat(1250).slice(0, 5000)]);
+  const t2 = performance.now();
+  planPairs(long);
+  assert.ok(performance.now() - t2 < 3000, `${performance.now() - t2}ms`);
 });

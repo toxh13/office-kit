@@ -10,7 +10,8 @@ import { extname } from 'node:path';
 import { createRequire } from 'node:module';
 import { initSync, HwpDocument, version as engineVersion } from '@rhwp/core';
 import { carryZone, copyFileAtomic, sameFile, writeFileAtomic } from './atomic.mjs';
-import { isTrackedHwpx, NUMBER, OBJECT, scanSections, sectionXmls, TRACKED_MESSAGE } from './hwpxsection.mjs';
+import { afterFill, fillHow, insertSpot, piled, shiftFields } from './hwpfields.mjs';
+import { brokenField, isTrackedHwpx, NUMBER, placeFields, scanSections, sectionXmls, TRACKED_MESSAGE } from './hwpxsection.mjs';
 import { planPairs } from './pairs.mjs';
 import { cleanText } from './text.mjs';
 
@@ -41,6 +42,22 @@ const looseJson = (s) => JSON.parse(s.replace(/[\x00-\x1f]/g, (c) => `\\u${c.cha
 
 // 묶음 빈칸·고정폭 빈칸도 보통 빈칸으로 (엔진과 XML의 글을 견줄 때, 길이는 그대로)
 const plainSpaces = (s) => s.replace(/\s/g, ' ');
+/** 글에서 찾은 자리들 (겹친 것도, 글자 단위) */
+function positions(text, find) {
+  const out = []; let last = 0; let n = 0;
+  for (let k = text.indexOf(find); k >= 0; k = text.indexOf(find, k + 1)) { n += [...text.slice(last, k)].length; last = k; out.push(n); }
+  return out;
+}
+/** 누름틀이 든 문단의 열쇠 (_paragraphAt의 key와 같게). 자리를 모르면 null */
+function fieldPlace(f) {
+  const at = f.location;
+  if (!at || f.startCharIdx === undefined) return null;
+  return [at.sectionIndex, at.paraIndex, ...(at.path ?? []).flatMap((c) => [c.controlIndex, c.cellIndex ?? 0, c.paraIndex ?? 0])].join();
+}
+/** 누름틀과 자동 번호·각주·글자처럼 놓인 개체가 함께 있어, 글을 고치면 엔진이 그것들을 다른 자리로 옮겨 버리는 문단인지 (q: 훑은 문단) */
+const shaky = (q, fields) => fields.length > 0 && (q.text.includes(NUMBER) || q.objects.some((at) => at > 0 || fields.some((f) => f.start <= 1)));
+const MANY = 100;
+const FIELD_LOST = '누름틀 자리를 지키며 바꿀 수 없어 저장하지 않았습니다. 찾을 글이 누름틀 하나 안에 들어가게 나누어 바꾸거나, 누름틀 채우기를 쓰세요';
 
 const countIn = (text, find) => text.split(find).length - 1;
 
@@ -111,7 +128,8 @@ export function imageInfo(buf) {
 }
 
 export class Hwp {
-  constructor(doc) { this.doc = doc; this._kept = []; }
+  // _kept: 고치지 못해 남긴 찾을 글·칸 이름, _edited: 글을 고친 문단의 누름틀 번호
+  constructor(doc) { this.doc = doc; this._kept = []; this._edited = new Set(); }
 
   /** 빈 문서 만들기 */
   static create() {
@@ -238,14 +256,7 @@ export class Hwp {
   /** 모두 바꾸기 → 바꾼 개수. 영문 대소문자를 구분한다 (Word·Excel·PowerPoint와 같게) */
   replace(find, replacement, { caseSensitive = true } = {}) {
     find = String(find); replacement = cleanText(replacement);
-    let all;
-    // 자동 번호(쪽 번호·표 번호) 자리는 엔진에서 빈칸으로 보인다 → 찾을 글에 빈칸이 있으면 그 자리를 글로 잘못 찾지 않게 자리마다 바꾼다
-    const numbers = find && caseSensitive && /\s/.test(find) ? this._numbered() : null;
-    if (numbers?.size) all = this._replaceIn([...this._matchedParagraphs(find), ...this._asideParagraphs()], find, replacement, numbers);
-    else {
-      all = call(this.doc.replaceAll(find, replacement, caseSensitive), '바꾸기').count ?? 0;
-      if (find && caseSensitive) all += this._replaceIn(this._asideParagraphs(), find, replacement);
-    }
+    const all = find && caseSensitive ? this._planned(() => this._replace(find, replacement)) : call(this.doc.replaceAll(find, replacement, caseSensitive), '바꾸기').count ?? 0;
     if (all) this.dirty = true;
     return all;
   }
@@ -253,7 +264,53 @@ export class Hwp {
   /** 여러 쌍을 차례로 바꾸기 → 쌍마다 바꾼 수. 앞에서 넣은 글은 뒤 쌍이 다시 바꾸지 않는다 */
   replaceAll(pairs) {
     const plan = planPairs(pairs);
-    return plan.counts(plan.pairs.map(([f, r]) => this.replace(f, r)));
+    return this._planned(() => plan.counts(plan.pairs.map(([f, r]) => this.replace(f, r))));
+  }
+
+  // 바꾸기를 한 묶음으로: 문서를 훑은 결과(_cache)를 쌍끼리 나눠 쓰고, 쪽 나눔과 누름틀 점검은 끝에 한 번만 한다
+  _planned(fn) {
+    if (this._cache) return fn();
+    this._cache = { edited: new Map() };
+    try {
+      const out = this._batch(fn);
+      this._checkFields([...this._cache.edited].map(([key, fields]) => ({ key, fields })));
+      return out;
+    } finally { this._cache = null; }
+  }
+
+  // 엔진의 replaceAll 대신 찾은 자리마다 고친다. 엔진 것은 자동 번호 자리를 빈칸으로 알고 지우고, 누름틀 곁의 새 글을 엉뚱한 쪽에 넣고,
+  // 찾은 자리끼리 겹치면('aaa'의 'aa') 남길 글까지 지우고, 찾은 글 앞의 번호·각주·표를 새 글 뒤로 밀어내고, 앞 글자의 모양을 입힌다.
+  // 한 문단에 찾은 자리가 아주 많을 때만(고칠 때마다 문단을 다시 짜서 느리다), 그런 걱정이 없으면 엔진에 맡긴다
+  _replace(find, replacement) {
+    const body = this._matchedParagraphs(find); const asides = this._asideParagraphs().filter((x) => x.text.includes(find));
+    if (!body.length && !asides.length) return 0;
+    const len = [...find].length;
+    const ranges = body.length ? this._fieldRanges() : new Map();
+    for (const x of body) x.fields = ranges.get(x.key) ?? [];
+    const flow = this._flow();
+    this._mark(body, flow.body); this._mark(asides, flow.aside);
+    let special = false;
+    for (const x of [...body, ...asides]) {
+      x.at = []; let next = 0;
+      if (x.fields.length || x.marks.some((m) => m.objects.length || m.text.includes(NUMBER))) special = true;
+      for (const k of x.found ?? positions(x.text, find)) {
+        // 번호 자리에 걸치면 글이 아니다 (어느 문단인지 가를 수 없으면 두고, 남은 수로 센다)
+        const hit = x.marks.map((m) => m.chars.slice(k, k + len).includes(NUMBER));
+        if (x.marks.some((m) => shaky(m, x.fields))) { special = true; if (hit.includes(false) || x.unsure) this._kept.push(find); }
+        else if (hit.includes(true)) { special = true; if (hit.includes(false) || x.unsure) this._kept.push(find); }
+        else if (k < next) special = true;
+        else { x.at.push(k); next = k + len; }
+      }
+    }
+    const kept = this._kept.length;
+    if (ranges.size) this._keepOrder(flow, body.map((x) => x.fields));
+    const n = (special || !body.some((x) => x.at.length > MANY) ? this._replaceIn(body, find, len, replacement) : call(this.doc.replaceAll(find, replacement, true), '바꾸기').count ?? 0)
+      + this._replaceIn(asides, find, len, replacement);
+    if (!n) return 0;
+    const cache = this._cache;
+    for (const x of body) if (x.fields.length) { ranges.set(x.key, x.fields); cache.edited.set(x.key, x.fields); }
+    if (cache.flow && (this._kept.length > kept || !cache.flow.replace(find, replacement, n))) cache.flow = null;
+    return n;
   }
 
   // ── 본문 밖의 글 (머리말·꼬리말·각주·미주 …) ─────────────
@@ -280,52 +337,171 @@ export class Hwp {
     return out;
   }
 
-  // 찾은 글이 든 본문·표 칸·글상자 문단들 (_asideParagraphs와 같은 모양)
+  // 찾은 글이 든 본문·표 칸·글상자 문단들 (문서 순서). found = 찾은 자리들(겹친 것도), 나머지는 _asideParagraphs와 같은 모양
   _matchedParagraphs(find) {
-    const d = this.doc; const out = new Map();
+    const out = new Map();
     for (const m of this._matches(find)) {
       const c = m.cellContext;
       const path = m.cellPath ?? (c ? [{ controlIndex: c.ctrlIdx, cellIndex: c.cellIdx, cellParaIndex: c.cellPara }] : null);
-      const at = c?.parentPara ?? m.para; const json = JSON.stringify(path); const key = `${m.sec}/${at}/${json}`;
-      if (out.has(key)) continue;
-      out.set(key, path ? {
-        text: d.getTextInCellByPath(m.sec, at, json, 0, d.getCellParagraphLengthByPath(m.sec, at, json)),
-        insert: (k, x) => d.insertTextInCellByPath(m.sec, at, json, k, x), remove: (k, len) => d.deleteTextInCellByPath(m.sec, at, json, k, len),
-      } : { text: this._paraText(m.sec, at), insert: (k, x) => d.insertText(m.sec, at, k, x), remove: (k, len) => d.deleteText(m.sec, at, k, len) });
+      const x = this._paragraphAt(m.sec, c?.parentPara ?? m.para, path);
+      if (out.has(x.key)) out.get(x.key).found.push(m.charOffset); else out.set(x.key, { ...x, found: [m.charOffset] });
     }
-    return [...out.values()];
+    const list = [...out.values()];
+    for (const x of list) x.found.sort((a, b) => a - b);
+    return list.sort((a, b) => { const i = a.order.findIndex((v, k) => v !== b.order[k]); return i < 0 ? a.order.length - b.order.length : a.order[i] - (b.order[i] ?? -1); });
   }
 
-  // 자동 번호가 든 문단: 엔진에서 보이는 글 → 번호 자리를 표시한 글들 (겉보기가 같은 문단이 여럿일 수 있다)
-  _numbered() {
+  _paragraphAt(sec, para, path) {
+    const d = this.doc; const json = path && JSON.stringify(path);
+    const order = [sec, para, ...(path ?? []).flatMap((c) => [c.controlIndex, c.cellIndex, c.cellParaIndex])];
+    return path ? {
+      key: order.join(), order, read: () => d.getTextInCellByPath(sec, para, json, 0, d.getCellParagraphLengthByPath(sec, para, json)),
+      insert: (k, x) => d.insertTextInCellByPath(sec, para, json, k, x), remove: (k, len) => d.deleteTextInCellByPath(sec, para, json, k, len),
+    } : { key: order.join(), order, read: () => this._paraText(sec, para), insert: (k, x) => d.insertText(sec, para, k, x), remove: (k, len) => d.deleteText(sec, para, k, len) };
+  }
+
+  // 누름틀·하이퍼링크·메모의 자리: 문단 열쇠(_paragraphAt의 key) → [{ start, end, id, name }]
+  _fieldRanges() {
+    if (this._cache?.ranges) return this._cache.ranges;
     const map = new Map();
-    for (const raw of scanSections(sectionXmls(this.toBytes('hwpx'))).numbered) {
-      const text = plainSpaces(raw.replaceAll(OBJECT, ''));
-      const seen = text.replaceAll(NUMBER, ' ');
-      map.set(seen, (map.get(seen) ?? new Set()).add(text));
+    for (const f of this.fields()) {
+      const key = fieldPlace(f);
+      if (key === null) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push({ start: f.startCharIdx, end: f.endCharIdx, id: f.fieldId, name: f.name });
     }
+    // 바깥 것부터
+    for (const list of map.values()) list.sort((a, b) => a.start - b.start || b.end - a.end);
+    if (this._cache) this._cache.ranges = map;
     return map;
   }
 
-  _replaceIn(paragraphs, find, replacement, numbers = new Map()) {
-    let n = 0; const len = [...find].length;
+  // 고친 문단의 누름틀이 셈한 자리에 그대로 있는지
+  _checkFields(paragraphs) {
+    if (!paragraphs.length) return;
+    if (this._cache) this._cache.ranges = null;
+    const now = this._fieldRanges();
     for (const x of paragraphs) {
-      const marked = [...(numbers.get(plainSpaces(x.text)) ?? [])];
-      const at = [];
-      for (let k = x.text.indexOf(find); k >= 0;) {
-        // 번호 자리에 걸치면 글이 아니다 (겉보기가 같은 문단이 여럿이면 어느 하나에서라도 번호 자리면 두고, 남은 수로 센다)
-        const hit = marked.map((m) => m.slice(k, k + find.length).includes(NUMBER));
-        if (hit.includes(true)) {
-          if (hit.includes(false)) this._kept.push(find);
-          k = x.text.indexOf(find, k + 1);
-        } else { at.push([...x.text.slice(0, k)].length); k = x.text.indexOf(find, k + find.length); }
+      const got = new Map((now.get(x.key) ?? []).map((f) => [f.id, f]));
+      for (const f of x.fields) if (got.get(f.id)?.start !== f.start || got.get(f.id)?.end !== f.end) throw new Error(FIELD_LOST);
+    }
+  }
+
+  // 문서의 모든 문단을 문서 순서대로 (자동 번호 자리·누름틀 자리 표시) → { body, aside, replace }. 표시할 것이 없으면 body·aside가 빈 Map
+  _flow() {
+    if (this._cache?.flow) return this._cache.flow;
+    const { flow } = scanSections(sectionXmls(this.toBytes('hwpx')));
+    const group = () => {
+      const by = { body: new Map(), aside: new Map() };
+      for (const q of flow) {
+        q.chars = [...q.text];
+        const look = plainSpaces(q.text.replaceAll(NUMBER, ' ')); const map = q.aside ? by.aside : by.body;
+        if (map.has(look)) map.get(look).push(q); else map.set(look, [q]);
       }
-      // 뒤에서부터: 새 글을 찾은 글 바로 뒤에 넣고(글자 모양을 물려받게) 찾은 글을 지운다
-      for (const k of at.reverse()) {
-        if (replacement) engine(() => x.insert(k + len, replacement), '바꾸기');
-        engine(() => x.remove(k, len), '바꾸기');
+      return by;
+    };
+    const out = {
+      all: flow,
+      ...group(),
+      // 바꾼 것을 이 표에도 옮긴다 → 문서와 같아졌으면 true (다르면 다시 훑어야 한다)
+      replace(find, replacement, n) {
+        if (flow.some((q) => q.aside && q.fields.length && q.text.includes(find))) return false;
+        let count = 0;
+        for (const q of flow) if (q.text.includes(find)) { const cut = q.text.split(find); count += cut.length - 1; q.text = cut.join(replacement); }
+        if (count === n) Object.assign(out, group());
+        return count === n;
+      },
+    };
+    if (this._cache) this._cache.flow = out;
+    return out;
+  }
+
+  // 문단마다 _flow에서 자기 자리를 찾아 marks(번호 자리를 알 수 있는 글들)를 단다. 겉보기가 같은 문단은 문서 순서로 짝짓고,
+  // 짝지을 수 없으면(수가 다르다, 본문 밖) 모두 단다 — unsure
+  _mark(paragraphs, map) {
+    const by = new Map();
+    for (const x of paragraphs) {
+      x.marks = []; x.fields ??= [];
+      x.text ??= x.read();
+      const look = plainSpaces(x.text);
+      if (by.has(look)) by.get(look).push(x); else by.set(look, [x]);
+    }
+    const spots = (q) => q.fields.map((f) => `${f.start}-${f.end}`).join();
+    // 엔진이 번호 자리를 다르게 센 문단 (맞붙은 번호 둘을 하나로 보기도 한다): 어느 빈칸이 번호인지 알 수 없으니 모두 번호로 본다
+    const squeeze = (s) => s.replace(/[\s\ufffc]/g, '');
+    const blurred = (look) => [...map.values()].flat().filter((q) => q.text.includes(NUMBER) && squeeze(q.text) === squeeze(look)).slice(0, 1)
+      .map((q) => ({ ...q, text: look.replaceAll(' ', NUMBER), chars: [...look.replaceAll(' ', NUMBER)] }));
+    for (const [look, list] of by) {
+      const all = map.get(look) ?? blurred(look);
+      const same = all.every((q) => q.text === all[0].text && spots(q) === spots(all[0]));
+      const paired = map.has(look) && all.length === list.length && (same || !all[0].aside);
+      list.forEach((x, i) => {
+        x.marks = paired ? [all[i]] : all;
+        x.unsure = !paired && !(map.has(look) && same && all.length >= list.length);
+        // 본문 밖의 누름틀은 엔진의 목록에 없다
+        if (all[0]?.aside) x.fields = (paired ? all[i] : all.find((q) => q.fields.length) ?? all[0]).fields;
+      });
+    }
+  }
+
+  // 누름틀 표시의 원래 차례를 기억한다 — HWPX로 쓸 때 엔진이 표시를 앞으로 몰면 제자리로 옮긴다 (toBytes)
+  // 누름틀(lists: 문단마다)에는 서로 품은 관계를 적어 둔다
+  _keepOrder(flow, lists) {
+    if (!flow || !lists.some((list) => list.length > 1)) return;
+    this._order ??= flow.all.filter((q) => q.marks.length > 2).map((q) => q.marks);
+    const outer = new Map(flow.all.flatMap((q) => q.fields.map((f) => [f.no, f.outer])));
+    for (const list of lists) for (const f of list) { f.no = String(f.id); f.outer = outer.get(f.no); }
+  }
+
+  // 기억한 차례 + 엔진이 아는 지금 자리 → placeFields에 줄 것
+  _places() {
+    const now = new Map(); const twice = new Set();
+    for (const f of this.fields()) { const no = String(f.fieldId); if (now.has(no)) twice.add(no); now.set(no, f); }
+    return this._order.filter((q) => q.some(([no]) => this._edited.has(no)) && q.every(([no]) => now.has(no) && !twice.has(no) && now.get(no).startCharIdx !== undefined))
+      .map((q) => q.map(([no, kind]) => ({ no, kind, at: now.get(no)[kind === 'Begin' ? 'startCharIdx' : 'endCharIdx'] })));
+  }
+
+  // 문단 x의 누름틀 값 전체를 바꾼다. 다른 누름틀과 맞붙었으면 사이를 잠시 벌린다 (엔진이 새 글을 둘 다에 넣는다)
+  _setField(x, field, fields, value) {
+    const size = [...value].length; const { start, end } = field;
+    if (value && end > start && fillHow(fields, field) === 'inside') {
+      engine(() => x.insert(start + 1, value), '누름틀 채우기');
+      engine(() => x.remove(start + 1 + size, end - start - 1), '누름틀 채우기');
+      engine(() => x.remove(start, 1), '누름틀 채우기');
+      return;
+    }
+    const gap = (hit) => (size && end > start && fields.some((f) => f.end > f.start && hit(f)) ? 1 : 0);
+    const left = gap((f) => f.end === start); const right = gap((f) => f.start === end);
+    const run = (fn) => engine(fn, '누름틀 채우기');
+    if (right) run(() => x.insert(end, '-'));
+    if (left) run(() => x.insert(start, '-'));
+    call(this.doc.setFieldValue(field.id, value), '누름틀 채우기');
+    if (right) run(() => x.remove(left + start + size, 1));
+    if (left) run(() => x.remove(start, 1));
+  }
+
+  // 문단마다 x.at 자리의 글을 바꾼다. 뒤에서부터: 새 글을 찾은 글 안에 넣고(글자 모양과 누름틀을 물려받게) 찾은 글을 지운다
+  _replaceIn(paragraphs, find, len, replacement) {
+    let n = 0; const size = [...replacement].length;
+    const run = (fn) => engine(fn, '바꾸기');
+    for (const x of paragraphs) for (const k of [...x.at].reverse()) {
+      const spot = insertSpot(k, len, x.fields); const next = shiftFields(x.fields, k, len, size);
+      if (piled(next) > piled(x.fields)) { this._kept.push(find); continue; }
+      if (!replacement) run(() => x.remove(k, len));
+      else if (!spot) { this._kept.push(find); continue; }
+      else if (spot.field) {
+        const { start, end } = spot.field;
+        this._setField(x, spot.field, x.fields, replacement);
+        if (k + len > end) run(() => x.remove(start + size, k + len - end));
+        if (start > k) run(() => x.remove(k, start - k));
+      } else {
+        run(() => x.insert(spot.at, replacement));
+        if (k + len > spot.at) run(() => x.remove(spot.at + size, k + len - spot.at));
+        if (spot.at > k) run(() => x.remove(k, spot.at - k));
       }
-      n += at.length;
+      x.fields = next;
+      for (const f of next) this._edited.add(String(f.id));
+      n++;
     }
     return n;
   }
@@ -1278,18 +1454,42 @@ export class Hwp {
    * 누름틀 채우기: fill({ 성명: '홍길동', 날짜: '2026-10-17' }) → 채운 이름 목록.
    * 같은 이름 누름틀이 여럿이면 모두 채운다 (한컴 PutFieldText와 같게). 채운 칸 수는 lastFillCounts에.
    */
-  fill(values) {
+  fill(values) { return this._batch(() => this._fill(values)); }
+
+  _fill(values) {
     const done = [];
     this.lastFillCounts = {};
+    const all = this.fields().filter((f) => f.fieldId !== undefined);
+    const ranges = this._fieldRanges(); const changed = new Set();
+    const names = new Set(Object.keys(values));
+    const flow = all.some((f) => names.has(f.name)) ? this._flow() : null;
+    const shakyIds = new Set(flow?.all.filter((q) => shaky(q, q.fields)).flatMap((q) => q.fields.map((f) => f.no)));
+    this._keepOrder(flow, [...ranges.values()]);
     for (const [name, v] of Object.entries(values)) {
       const value = cleanText(v);
-      const ids = this.fields().filter((f) => f.name === name && f.fieldId !== undefined).map((f) => f.fieldId);
-      if (!ids.length) call(this.doc.setFieldValueByName(name, value), `필드 '${name}' 채우기`);
-      for (const id of ids) call(this.doc.setFieldValue(id, value), `필드 '${name}' 채우기`);
-      this.lastFillCounts[name] = Math.max(ids.length, 1);
+      const mine = all.filter((f) => f.name === name);
+      if (!mine.length) call(this.doc.setFieldValueByName(name, value), `필드 '${name}' 채우기`);
+      let n = 0;
+      for (const f of mine) {
+        const key = fieldPlace(f); const near = ranges.get(key) ?? [];
+        const me = near.find((x) => x.id === f.fieldId);
+        // 채우면 다른 누름틀·자동 번호가 망가지는 자리는 그대로 두고, 남은 수로 센다
+        const next = me && afterFill(near, me, [...value].length);
+        if (shakyIds.has(String(f.fieldId)) || (me && (!fillHow(near, me) || piled(next) > piled(near)))) { this._kept.push(name); continue; }
+        n++;
+        if (!me || near.length < 2) { call(this.doc.setFieldValue(f.fieldId, value), `필드 '${name}' 채우기`); continue; }
+        const { sectionIndex, paraIndex, path } = f.location;
+        this._setField(this._paragraphAt(sectionIndex, paraIndex, path?.map((c) => ({ controlIndex: c.controlIndex, cellIndex: c.cellIndex ?? 0, cellParaIndex: c.paraIndex ?? 0 })) ?? null), me, near, value);
+        ranges.set(key, next);
+        for (const f of next) this._edited.add(String(f.id));
+        changed.add(key);
+      }
+      this.lastFillCounts[name] = mine.length ? n : 1;
+      if (mine.length && !n) continue;
       done.push(name);
       this.dirty = true;
     }
+    if (changed.size) this._checkFields([...changed].map((key) => ({ key, fields: ranges.get(key) })));
     return done;
   }
 
@@ -1318,7 +1518,7 @@ export class Hwp {
   toBytes(format = 'hwp') {
     if (format === 'hwt') format = String(this.format).toLowerCase() === 'hwpx' ? 'hwpx' : 'hwp';
     if (format === 'hwp') return this.doc.exportHwp();
-    if (format === 'hwpx') return this.doc.exportHwpx();
+    if (format === 'hwpx') return this._order ? placeFields(this.doc.exportHwpx(), this._places()) : this.doc.exportHwpx();
     if (format === 'hml') return this.doc.exportHml();
     throw new Error(`지원하지 않는 형식: ${format}`);
   }
@@ -1349,7 +1549,12 @@ export class Hwp {
     if (this.tracked) throw Object.assign(new Error(TRACKED_MESSAGE), { code: 'TRACKED' });
     const format = extname(path).slice(1).toLowerCase() || 'hwp';
     // 쓰는 도중 끊겨도 원본이 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 바꿔 넣는다
-    writeFileAtomic(path, this.toBytes(format));
+    const bytes = this.toBytes(format);
+    if (format === 'hwpx' && this.dirty) {
+      const ids = new Set(this.fields().map((f) => String(f.fieldId)));
+      if (ids.size && brokenField(sectionXmls(bytes), ids)) throw new Error(FIELD_LOST);
+    }
+    writeFileAtomic(path, bytes);
     return path;
   }
 

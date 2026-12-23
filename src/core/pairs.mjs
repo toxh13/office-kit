@@ -17,8 +17,9 @@ function tokenMaker(avoid) {
 // 쌍마다: 넣은 글(put)의 전부나 일부에 뒤 쌍의 찾을 말(find)이 걸릴 수 있는지 — 한쪽이 다른 쪽을 품거나 끝과 앞이 겹칠 때.
 // 쌍이 수천 개여도 빠르게, 뒤에서부터 찾을 말의 앞토막·끝토막을 모아 두고 견준다
 function touched(pairs) {
-  const longest = Math.max(0, ...pairs.map(([, put]) => put.length));
-  const finds = new Map(); // 길이 → 그 길이의 찾을 말들
+  const longest = pairs.reduce((n, [, put]) => Math.max(n, put.length), 0);
+  const longestFind = pairs.reduce((n, [find]) => Math.max(n, find.length), 0);
+  const finds = new Map(); // 첫 글자 → (길이 → 그 길이의 찾을 말들)
   const heads = new Set(); const tails = new Set();
   const all = pairs.map(([find]) => find);
   // 찾을 말들을 이어 붙인 글에서 put을 품은 것 찾기: 어느 말 안에 온전히 든 것만
@@ -33,12 +34,16 @@ function touched(pairs) {
     const [find, put] = pairs[i];
     if (put) {
       let hit = inside(put, i + 1);
-      for (let k = 1; !hit && k < put.length; k++) hit = heads.has(put.slice(-k)) || tails.has(put.slice(0, k));
-      for (const [len, set] of finds) for (let k = 0; !hit && k + len <= put.length; k++) hit = set.has(put.slice(k, k + len));
+      for (let k = 1; !hit && k < Math.min(put.length, longestFind); k++) hit = heads.has(put.slice(-k)) || tails.has(put.slice(0, k));
+      for (let k = 0; !hit && k < put.length; k++) {
+        for (const [len, set] of finds.get(put[k]) ?? []) if (set.has(put.slice(k, k + len))) { hit = true; break; }
+      }
       out[i] = hit;
     }
-    if (!finds.has(find.length)) finds.set(find.length, new Set());
-    finds.get(find.length).add(find);
+    if (!finds.has(find[0])) finds.set(find[0], new Map());
+    const same = finds.get(find[0]);
+    if (!same.has(find.length)) same.set(find.length, new Set());
+    same.get(find.length).add(find);
     for (let k = 1; k < Math.min(find.length, longest); k++) { heads.add(find.slice(0, k)); tails.add(find.slice(-k)); }
   }
   return out;
