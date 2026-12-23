@@ -117,6 +117,7 @@ export async function convertHwpBatch(items, { outDir, overwrite = false, onProg
   // 같은 이름이 겹치면 뒤에 오는 쪽에 (2), (3)을 붙여 앞의 결과나 이미 있는 다른 파일을 덮어쓰지 않는다
   const outputs = Array.isArray(plan) && plan.length === items.length ? plan : planBatchOutputs(items, outDir);
   for (let i = 0; i < items.length; i++) {
+    await new Promise((done) => setImmediate(done)); // 앱이 진행 상황과 멈추기를 받을 틈
     if (isCancelled?.()) { cancelled = true; break; }
     const { src } = items[i];
     const { out, renamed } = outputs[i];

@@ -586,10 +586,42 @@ async function start() {
     return { output: r.output, items: r.items, remaining: r.remaining, engine: r.engine };
   }
 
+  // ── 오래 걸리는 만들기 (명단으로 여러 장·일괄 변환) ────
+  // 창·탭을 닫거나 앱을 끝낼 때 먼저 묻고(confirmStopRuns), 하던 문서까지 마친 뒤 닫는다(stopRuns). 도중에 끝나면 임시 파일이 남는다
+  const runs = new Set(); // { kind: 'merge' | 'preview' | 'batch', wc, tw: 시작한 탭 창, cancelled, done: 끝나면 풀리는 약속 }
+  const runOf = (...kinds) => [...runs].find((r) => kinds.includes(r.kind));
+  function startRun(kind, wc, fn) {
+    const run = { kind, wc, tw: viewRecs.get(wc)?.tw ?? null, cancelled: false };
+    runs.add(run);
+    run.done = (async () => fn(run))().finally(() => runs.delete(run));
+    return run.done;
+  }
+  // 미리보기는 금방 끝나고 앱 폴더에만 만들므로 묻지 않고 기다리기만 한다
+  const RUN_ASK = {
+    merge: { message: '명단으로 만드는 중이에요.', detail: '멈추면 지금 만드는 문서까지만 만들고 닫아요. 만든 문서는 남아요.' },
+    batch: { message: '한글 문서를 HWPX로 바꾸는 중이에요.', detail: '멈추면 지금 바꾸는 문서까지만 바꾸고 닫아요. 바꾼 문서는 남아요.' },
+  };
+  /** 만드는 중 확인: '취소'면 false. 멈추는 것은 닫기가 정해진 뒤(stopRuns) — 뒤의 저장 확인에서 취소하면 끝까지 만든다 */
+  async function confirmStopRuns(parent, list) {
+    for (const run of list) {
+      // 이미 멈추는 중이거나 앞에서 묻는 사이에 끝났으면 묻지 않는다
+      if (!RUN_ASK[run.kind] || run.cancelled || !runs.has(run)) continue;
+      const { response } = await dialog.showMessageBox(parent ?? undefined, {
+        type: 'warning', ...RUN_ASK[run.kind], buttons: ['멈추고 닫기', '취소'], defaultId: 1, cancelId: 1, noLink: true,
+      });
+      if (response !== 0) return false;
+    }
+    return true;
+  }
+  /** 하던 문서까지 마치고 멈추게 한 뒤 기다린다 */
+  async function stopRuns(list) {
+    for (const run of list) run.cancelled = true;
+    await Promise.allSettled(list.map((run) => run.done));
+  }
+
   // ── 한글 → HWPX 일괄 변환 (core/batch.mjs) ────────────
   let loadedBatch = null;
   const loadBatch = async () => (loadedBatch ??= await import('../core/batch.mjs'));
-  let batchRun = null; // { cancelled, results }
   let batchLast = null;
 
   const pathList = (v) => (Array.isArray(v) ? v : []).filter((p) => typeof p === 'string' && isAbsolute(p) && p.length <= 4096).slice(0, 500);
@@ -608,23 +640,22 @@ async function start() {
     return { count: items.length, truncated, files: items.slice(0, 200).map((it) => it.src) };
   }
 
-  async function batchStart(wc, { inputs, recursive, overwrite, outDir } = {}) {
-    if (batchRun) throw fail('이미 변환하는 중이에요');
+  async function batchStart(wc, args) {
+    if (runOf('batch')) throw fail('이미 변환하는 중이에요');
+    return startRun('batch', wc, (run) => batchConvert(run, args));
+  }
+  async function batchConvert(run, { inputs, recursive, overwrite, outDir } = {}) {
     const m = await loadBatch();
     const { items } = m.collectHwpFiles(pathList(inputs), { recursive: recursive !== false });
     if (!items.length) throw fail('바꿀 한글(.hwp) 파일이 없어요');
     const out = typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined;
-    const run = { cancelled: false };
-    batchRun = run;
-    try {
-      const r = await m.convertHwpBatch(items, {
-        outDir: out, overwrite: overwrite === true,
-        isCancelled: () => run.cancelled,
-        onProgress: ({ index, total, result }) => sendTo(wc, 'batch:progress', { index, total, result }),
-      });
-      batchLast = r.results;
-      return r;
-    } finally { batchRun = null; }
+    const r = await m.convertHwpBatch(items, {
+      outDir: out, overwrite: overwrite === true,
+      isCancelled: () => run.cancelled,
+      onProgress: ({ index, total, result }) => sendTo(run.wc, 'batch:progress', { index, total, result }),
+    });
+    batchLast = r.results;
+    return r;
   }
 
   async function batchSaveReport() {
@@ -641,9 +672,8 @@ async function start() {
   // ── 명단으로 여러 장 만들기 (core/merge.mjs) ──────────
   // 고른 양식·명단·폴더는 화면(뷰)마다 여기에 둔다. 화면이 보낸 경로는 쓰지 않는다 (시트·짝·이름 틀·PDF만 받는다)
   let loadedMerge = null;
-  const loadMerge = async () => (loadedMerge ??= await import('../core/merge.mjs'));
+  const loadMerge = async () => (loadedMerge ??= { ...(await import('../core/merge.mjs')), ...(await import('../core/mergetext.mjs')) });
   const mergeDesks = new WeakMap(); // wc → { form: { path, stamp, value }, list: { path, sheet, stamp, value }, out, results, madeIn }
-  let mergeRun = null; // { wc, cancelled } — 앱에서 한 번에 하나만
 
   function mergeDesk(wc) {
     if (!mergeDesks.has(wc)) mergeDesks.set(wc, { form: null, list: null, out: '', results: null, madeIn: '' });
@@ -718,7 +748,7 @@ async function start() {
     const { sheet, name } = mergeChoices(args);
     if (args?.open === true && !desk.form) await mergeSeed(desk, hub, tw);
     const why = (err) => mergeError(desk, err).message;
-    const r = { form: null, list: null, out: desk.out ? { path: desk.out, error: null } : null, map: {}, example: '', nameError: null };
+    const r = { form: null, list: null, out: desk.out ? { path: desk.out, error: null } : null, map: {}, example: '', nameError: null, nameColumn: '' };
     const file = (p) => ({ path: p, name: basename(p), dir: dirname(p), error: null });
     let form = null; let list = null;
     if (desk.form) {
@@ -736,16 +766,20 @@ async function start() {
       } catch (err) { r.list.error = why(err); }
     }
     if (form && list) {
-      r.map = m.matchFields(form.fields, list.columns);
+      const planOf = (roster, more) => m.planMerge({ template: desk.form.path, roster, exists: () => false, ...more });
+      const mapOf = (plan) => { r.map = Object.fromEntries(plan.pairs); };
       try {
-        const plan = await m.planMerge({ template: desk.form.path, roster: list, name, outDir: desk.out || dirname(desk.form.path), exists: () => false });
+        const plan = await planOf(list, { name, outDir: desk.out || dirname(desk.form.path) });
+        mapOf(plan);
         r.example = basename(plan.items[0].out);
       } catch (err) {
         // 까닭을 그 단계에 보인다
         if (['NO_ROWS', 'TOO_MANY'].includes(err?.code)) r.list.error = why(err);
         else if (err?.code === 'PATH_TOO_LONG' && r.out) r.out.error = why(err);
-        else if (['BAD_NAME', 'PATH_TOO_LONG'].includes(err?.code)) r.nameError = why(err);
+        else if (['BAD_NAME', 'PATH_TOO_LONG'].includes(err?.code)) Object.assign(r, { nameError: why(err), nameColumn: err.column ?? '' });
         else r.form.error = why(err);
+        // 이름 틀·줄 수가 틀려도 짝은 보인다
+        try { mapOf(await planOf({ columns: list.columns, rows: [{ line: 1, values: [] }] }, { outDir: previewDir })); } catch {}
       }
     }
     return r;
@@ -766,17 +800,21 @@ async function start() {
     return (await loadMerge()).planMerge({ template: desk.form.path, roster, map, name, outDir: desk.out || fallbackOut });
   }
 
+  /** 줄의 메모 → 빈 칸 이름(번역하지 않게 따로)과 나머지 메모 */
+  function ownNotes(m, item, notes) {
+    const blank = item.empty.length ? m.emptyNote(item.empty) : null;
+    return { notes: notes.filter((n) => n !== blank), empty: notes.includes(blank) ? item.empty : [] };
+  }
+
   /** 한 번에 하나만: 다른 화면·창에서 만드는 중이면 거절 */
-  async function mergeAlone(wc, fn) {
-    if (mergeRun) throw fail('이미 만드는 중이에요. 끝난 뒤에 다시 해 주세요', 'BUSY');
-    const run = { wc, cancelled: false };
+  async function mergeAlone(kind, wc, fn) {
+    if (runOf('merge', 'preview')) throw fail('이미 만드는 중이에요. 끝난 뒤에 다시 해 주세요', 'BUSY');
     const desk = mergeDesk(wc);
-    mergeRun = run;
-    try { return await fn(desk, run); } catch (err) { throw mergeError(desk, err); } finally { mergeRun = null; }
+    try { return await startRun(kind, wc, (run) => fn(desk, run)); } catch (err) { throw mergeError(desk, err); }
   }
 
   /** 첫 장: 앱의 미리보기 폴더에 만들어 읽고 바로 지운다. 프로그램(COM)은 띄우지 않는다 */
-  const mergePreview = (wc, args) => mergeAlone(wc, async (desk) => {
+  const mergePreview = (wc, args) => mergeAlone('preview', wc, async (desk) => {
     // 저장 폴더를 고르기 전에도 볼 수 있다 (이름을 지을 때만 쓰고 여기에 만들지 않는다)
     const plan = await mergePlanOf(desk, args, { fallbackOut: desk.form ? dirname(desk.form.path) : '' });
     const [item] = plan.items;
@@ -788,11 +826,11 @@ async function start() {
       const [made] = (await m.runMerge({ ...plan, outDir: work, items: [{ ...item, out: join(work, `preview.${ext}`) }] })).results;
       if (made.status !== 'ok') throw fail(made.notes.join(', '));
       const res = core.isHwp(ext) ? await core.renderPreview(made.out, work) : { ...(await core.readDocument(made.out, { engine: 'file' })), kind: 'text' };
-      return { ...drawnView(res), name: basename(item.out), line: item.line, notes: made.notes };
+      return { ...drawnView(res), name: basename(item.out), line: item.line, ...ownNotes(m, item, made.notes) };
     } finally { try { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); } catch {} } // 남으면 앱이 끝날 때·켜질 때 지운다
   });
 
-  const mergeStart = (wc, args) => mergeAlone(wc, async (desk, run) => {
+  const mergeStart = (wc, args) => mergeAlone('merge', wc, async (desk, run) => {
     const plan = await mergePlanOf(desk, args);
     const m = await loadMerge();
     const r = await m.runMerge(plan, {
@@ -803,9 +841,11 @@ async function start() {
     });
     desk.results = r.results;
     desk.madeIn = plan.outDir;
-    // 내장 엔진 PDF 안내는 모든 줄에 똑같이 붙는다 → 한 번만 보인다 (줄마다 '확인하세요'가 되지 않게. 보고서에는 그대로)
-    const same = (n) => n.startsWith(core.HWP_PDF_NOTE);
-    return { summary: r.summary, common: [...new Set(r.results.flatMap((x) => x.notes.filter(same)))], results: r.results.map((x) => ({ ...x, notes: x.notes.filter((n) => !same(n)) })) };
+    // 모든 줄에 똑같이 붙는 것(내장 엔진 PDF 안내, 못 채우는 자리)은 한 번만 보인다 (줄마다 '확인하세요'가 되지 않게. 보고서에는 그대로)
+    return {
+      summary: r.summary, common: m.commonNotes(r), unreachable: plan.unreachable,
+      results: r.results.map((x, i) => ({ ...x, ...ownNotes(m, plan.items[i], m.rowNotes(plan, x)) })),
+    };
   });
 
   async function mergeReport(hub, wc) {
@@ -2247,25 +2287,29 @@ async function start() {
     sessionCall('finalize');
     const order = [...new Set([...windowOrder.map((id) => tabWindows.get(id)).filter(Boolean), ...tabWindows.values()])];
     const edits = aiEditsIn(order.flatMap((tw) => tw.tabs.tabs.map((t) => t.path)));
+    // 만드는 중 확인이 먼저다: AI 확인은 '멈추고 닫기'에서 바로 멈추므로
+    if (!(await confirmStopRuns(recentWindow()?.shell.win, [...runs]))) return false;
     // 끝내면 패널이 모두 사라지므로 재료만 읽는 대화도 함께 묻고 멈춘다
     if (!(await confirmStopAi(recentWindow()?.shell.win, edits, { chats: [...chats.values()] }))) return false;
     for (const tw of order) {
       if (!tabWindows.has(tw.shell.id)) continue;
-      if (!(await closeWindow(tw, { aiAsked: true }))) return false;
+      if (!(await closeWindow(tw, { asked: true }))) return false;
     }
     return true;
   }
 
   /**
-   * 탭 창 닫기: AI가 고치는 중인 문서가 있으면 한 번 묻고(D17, 끝내기에서 이미 물었으면 aiAsked), 편집 탭을 탭 차례로 닫아 본다
+   * 탭 창 닫기: AI가 고치는 중인 문서가 있으면 한 번 묻고(D17, 끝내기에서 이미 물었으면 asked), 편집 탭을 탭 차례로 닫아 본다
    * (확인한 탭은 바로 닫히고, 취소하면 그 탭부터 모두 그대로, 판정 13). 다 닫히면 세션 정리 → 문서 탭·홈·패널 뷰를 닫고 창을 없앤다
    */
-  function closeWindow(tw, { aiAsked = false } = {}) {
+  function closeWindow(tw, { asked = false } = {}) {
     if (tw.closing) return tw.closing;
     // 닫는 동안(확인 대화상자 포함) 이 창에는 새 탭을 붙이지 않고, 이웃 탭이 활성이 되어도 지연 탭을 불러오지 않는다
     tw.shutting = true;
     tw.closing = (async () => {
-      if (!aiAsked) {
+      const runsHere = () => [...runs].filter((r) => r.tw === tw);
+      if (!asked) {
+        if (!(await confirmStopRuns(tw.shell.win, runsHere()))) return false;
         const all = tw.tabs.tabs.map((t) => t.path);
         // 이 창 패널이 시작한 대화(재료만 읽는 것도)는 창과 함께 사라지므로 같이 묻는다
         if (!(await confirmStopAi(tw.shell.win, aiEditsIn(all), { chats: chatsOwnedBy(tw) }))) return false;
@@ -2274,7 +2318,11 @@ async function start() {
       // 닫는 동안 탭이 하나씩 빠져도 세션에는 닫기 전 탭 목록을 둔다 (마지막 창이면 그대로 확정한다). 취소하면 남은 탭으로 다시 적는다
       tw.holdSession = true;
       let closed;
-      try { closed = !editors || (await editors.closeMany(paths)); } finally { tw.holdSession = false; }
+      try {
+        closed = !editors || (await editors.closeMany(paths));
+        // 닫기가 정해졌다 → 만들던 것은 하던 문서까지 마치게 한다 (확인 뒤 새로 시작한 것까지)
+        if (closed) await stopRuns(runsHere());
+      } finally { tw.holdSession = false; }
       if (!closed) { tw.record(); return false; }
       // 닫는 사이 늦게 붙은 편집 탭(탐색기에서 연 것 등)은 이 창과 함께 닫는다 (안 그러면 편집 창 entry만 남는다)
       try { editors?.closeHostedBy?.(tw.shell); } catch (err) { console.error('[tabs] 남은 편집 탭 닫기:', err?.message ?? err); }
@@ -2999,7 +3047,7 @@ async function start() {
   });
   handle('batch:scan', (_ctx, args) => batchScan(args && typeof args === 'object' ? args : {}));
   handle('batch:start', ({ wc }, args) => batchStart(wc, args && typeof args === 'object' ? args : {}));
-  handle('batch:cancel', () => { if (batchRun) batchRun.cancelled = true; return null; });
+  handle('batch:cancel', () => { const run = runOf('batch'); if (run) run.cancelled = true; return null; });
   handle('batch:saveReport', () => batchSaveReport());
   handle('merge:pickForm', ({ hub, wc }) => mergePick(hub, wc, 'form'));
   handle('merge:pickList', ({ hub, wc }) => mergePick(hub, wc, 'list'));
@@ -3007,7 +3055,7 @@ async function start() {
   handle('merge:info', (ctx, args) => mergeInfo(ctx, args));
   handle('merge:preview', ({ wc }, args) => mergePreview(wc, args));
   handle('merge:start', ({ wc }, args) => mergeStart(wc, args));
-  handle('merge:cancel', ({ wc }) => { if (mergeRun?.wc === wc) mergeRun.cancelled = true; return null; });
+  handle('merge:cancel', ({ wc }) => { const run = runOf('merge'); if (run?.wc === wc) run.cancelled = true; return null; });
   handle('merge:report', ({ hub, wc }) => mergeReport(hub, wc));
   handle('pdftools:pick', ({ hub }) => pdfPick(hub));
   handle('doc:print', ({ hub }) => printCurrent(hub));

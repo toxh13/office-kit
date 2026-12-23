@@ -342,7 +342,7 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
   const pattern = String(name ?? '').trim() || `${base}_{{번호}}`;
   const tokens = /\{\{\s*([^{}]+?)\s*\}\}/g;
   for (const [, token] of pattern.matchAll(tokens)) {
-    if (token !== '번호' && !findColumn(token, columns)) throw fail('BAD_NAME', `파일 이름 틀에 적은 열이 명단에 없어요: ${token}`);
+    if (token !== '번호' && !findColumn(token, columns)) throw Object.assign(fail('BAD_NAME', `파일 이름 틀에 적은 열이 명단에 없어요: ${token}`), { column: token });
   }
   const max = Math.min(NAME_MAX, PATH_MAX - join(outDir, 'x').length + 1 - (ext.length + 1) - NUMBER_ROOM);
   if (max < 1) throw fail('PATH_TOO_LONG', '저장 폴더 경로가 너무 길어요. 더 짧은 폴더를 골라 주세요');
@@ -396,6 +396,8 @@ function reason(err, out) {
   return out ? text.replace(/~officekit-[0-9a-f]{8}\.\w+/g, () => basename(out)) : text;
 }
 
+/** 명단의 값이 빈 칸 알림 (names: 계획의 item.empty) */
+export const emptyNote = (names) => `값이 빈 칸: ${names.join(', ')}`;
 /** 채우지 못하는 자리 알림 (양식의 문제라 모든 줄에 똑같이 붙는다) */
 export const leftNote = (where) => `채우지 못하는 자리라 그대로 남았어요: ${where}`;
 
@@ -409,7 +411,7 @@ async function makeOne(plan, item) {
     const out = placeNew(tmp, item.out);
     const notes = [];
     if (out !== item.out) notes.push(`같은 이름의 파일이 이미 있어 ‘${basename(out)}’로 저장`);
-    if (item.empty.length) notes.push(`값이 빈 칸: ${item.empty.join(', ')}`);
+    if (item.empty.length) notes.push(emptyNote(item.empty));
     for (const where of plan.unreachable) notes.push(leftNote(where));
     if (!plan.unreachable.length && r.unreached) notes.push(unreachedNote(r.unreached));
     return { out, notes };

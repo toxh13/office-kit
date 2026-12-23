@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createBlankDocument } from '../src/core/create.mjs';
+import { createBlankDocument, createDocument } from '../src/core/create.mjs';
 import { makePdf } from './helpers/fixtures.mjs';
 import { makeFakeElectron, installFakeElectron } from './helpers/fake-electron.mjs';
 
@@ -342,6 +342,42 @@ test('설치: 창이 모두 닫히고 세션이 확정된 뒤 정해진 인수�
   assert.equal(s.session.finalized, true);
   assert.deepEqual(s.session.windows.map((w) => w.tabs.map((x) => basename(x.path))), [['공문.hwpx', '자료.pdf']], '새 버전이 다시 열 탭');
   assert.equal(fake.dialogs.length, 1);
+});
+
+test('명단으로 만드는 중에 설치: 끝내기처럼 묻고, 취소하면 설치하지 않으며, 멈추면 하던 문서까지 마친 뒤 설치한다', async () => {
+  const app = await bootReady();
+  const dir = join(base, '명단으로');
+  const out = join(dir, '만든 것');
+  mkdirSync(out, { recursive: true });
+  await createDocument(join(dir, '양식.hwpx'), '성명: {{성명}}');
+  writeFileSync(join(dir, '명단.csv'), `성명\n${Array.from({ length: 12 }, (_, i) => `이름${i}`).join('\n')}\n`);
+  for (const [ch, p] of [['merge:pickForm', join(dir, '양식.hwpx')], ['merge:pickList', join(dir, '명단.csv')], ['merge:pickOut', out]]) {
+    fake.openDialogAnswers.push({ canceled: false, filePaths: [p] });
+    assert.equal((await app.call(ch)).ok, true, ch);
+  }
+  const start = async () => {
+    let done = false;
+    const n = readdirSync(out).length;
+    const p = app.call('merge:start', { map: {}, pdf: true }).then((r) => { done = true; return r; });
+    assert.ok(await until(() => done || readdirSync(out).length > n + 1));
+    assert.equal(done, false, '아직 만드는 중');
+    return { p };
+  };
+  let run = await start();
+  fake.dialogAnswers.push(0, 1);
+  assert.equal((await app.call('update:install')).ok, true);
+  assert.ok(await until(() => app.state().phase === 'ready' && fake.dialogs.length === 2));
+  assert.match(fake.dialogs[1].message, /명단으로 만드는 중이에요/);
+  assert.equal((await run.p).value.summary.ok, 12, '취소하면 끝까지 만든다');
+  assert.equal(app.spawns.length, 0);
+
+  run = await start();
+  fake.dialogAnswers.push(0, 0);
+  assert.equal((await app.call('update:install')).ok, true);
+  assert.ok(await until(() => fake.quitDone === 1), '끝낸다');
+  assert.equal(app.spawns.length, 1);
+  assert.ok((await run.p).value.summary.cancelled > 0);
+  assert.deepEqual(readdirSync(out).filter((f) => f.startsWith('~officekit-')), []);
 });
 
 test('탐색기로 연 세션에서 설치: 저장 확인·AI 확인에서 취소하면 지난 탭이 그대로, 설치하면 지금 탭이 돌아온다', async () => {

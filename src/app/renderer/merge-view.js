@@ -17,8 +17,8 @@
     }));
   }
 
-  /** 결과 한 줄의 갈래: 만들었어도 메모가 있으면 확인할 것 */
-  const kindOf = (r) => (r.status === 'ok' && r.notes?.length ? 'check' : r.status);
+  /** 결과 한 줄의 갈래: 만들었어도 메모나 값이 빈 칸이 있으면 확인할 것 */
+  const kindOf = (r) => (r.status === 'ok' && (r.notes?.length || r.empty?.length) ? 'check' : r.status);
   const ORDER = ['fail', 'check', 'ok', 'cancelled'];
   /** 실패 → 확인할 것 → 만듦 → 안 만듦, 같은 갈래는 명단 차례 */
   const inOrder = (results) => ORDER.flatMap((k) => results.filter((r) => kindOf(r) === k));
@@ -28,14 +28,13 @@
 
   // ── 그림 ──
 
-  // 엔진의 글 가운데 뒤에 사용자의 칸·열 이름이 붙는 것 (core/merge.mjs). 이름은 번역하지 않게 앞글과 떼어 놓는다
-  const NAMED = ['값이 빈 칸:', '파일 이름 틀에 적은 열이 명단에 없어요:'];
-  /** 메모·오류 한 줄 → 글 조각들 */
-  function message(text, { h }) {
-    const head = NAMED.find((x) => text.startsWith(`${x} `));
-    if (!head) return [h('span', { text })];
-    return [h('span', {}, h('span', { text: head }), ' ', h('span', { text: text.slice(head.length + 1), 'data-no-i18n': true }))];
-  }
+  /** 앞글 + 사용자의 칸·열 이름. 이름은 번역하지 않게 앞글과 떼어 놓는다 */
+  const named = (head, names, { h }) => h('span', {}, h('span', { text: head }), ' ', h('span', { text: [].concat(names).join(', '), 'data-no-i18n': true }));
+  /** 한 줄의 메모들 → 글 조각들 */
+  const memos = (r, { h }) => [
+    ...(r.empty?.length ? [named('값이 빈 칸:', r.empty, { h })] : []),
+    ...(r.notes ?? []).map((text) => h('span', { text })),
+  ];
 
   /** 짝 상태: 모양과 글로 함께 (색만으로 알리지 않는다) */
   function mapState(value, { h, icon }) {
@@ -79,12 +78,12 @@
       h('td', { class: 'file', 'data-no-i18n': true },
         r.status === 'ok' ? h('button', { class: 'link-btn', text: name, title: r.out, onclick: () => onopen(r.out) }) : h('span', { text: name }),
         r.pdf && h('button', { class: 'link-btn', text: baseName(r.pdf), title: r.pdf, onclick: () => onopen(r.pdf) })),
-      h('td', { class: 'memo' }, ...(r.notes ?? []).map((n) => h('div', {}, ...message(n, { h, icon })))));
+      h('td', { class: 'memo' }, ...memos(r, { h }).map((n) => h('div', {}, n))));
   }
 
   /** 갈래마다 몇 장인지 */
   const resultPills = (n, { h }) => ORDER.filter((k) => n[k])
     .map((k) => h('span', { class: `pill ${PILL[k][1]}` }, h('span', { text: k === 'check' ? '만들었지만 확인하세요' : PILL[k][0] }), ` ${n[k].toLocaleString()}`));
 
-  globalThis.OKMergeView = Object.freeze({ chosenMap, kindOf, inOrder, counts, message, mapRow, unreachableNote, resultRow, resultPills });
+  globalThis.OKMergeView = Object.freeze({ chosenMap, kindOf, inOrder, counts, named, memos, mapRow, unreachableNote, resultRow, resultPills });
 })();

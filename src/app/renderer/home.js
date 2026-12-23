@@ -984,11 +984,16 @@
     });
   }
 
+  /** 오류·알림 한 줄. 이름 틀 오류의 열 이름은 사용자의 것이라 번역하지 않는다 */
+  function mergeText(text) {
+    const { nameError, nameColumn } = mg.info ?? {};
+    return nameColumn && text === nameError ? MV.named('파일 이름 틀에 적은 열이 명단에 없어요:', nameColumn, mergeUI) : h('span', { text });
+  }
   /** 화면 읽기 프로그램에 한 번 알린다 (글마다 따로 넣어야 번역된다) */
   function mergeSay(...texts) {
     const live = $('#merge-live');
     live.replaceChildren();
-    requestAnimationFrame(() => live.replaceChildren(...texts.filter(Boolean).flatMap((text) => [...MV.message(text, mergeUI), ' '])));
+    requestAnimationFrame(() => live.replaceChildren(...texts.filter(Boolean).flatMap((text) => [mergeText(text), ' '])));
   }
   function mergeNote(text, error = false) {
     const note = $('#merge-note');
@@ -1032,7 +1037,7 @@
     } catch (err) { mergeFail(err); }
   }
 
-  const mergeError = (text) => text && h('div', { class: 'nd-msg error' }, icon('alert'), ...MV.message(text, mergeUI));
+  const mergeError = (text) => text && h('div', { class: 'nd-msg error' }, icon('alert'), mergeText(text));
   function mergeBox(sel, text, title) {
     // 사용자 파일·폴더 이름은 번역하지 않는다
     $(sel).replaceChildren(text ? h('bdi', { text, title, 'data-no-i18n': true }) : h('span', { class: 'merge-empty', text: '아직 고르지 않았어요' }));
@@ -1163,7 +1168,7 @@
     setMergeView('preview');
     $('#merge-preview-head').replaceChildren(...[
       h('div', { class: 'nd-msg' }, h('span', { text: `명단 ${r.line}번째 줄로 만든 첫 장이에요. 아직 저장하지 않았어요.` }), h('bdi', { class: 'merge-example', text: r.name, 'data-no-i18n': true })),
-      ...r.notes.map((n) => h('div', { class: 'nd-msg warn' }, icon('alert'), ...MV.message(n, mergeUI))),
+      ...MV.memos(r, mergeUI).map((n) => h('div', { class: 'nd-msg warn' }, icon('alert'), n)),
       r.kind === 'text' && h('div', { class: 'nd-msg', text: '글자만 보여 주는 미리보기예요. 만든 문서는 양식의 모양 그대로예요.' }),
     ].filter(Boolean));
     $('#merge-stage').replaceChildren(r.kind === 'svg'
@@ -1209,7 +1214,10 @@
     $('#merge-progress').hidden = true;
     $('#merge-table').hidden = false;
     $('#merge-stats').replaceChildren(...MV.resultPills(n, mergeUI));
-    $('#merge-common').replaceChildren(...r.common.map((n) => h('div', { class: 'nd-msg' }, icon('info'), h('span', { text: n }))));
+    $('#merge-common').replaceChildren(...[
+      ...r.common.map((n) => h('div', { class: 'nd-msg' }, icon('info'), h('span', { text: n }))),
+      r.summary.ok > 0 && MV.unreachableNote(r.unreachable, mergeUI),
+    ].filter(Boolean));
     $('#merge-rows').replaceChildren(...MV.inOrder(r.results).map((x) => MV.resultRow(x, { ...mergeUI, onopen: mergeOpen })));
     $('#merge-body').scrollTop = 0;
     renderMergeFoot();

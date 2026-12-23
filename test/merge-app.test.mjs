@@ -121,6 +121,8 @@ test('info: 칸·열·줄 수·저절로 짝, 파일 이름 예. 파일을 만�
   assert.deepEqual(readdirSync(out), []);
   const bad = await ok('merge:info', { name: '{{없는열}}' });
   assert.match(bad.nameError, /없는열/);
+  assert.equal(bad.nameColumn, '없는열', '화면이 열 이름을 번역하지 않게 따로');
+  assert.deepEqual(bad.map, r.map, '이름 틀이 틀려도 짝은 보인다');
   assert.equal(bad.example, '');
 });
 
@@ -159,6 +161,12 @@ test('info: 채우지 못하는 자리는 자리마다 따로', async () => {
   const r = await ok('merge:info', {});
   assert.deepEqual(r.form.fields, ['성명']);
   assert.deepEqual(r.form.unreachable, ['비고 (숨은 설명)']);
+  // 만든 뒤에는 줄마다가 아니라 한 번만
+  answer(list); await ok('merge:pickList');
+  answer(dir()); await ok('merge:pickOut');
+  const made = await ok('merge:start', { map: {} });
+  assert.deepEqual(made.unreachable, ['비고 (숨은 설명)']);
+  assert.deepEqual(made.results.map((x) => [x.status, x.notes]), Array(3).fill(['ok', []]));
 });
 
 test('미리보기: 첫 줄로 앱 임시 폴더에 만들고 지운다. 사용자 폴더는 그대로', async () => {
@@ -194,7 +202,7 @@ test('만들기: 줄마다 진행을 보내고, 있는 파일은 덮어쓰지 �
   assert.equal(readFileSync(join(out, '홍길동.hwpx'), 'utf8'), '사용자 파일');
   assert.deepEqual(readdirSync(out).sort(), ['김영희.hwpx', '이철수.hwpx', '홍길동 (2).hwpx', '홍길동.hwpx']);
   assert.match((await readDocument(join(out, '이철수.hwpx'), { engine: 'file' })).text, /학번: 003/);
-  assert.match(r.results[1].notes.join(), /값이 빈 칸: 학번/);
+  assert.deepEqual(r.results[1].empty, ['학번']);
 
   const csvPath = join(out, '만든 결과.csv');
   writeFileSync(csvPath, '먼저 있던 보고서');
@@ -212,7 +220,17 @@ test('만들기: 한글 PDF는 내장 변환으로, 줄마다 같은 PDF 안내�
   assert.equal(readdirSync(out).filter((f) => f.endsWith('.pdf')).length, 3);
   assert.equal(r.common.length, 1);
   assert.match(r.common[0], /내장 엔진/);
-  assert.deepEqual(r.results.map((x) => x.notes), [[], ['값이 빈 칸: 학번'], []]);
+  assert.deepEqual(r.results.map((x) => [x.notes, x.empty]), [[[], []], [[], ['학번']], [[], []]]);
+});
+
+test('보고서: 다른 파일의 숨은 스트림에는 쓰지 않는다', async () => {
+  await pick();
+  await ok('merge:start', { map: {} });
+  const before = readFileSync(form);
+  fake.saveDialogAnswers.push({ canceled: false, filePath: `${form}:숨김` });
+  const r = await call('merge:report');
+  assert.deepEqual([r.ok, r.code], [false, 'BAD_REPORT']);
+  assert.deepEqual(readFileSync(form), before);
 });
 
 test('만들기: 짝이 없는 칸·고르지 않은 단계는 거절', async () => {
@@ -320,7 +338,7 @@ test('화면: 짝은 사람이 고른 것이 먼저, 없어진 열은 저절로 
 
 test('화면: 결과는 실패 → 확인할 것 → 만듦 → 안 만듦, 같은 갈래는 명단 차례', () => {
   const r = (line, status, ...notes) => ({ line, status, notes });
-  const list = [r(2, 'ok'), r(3, 'ok', '값이 빈 칸: 학번'), r(4, 'fail', '까닭'), r(5, 'cancelled'), r(6, 'ok'), r(7, 'fail', '까닭')];
+  const list = [r(2, 'ok'), { ...r(3, 'ok'), empty: ['학번'] }, r(4, 'fail', '까닭'), r(5, 'cancelled'), r(6, 'ok'), r(7, 'fail', '까닭')];
   assert.deepEqual(V.inOrder(list).map((x) => x.line), [4, 7, 3, 2, 6, 5]);
   assert.deepEqual(V.counts(list), { fail: 2, check: 1, ok: 2, cancelled: 1 });
 });
@@ -333,7 +351,7 @@ test('화면: 영어·일본어에서 칸·열·파일 이름은 그대로, 채�
     for (const s of ['2026 예산 (시트)', '비고 (메모)', '성명 (본문)']) assert.ok(row.includes(s), `${lang}: ${s} / ${row}`);
     assert.ok(!row.some((s) => ['열 고르기…', '비워 두기', '골라 주세요'].includes(s)), `${lang}: 단추 글은 번역 ${row}`);
 
-    const res = shown(V.resultRow({ line: 2, out: 'C:\\문서\\예산 (시트)', pdf: 'C:\\문서\\예산 (메모)', status: 'ok', notes: ['값이 빈 칸: 금액 (시트)', '채우지 못하는 자리라 그대로 남았어요: 비고 (메모)'] }, { ...ui, onopen() {} }), t);
+    const res = shown(V.resultRow({ line: 2, out: 'C:\\문서\\예산 (시트)', pdf: 'C:\\문서\\예산 (메모)', status: 'ok', empty: ['금액 (시트)'], notes: ['채우지 못하는 자리라 그대로 남았어요: 비고 (메모)'] }, { ...ui, onopen() {} }), t);
     for (const s of ['금액 (시트)', '예산 (시트)', '예산 (메모)', 'C:\\문서\\예산 (시트)']) assert.ok(res.includes(s), `${lang}: ${s} / ${res}`);
     assert.ok(!res.some((s) => /확인하세요|값이 빈|채우지 못하는|비고 \(메모\)$/.test(s)), `${lang}: ${res}`);
 
