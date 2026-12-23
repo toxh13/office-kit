@@ -488,3 +488,14 @@ test('백업: 긴 파일 이름도 백업하고 확장자를 지킨다', () => {
   assert.equal(store.list(src).length, 2);
   rmSync(dir, { recursive: true, force: true });
 });
+
+
+// Regression: settings.json의 tabGroups가 "false" 같은 문자열이면 !!로 켜짐 (ship review 2026-12-06)
+test('설정: tabGroups는 불러올 때 true/false가 아니면 꺼짐', () => {
+  for (const [saved, want] of [['false', false], ['true', false], [1, false], [null, false], [true, true], [false, false]]) {
+    const dir = tmp();
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ tabGroups: saved }));
+    assert.equal(createSettings(dir).get('tabGroups'), want, JSON.stringify(saved));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

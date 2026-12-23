@@ -1230,6 +1230,7 @@
     $$('input[name="previewMode"]', el.settings).forEach((r) => { r.checked = r.value === (s.previewMode ?? 'auto'); });
     $$('input[name="openAction"]', el.settings).forEach((r) => { r.checked = r.value === (s.openAction ?? 'edit'); });
     $$('#theme-seg button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.theme === (s.theme ?? 'system'))));
+    $('#opt-tab-groups').checked = !!s.tabGroups;
     $$('#lang-seg button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.lang === (s.lang ?? 'system'))));
     // 언어는 다시 시작해야 바뀐다 (시작할 때의 설정과 다르면 다시 시작 단추)
     $('#lang-restart').hidden = (s.lang ?? 'system') === I18N.setting;
@@ -1670,6 +1671,7 @@
     $('#settings-close').addEventListener('click', () => el.settings.close());
     el.settings.addEventListener('click', (e) => { if (e.target === el.settings) el.settings.close(); });
     $$('input[name="openAction"]', el.settings).forEach((r) => r.addEventListener('change', () => { if (r.checked) saveSettings({ openAction: r.value }); }));
+    $('#opt-tab-groups').addEventListener('change', (e) => { saveSettings({ tabGroups: e.target.checked }); });
     $('#btn-assoc-settings').addEventListener('click', actAssocSettings);
     $('#diff-close').addEventListener('click', () => $('#dlg-diff').close());
     $('#btn-tools').addEventListener('click', (e) => { e.stopPropagation(); toggleTools(); });

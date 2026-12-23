@@ -97,3 +97,11 @@ test('탭 줄의 홈, 최근 문서 고정 단추, 모델 칸 안내가 끝까�
   const home = readFileSync(new URL('renderer/home.js', root), 'utf8');
   for (const s of ['`‘${r.name}’ 고정 풀기`', '`‘${r.name}’ 고정`', '`기본 모델 (${MODEL_EXAMPLE[p.id]})`']) assert.ok(home.includes(s), s);
 });
+
+
+// Regression: 설정 제목 '탭'이 한 글자라 조사로 보고 사전에서 빠져 en/ja 화면에 한국어로 남음 (ship review 2026-12-06)
+test('사전: 한 글자 화면 글 \'탭\'(설정 제목)은 조사로 건너뛰지 않고 영어·일본어로 바뀐다', () => {
+  assert.equal(skipKey('탭'), false);
+  assert.equal(loadDictionary('en')['탭'], 'Tabs');
+  assert.equal(loadDictionary('ja')['탭'], 'タブ');
+});
