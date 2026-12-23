@@ -19,6 +19,8 @@ export function staleZeros(workbookXml) {
 }
 /** <v>false</v>로 적은 참·거짓 칸을 0·1로 (exceljs는 1로 읽는다) */
 export const plainBooleans = (xml) => (/>\s*(?:true|false)\s*<\//.test(xml) ? xml.replace(/(<(?:\w+:)?c\b[^>]*\st="b"[^>]*>(?:(?!<\/(?:\w+:)?c>)[\s\S])*?<(?:\w+:)?v\b[^>]*>)\s*(true|false)\s*</g, (_m, a, v) => `${a}${v === 'true' ? 1 : 0}<`) : xml);
+/** 옛 결과를 비웠을 때의 안내 */
+export const CLEARED_NOTE = '파일 엔진은 계산하지 않아 수식 칸에 저장돼 있던 옛 결과를 비웠습니다 — Excel에서 열 때 다시 계산됩니다';
 /** 결과가 여러 칸에 놓이는 수식(배열·데이터 표)의 범위 글 | undefined. attrs: <f>의 속성 */
 export const spillOf = (attrs) => (/\st="(?:array|dataTable)"/.test(attrs) ? /\sref="([^"]*)"/.exec(attrs)?.[1] : undefined);
 export const attrOf = (tag, name) => { const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag); return m ? decodeXml(m[1]) : undefined; };

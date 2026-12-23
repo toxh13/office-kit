@@ -8,6 +8,7 @@ import JSZip from 'jszip';
 import { carryZone, sameFile } from './atomic.mjs';
 import { Hwp, isRefusal, leftNotes } from './hwp.mjs';
 import { TRACKED_NOTE } from './hwpxsection.mjs';
+import { CLEARED_NOTE } from './excel-keep.mjs';
 import { coveredCells, readDocx, readPptx, readXlsx, readCsv, replaceInFile, placeholders, setXlsxCells, writeDocument, PLACEHOLDER } from './officefile.mjs';
 import { leftToken, planPairs } from './pairs.mjs';
 import { comCall, comAppFor, comAvailableFor, probe } from './com.mjs';
@@ -237,8 +238,10 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
       return { engine: 'rhwp', count: sum(counts), counts, output, ...(how === 'same' ? { unchanged: true } : {}), ...(refused.length ? { refused } : {}), ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) };
     } finally { h.close(); }
   }
+  const info = {};
+  const noted = () => (info.cleared ? { note: CLEARED_NOTE } : {});
   const run = async (list_, save, from = path) => {
-    if (eng !== 'app') return { engine: 'file', counts: await replaceInFile(from, ext, list_, save) };
+    if (eng !== 'app') return { engine: 'file', counts: await replaceInFile(from, ext, list_, save, info) };
     const res = await comCall({ app: comAppFor(ext), op: 'replace', path: from, pairs: list_, save, saveFormat: extOf(save) });
     return { engine: res.engine, counts: list(res.counts).map(Number), count: res.count };
   };
@@ -247,7 +250,7 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
     const r = await run(pairs, output);
     if (eng !== 'app') carryZone(path, output);
     const count = r.count ?? sum(r.counts);
-    return { engine: r.engine, count, counts: r.counts, output, ...(eng !== 'app' && !count && samePath(path, output) ? { unchanged: true } : {}) };
+    return { engine: r.engine, count, counts: r.counts, output, ...(eng !== 'app' && !count && samePath(path, output) ? { unchanged: true } : {}), ...noted() };
   }
   // 임시 표를 쓰는 경우: 표가 남지 않았는지 확인한 뒤에만 결과 자리에 놓는다
   const work = workspace(path, output);
@@ -257,7 +260,7 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
     if (plan.tokens.length && await hasText(work.read(), plan.tokens)) throw leftToken();
     const unchanged = !sum(counts) && sameFile(path, output);
     if (!unchanged) work.put();
-    return { engine: r.engine, count: sum(counts), counts, output, ...(unchanged ? { unchanged } : {}) };
+    return { engine: r.engine, count: sum(counts), counts, output, ...(unchanged ? { unchanged } : {}), ...noted() };
   } finally { work.close(); }
 }
 
@@ -329,7 +332,7 @@ export async function fillFields(path, values, { output, engine } = {}) {
   };
 
   // 둘째 걸음: 누름틀 / Word 콘텐츠 컨트롤·책갈피
-  let fill = null; // 프로그램으로 채울 때의 comCall 요청
+  let note; let fill = null; // 프로그램으로 채울 때의 comCall 요청
   if (HWP_EXTS.has(ext)) {
     const own = new Set((await listFields(path)).filter((f) => f.kind === '누름틀').map((f) => f.name));
     const mine = Object.fromEntries(names.filter((n) => own.has(n)).map((n) => [n, value(n)]));
@@ -363,14 +366,14 @@ export async function fillFields(path, values, { output, engine } = {}) {
     } finally { work.close(); }
   } else if (pairs.length) {
     const r = await replaceText(path, pairs, { output, engine });
-    count(r.counts, r.count);
+    count(r.counts, r.count); note = r.note;
   } else if (!samePath(path, output)) {
     copyFileSync(path, output); // 아무것도 쓰지 않았어도 output을 지정했으면 그 자리에 결과 파일이 있어야 한다
     carryZone(path, output);
   }
   let unreached = 0;
   if (HWP_EXTS.has(ext)) { const h = Hwp.open(output); try { unreached = h.unreached([], names); } finally { h.close(); } }
-  return result(unreached ? { unreached } : {});
+  return result({ ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) });
 }
 
 /** 엑셀 셀 쓰기: cells = { A1: 값, B2: '=SUM(A1:A3)' } */
@@ -389,9 +392,9 @@ export async function setCells(path, cells, { sheet, output, engine } = {}) {
     const res = await comCall({ app: 'excel', op: 'setCells', path, sheet, cells, save: viaLink(path, output) ? path : output, saveFormat: extOf(output) });
     return { engine: 'excel', updated: res.updated, output };
   }
-  const updated = await setXlsxCells(path, cells, { sheet, output });
+  const { updated, cleared } = await setXlsxCells(path, cells, { sheet, output });
   carryZone(path, output);
-  return { engine: 'file', updated, output };
+  return { engine: 'file', updated, output, ...(cleared ? { note: CLEARED_NOTE } : {}) };
 }
 
 /** 한글 → PDF, 늘 내장 엔진(rhwp)으로 → { engine, output, pages, note(안내) } */

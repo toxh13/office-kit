@@ -464,7 +464,7 @@ export function createServer() {
     const bad = Object.keys(cells).filter((a) => !/^\$?[A-Za-z]{1,3}\$?\d{1,7}$/.test(a));
     if (bad.length) throw new Error(`셀 주소가 올바르지 않습니다: ${bad.join(', ')} (예: A1, B12)`);
     const r = await setCells(full, cells, { sheet, output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
-    return text(`셀 ${r.updated}개 씀 (엔진: ${r.engine})\n저장: ${r.output}`);
+    return text(`셀 ${r.updated}개 씀 (엔진: ${r.engine})${r.note ? `\n참고: ${r.note}` : ''}\n저장: ${r.output}`);
   }));
 
   server.registerTool('office_convert', {

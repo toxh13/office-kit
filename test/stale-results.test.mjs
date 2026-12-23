@@ -1,6 +1,7 @@
 // 값을 고친 명단: 저장돼 있던 옛 계산 결과(0·FALSE·빈 글도)가 채운 문서에 들어가면 안 된다
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { excelEdit } from '../src/core/excel.mjs';
 import { createDocument, fillFields, readDocument, replaceText, setCells } from '../src/core/index.mjs';
 import { planMerge, readRoster } from '../src/core/merge.mjs';
@@ -39,7 +40,12 @@ test('셀 쓰기·바꾸기·칸 채우기: 저장된 결과를 모두 비운다
     setCells: (output) => setCells(src, { B2: 10 }, { output, engine: 'file' }),
     replace: (output) => replaceText(src, [['누구', '홍']], { output, engine: 'file' }),
     fill: (output) => fillFields(src, { 누구: '홍' }, { output, engine: 'file' }),
-  })) { const out = at('xlsx'); await run(out); await stops(out, 5, name); }
+  })) { const out = at('xlsx'); const r = await run(out); await stops(out, 5, name); assert.match(r.note, /옛 결과를 비웠습니다/, name); }
+  // 비운 결과가 없으면 말하지 않는다
+  const plain = await makeXlsx(at('xlsx'), [{ name: 'S', data: row(1, str('A1', '이름')) }], EXCEL);
+  for (const r of [await setCells(plain, { B2: 1 }, { output: at('xlsx'), engine: 'file' }), await replaceText(plain, [['이름', '성명']], { output: at('xlsx'), engine: 'file' }), await replaceText(src, [['없는 말', '홍']], { output: at('xlsx'), engine: 'file' })]) assert.equal(r.note, undefined);
+  const cli = spawnSync(process.execPath, ['src/cli.mjs', 'cells', src, '{"B2":10}', '-o', at('xlsx'), '--engine', 'file'], { encoding: 'utf8', cwd: new URL('..', import.meta.url), env: { ...process.env, OFFICEKIT_USER_DATA: tmp.path('user') } });
+  assert.match(cli.stdout, /참고: .*옛 결과를 비웠습니다/, cli.stderr);
 });
 
 test('값을 바꾸지 않는 작업 뒤에는 결과가 그대로다 (0·FALSE·빈 글도)', async () => {

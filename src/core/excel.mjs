@@ -14,7 +14,7 @@ import { openZip, parseCsv } from './officefile.mjs';
 import { isoSerial } from './xlsxread.mjs';
 import { assertTrustedForApp, isFromInternet } from './index.mjs';
 import {
-  attrOf, decodeXml, encodeXml, itemsOf, joinSheet, PartCopier, putItem, relsOf, relsPath, restoreSheet, plainBooleans, setAttr, splitSheet, staleZeros, stripForExceljs,
+  attrOf, CLEARED_NOTE, decodeXml, encodeXml, itemsOf, joinSheet, PartCopier, putItem, relsOf, relsPath, restoreSheet, plainBooleans, setAttr, splitSheet, staleZeros, stripForExceljs,
 } from './excel-keep.mjs';
 
 // ── 기본 ─────────────────────────────────────────────────
@@ -3066,7 +3066,7 @@ export async function excelEdit(path, operations, { output, engine = 'auto' } = 
   }
   const { details, recalc, cleared } = await fileEdit(path, ops, output);
   if (recalc) {
-    notes.push(cleared ? '파일 엔진은 계산하지 않아 수식 칸에 저장돼 있던 옛 결과를 비웠습니다 — Excel에서 열 때 다시 계산됩니다'
+    notes.push(cleared ? CLEARED_NOTE
       : '수식 결과는 Excel에서 열 때 다시 계산됩니다 (파일 엔진은 계산하지 않음)');
   }
   return { engine: 'file', results: ops.map((op, i) => describe(op, details[i] ?? {})), output, notes };

@@ -451,6 +451,7 @@ function spillTexts(xml, sst, areas) {
 
 /** 셀 값이 바뀌면 수식 칸에 저장된 옛 결과는 틀린 값이 된다 → 비운다 (Excel이 열 때 다시 계산) */
 async function dropResults(zip, path) {
+  let cleared = false;
   for (const s of await xlsxSheets(zip, path)) {
     if (s.kind !== 'worksheet' || !s.part || !zip.file(s.part)) continue;
     const xml = await zip.file(s.part).async('string');
@@ -470,8 +471,9 @@ async function dropResults(zip, path) {
       let next = ''; let pos = 0; for (const [a, b, t] of cuts) { next += out.slice(pos, a) + t; pos = b; }
       out = next + out.slice(pos);
     }
-    if (out !== xml) zip.file(s.part, out);
+    if (out !== xml) { zip.file(s.part, out); cleared = true; }
   }
+  return cleared;
 }
 
 /** 저장된 계산 결과를 비우고, 열 때 다시 계산하게 한다 */
@@ -531,7 +533,7 @@ export async function syncTables(zip, path) {
   }
 }
 
-async function replaceInXlsx(path, pairs, output) {
+async function replaceInXlsx(path, pairs, output, info) {
   const zip = await loadZip(path);
   const sheets = (await xlsxSheets(zip, path)).filter((s) => s.kind === 'worksheet' && s.part && zip.file(s.part));
   const xmls = await Promise.all(sheets.map((s) => zip.file(s.part).async('string')));
@@ -560,16 +562,16 @@ async function replaceInXlsx(path, pairs, output) {
     const after = spillTexts(r.xml, now, areas);
     spillTexts(xmls[i], texts, areas).forEach(([a, t], k) => { if (after[k][1] !== t) throw partOfArray(a); });
   });
-  if (counts.some(Boolean)) { await syncTables(zip, path); await dropResults(zip, path); await forceRecalc(zip, path); }
+  if (counts.some(Boolean)) { await syncTables(zip, path); info.cleared = await dropResults(zip, path); await forceRecalc(zip, path); }
   await saveChanged(zip, path, output, changed);
   return counts;
 }
 
-/** 찾아 바꾸기 → 쌍마다 바꾼 수 [n, ...] */
-export async function replaceInFile(path, ext, pairs, output = path) {
+/** 찾아 바꾸기 → 쌍마다 바꾼 수 [n, ...]. info.cleared: 수식의 옛 결과를 비웠는지 */
+export async function replaceInFile(path, ext, pairs, output = path, info = {}) {
   if (ext === 'docx') return replaceInZip(path, docxNames, DOCX_TEXT, pairs, output);
   if (ext === 'pptx') return replaceInZip(path, PPTX_PARTS, PPTX_TEXT, pairs, output);
-  if (ext === 'xlsx') return replaceInXlsx(path, pairs, output);
+  if (ext === 'xlsx') return replaceInXlsx(path, pairs, output, info);
   throw new Error(`파일 엔진이 지원하지 않는 형식: .${ext}`);
 }
 
@@ -733,7 +735,7 @@ export async function coveredCells(path, addrs, sheet) {
   });
 }
 
-/** 엑셀 셀 쓰기 (파일 엔진). 차트·그림·피벗 등은 그대로 남는다. 수식은 '=…'(excel_edit와 같은 검사), 앞에 '를 붙이면 글자 그대로 */
+/** 엑셀 셀 쓰기 (파일 엔진). 차트·그림·피벗 등은 그대로 남는다. 수식은 '=…'(excel_edit와 같은 검사), 앞에 '를 붙이면 글자 그대로 → { updated, cleared } */
 export async function setXlsxCells(path, cells, { sheet, output = path } = {}) {
   const zip = await loadZip(path);
   const all = await xlsxSheets(zip, path);
@@ -755,8 +757,8 @@ export async function setXlsxCells(path, cells, { sheet, output = path } = {}) {
   xml = setCellsInSheet(xml, list);
   zip.file(ws.part, xml);
   await syncTables(zip, path);
-  await dropResults(zip, path);
+  const cleared = await dropResults(zip, path);
   await forceRecalc(zip, path, { dropChain: true });
   await saveZip(zip, output);
-  return Object.keys(cells).length;
+  return { updated: Object.keys(cells).length, cleared };
 }

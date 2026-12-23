@@ -550,6 +550,7 @@ const COMMANDS = {
     const src = fileArg(file);
     const r = await setCells(src, await jsonArg(cells, '셀'), { sheet: opt.sheet, output: outOf(opt, src), engine: opt.engine });
     print(`셀 ${r.updated}개 씀 (${r.engine})`);
+    if (r.note) print(`참고: ${r.note}`);
     print(`저장: ${r.output}`);
   },
 
