@@ -6,11 +6,12 @@ import { randomInt } from 'node:crypto';
 const [LOW, HIGH] = [0xe000, 0xe0bc];
 const LENGTH = 12;
 
-function makeToken(avoid) {
+/** 찾을 말·바꿀 말에 없는 글자만으로 임시 표를 만드는 함수 (쌍이 수천 개일 수 있어 쓸 글자는 한 번만 고른다) */
+function tokenMaker(avoid) {
   const free = [];
   for (let c = LOW; c < HIGH; c++) if (!avoid.includes(String.fromCharCode(c))) free.push(String.fromCharCode(c));
   if (free.length < 32) throw new Error('찾을 말·바꿀 말에 특수 글자가 너무 많아 한 번에 바꿀 수 없습니다. 나누어 바꾸세요');
-  return Array.from({ length: LENGTH }, () => free[randomInt(free.length)]).join('');
+  return () => Array.from({ length: LENGTH }, () => free[randomInt(free.length)]).join('');
 }
 
 // find가 넣은 글(put)의 전부나 일부에 걸릴 수 있는지: 한쪽이 다른 쪽을 품거나 끝과 앞이 겹칠 때
@@ -26,8 +27,8 @@ function touches(find, put) {
  * 임시 표가 하나라도 바뀌지 않고 남았으면 counts가 오류를 던진다 (그 문서는 저장하면 안 된다)
  */
 export function planPairs(pairs) {
-  const all = pairs.flat().join('');
-  const tokens = pairs.map(([, put], i) => (pairs.slice(i + 1).some(([find]) => touches(find, put)) ? makeToken(all) : null));
+  let make;
+  const tokens = pairs.map(([, put], i) => (pairs.slice(i + 1).some(([find]) => touches(find, put)) ? (make ??= tokenMaker(pairs.flat().join('')))() : null));
   const back = pairs.flatMap(([, put], i) => (tokens[i] ? [{ i, pair: [tokens[i], put] }] : []));
   return {
     pairs: [...pairs.map(([find, put], i) => [find, tokens[i] ?? put]), ...back.map((b) => b.pair)],

@@ -50,9 +50,10 @@ function parse(code) {
   return sections;
 }
 
+// 긴 정수는 엑셀 화면(지수 표기)과 달리 모두 보여 준다: 주민번호·전화번호가 숫자 칸에 든 명단이 있다
 function general(n) {
   if (Number.isInteger(n) && Math.abs(n) < 1e16) return String(n);
-  return String(Number(n.toPrecision(10))).replace('e', 'E');
+  return String(Number(n.toPrecision(10))).replace(/e([+-])(\d+)$/, (_, sign, e) => `E${sign}${e.padStart(2, '0')}`);
 }
 
 const COMPARE = { '<': (a, b) => a < b, '<=': (a, b) => a <= b, '>': (a, b) => a > b, '>=': (a, b) => a >= b, '=': (a, b) => a === b, '<>': (a, b) => a !== b };
@@ -127,9 +128,10 @@ function dateText(serial, { tokens, locale }, date1904) {
   return out;
 }
 
-// 소수점 아래 d자리 반올림 (1.005 → 1.01처럼 보이는 숫자 기준)
+// 소수점 아래 d자리 반올림. 엑셀처럼 유효 15자리로 정리한 값에서 (0.285×100 → 28.5, 1.005 → 1.01)
 function fixed(n, d) {
-  const r = Math.round(Number(`${n}e${d}`)) / 10 ** d;
+  const [m, e] = Number(n.toPrecision(15)).toExponential().split('e');
+  const r = Math.round(Number(`${m}e${Number(e) + d}`)) / 10 ** d;
   return (Number.isFinite(r) ? r : n).toFixed(d);
 }
 
@@ -152,6 +154,19 @@ function fillInteger(tokens, digits, group) {
   return out.join('');
 }
 
+// 분모가 max 이하인 가장 가까운 분수: 엑셀처럼 연분수의 근사분수에서 고른다 (0.3 → 1/3)
+function nearest(x, max) {
+  let [p0, q0, num, den] = [0, 1, 1, 0];
+  for (let rest = x, i = 0; i < 40; i++) {
+    const a = Math.floor(rest + 1e-9); // 2.9999999999999973은 3
+    if (a * den + q0 > max) break;
+    [p0, q0, num, den] = [num, den, a * num + p0, a * den + q0];
+    if (rest - a < 1e-9) break;
+    rest = 1 / (rest - a);
+  }
+  return { num, den };
+}
+
 function fraction(n, tokens) {
   const slash = tokens.findIndex((t) => t.v === '/');
   const after = tokens.slice(slash + 1);
@@ -159,12 +174,7 @@ function fraction(n, tokens) {
   const max = 10 ** after.filter((t) => t.t === 'digit').length - 1;
   const whole = tokens.slice(0, slash).some((t) => t.v === ' ');
   const base = whole ? Math.floor(n) : 0;
-  let best = { num: 0, den: 1, err: Infinity };
-  for (let den = fixedDen || 1; den <= (fixedDen || Math.min(max, 999)); den++) {
-    const num = Math.round((n - base) * den);
-    const err = Math.abs(n - base - num / den);
-    if (err < best.err - 1e-12) best = { num, den, err };
-  }
+  const best = fixedDen ? { num: Math.round((n - base) * fixedDen), den: fixedDen } : nearest(n - base, max);
   const carry = whole && best.num === best.den;
   const w = base + (carry ? 1 : 0);
   if (!whole) return `${best.num}/${best.den}`;

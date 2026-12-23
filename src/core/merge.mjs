@@ -1,12 +1,14 @@
 // merge.mjs — 명단(xlsx·csv) 한 줄마다 양식 한 장을 채운다 (파일 엔진만. Office·한글은 PDF를 만들 때만).
 //   양식·명단과 이미 있는 파일은 덮어쓰지 않는다. 한 줄이 실패해도 나머지는 계속한다.
-import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
-import { convertDocument, extOf, fillFields, listFields, unreachedNote } from './index.mjs';
-import { decodeText, parseCsv } from './officefile.mjs';
+import { convertDocument, extOf, fillFields, Hwp, isHwp, listFields, unreachedNote } from './index.mjs';
+import { decodeText, parseCsv, PLACEHOLDER } from './officefile.mjs';
 import { cleanDocName, fileNameProblem } from './create.mjs';
 import { BUILTIN_FORMATS, showValue } from './cellshow.mjs';
 
@@ -28,6 +30,32 @@ const isBlank = (v) => !String(v).trim();
 
 const unxml = (s) => s.replace(/&(amp|lt|gt|quot|apos);|&#(\d+);|&#x([0-9a-f]+);/gi,
   (m, n, d, h) => (n ? { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[n.toLowerCase()] : String.fromCodePoint(d ? Number(d) : parseInt(h, 16))));
+
+// 값이 없는 칸·줄. 서식만 칠한 빈 줄이 100만 줄이어도 읽을 수 있게 exceljs에 넘기기 전에 버린다
+const EMPTY_CELL = /<(?:\w+:)?c(?=\s)(?=[^>]*\sr=)[^>]*?(?:\/>|>\s*<\/(?:\w+:)?c>)/g;
+const EMPTY_ROW = /<(?:\w+:)?row(?=\s)(?=[^>]*\sr=)[^>]*?(?:\/>|>\s*<\/(?:\w+:)?row>)/g;
+// 읽기에 필요 없고, 열 전체에 건 것은 exceljs가 칸마다 펼쳐 몇 분씩 걸리는 부분
+const IGNORED_NODES = ['dataValidations', 'conditionalFormatting', 'extLst', 'hyperlinks', 'headerFooter', 'rowBreaks',
+  'pageMargins', 'pageSetup', 'printOptions', 'picture', 'drawing', 'tableParts', 'autoFilter', 'sheetProtection'];
+
+// 시트 XML을 조각으로 풀면서 빈 칸·줄을 뺀다 (통째로 풀면 메모리를 몇 GB 쓴다)
+function slimSheet(file) {
+  return new Promise((done, failed) => {
+    const decoder = new StringDecoder('utf8');
+    const out = [];
+    let rest = ''; let rowTag = null;
+    const keep = (xml) => out.push(xml.replace(EMPTY_CELL, '').replace(EMPTY_ROW, ''));
+    file.nodeStream('nodebuffer')
+      .on('data', (chunk) => {
+        rest += decoder.write(chunk);
+        rowTag ??= /<(\w+:)?sheetData/.exec(rest)?.[0].replace('sheetData', 'row') ?? null;
+        const cut = rowTag && rest.length > 65536 ? rest.lastIndexOf(rowTag) : 0;
+        if (cut > 0) { keep(rest.slice(0, cut)); rest = rest.slice(cut); }
+      })
+      .on('error', failed)
+      .on('end', () => { keep(rest + decoder.end()); done(out.join('')); });
+  });
+}
 
 // exceljs는 날짜 서식을 보면 값을 Date로 바꾸면서 글 결과를 잃고, 기본 제공 서식 몇 개를 모른다.
 // 서식을 모두 날짜가 아닌 표식("ok:번호")으로 바꿔 읽은 뒤, 원래 서식 코드로 직접 글을 만든다.
@@ -54,9 +82,13 @@ async function loadWorkbook(path) {
     if (used.size) xml = xml.replace(/<(?:\w+:)?fonts[\s>/]/, (m) => list + m);
     zip.file('xl/styles.xml', xml);
   }
-  const date1904 = /<(?:\w+:)?workbookPr\s[^>]*date1904="(1|true)"/.test((await zip.file('xl/workbook.xml')?.async('string')) ?? '');
+  const book = (await zip.file('xl/workbook.xml')?.async('string')) ?? '';
+  const date1904 = /<(?:\w+:)?workbookPr\s[^>]*date1904="(1|true)"/.test(book);
+  // 인쇄 영역·거르기 범위 이름도 칸마다 펼치므로 뺀다
+  if (book) zip.file('xl/workbook.xml', book.replace(/<((?:\w+:)?)definedNames>[\s\S]*?<\/\1definedNames>/, ''));
+  for (const f of zip.file(/^xl\/worksheets\/[^/]+\.xml$/)) zip.file(f.name, await slimSheet(f));
   const wb = new ExcelJS.Workbook();
-  await wb.xlsx.load(await zip.generateAsync({ type: 'nodebuffer' }));
+  await wb.xlsx.load(await zip.generateAsync({ type: 'nodebuffer' }), { ignoreNodes: IGNORED_NODES });
   const codeOf = (numFmt) => {
     const id = /^"ok:(\d+)"$/.exec(numFmt ?? '')?.[1];
     return id ? custom[id] ?? BUILTIN_FORMATS[id] : numFmt;
@@ -88,6 +120,7 @@ async function xlsxGrid(path, sheet) {
   const ws = sheet ? all.find((w) => w.name === sheet) : all.find((w) => w.state === 'visible') ?? all[0];
   if (!ws) throw fail('NO_SHEET', `명단에 ‘${sheet ?? ''}’ 시트가 없어요`);
   const grid = [];
+  const hiddenRows = new Set(); // 숨겼거나 거른 줄
   let width = 0;
   ws.eachRow((row, r) => {
     const values = [];
@@ -96,8 +129,9 @@ async function xlsxGrid(path, sheet) {
       if (!isBlank(values[c - 1])) width = Math.max(width, c);
     });
     grid[r - 1] = values;
+    if (row.hidden) hiddenRows.add(r);
   });
-  return { grid, width, sheet: ws.name, sheets: all.map((w) => w.name) };
+  return { grid, hiddenRows, width, sheet: ws.name, sheets: all.map((w) => w.name) };
 }
 
 function csvGrid(path) {
@@ -105,14 +139,14 @@ function csvGrid(path) {
   const first = text.split(/\r?\n|\r/).find((l) => l.trim()) ?? '';
   const sep = first.includes(',') ? ',' : first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
   const grid = parseCsv(text, sep).map((row) => row.map((v) => v.replace(/\r\n?/g, '\n')));
-  return { grid, width: 0, sheet: null, sheets: [] };
+  return { grid, hiddenRows: new Set(), width: 0, sheet: null, sheets: [] };
 }
 
 const letter = (n) => { let s = ''; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
 
 /**
- * 명단 읽기 → { path, sheet, sheets, columns, rows: [{ line(파일의 줄 번호), values: [화면에 보이는 글] }] }
- * 첫 번째 비어 있지 않은 줄이 열 이름, 빈 줄은 건너뛴다.
+ * 명단 읽기 → { path, sheet, sheets, columns, rows: [{ line(파일의 줄 번호), values: [화면에 보이는 글] }], hidden(뺀 숨긴 줄 수) }
+ * 첫 번째 비어 있지 않은 줄이 열 이름. 빈 줄과 숨겼거나 거른 줄은 건너뛴다.
  */
 export async function readRoster(path, { sheet } = {}) {
   path = resolve(path);
@@ -127,7 +161,8 @@ export async function readRoster(path, { sheet } = {}) {
   }
   const filled = [];
   read.grid.forEach((values, i) => { if (values?.some((v) => v !== undefined && !isBlank(v))) filled.push({ line: i + 1, values }); });
-  const [head, ...body] = filled;
+  const [head, ...body] = filled.filter((r) => !read.hiddenRows.has(r.line));
+  const hidden = head ? filled.filter((r) => r.line > head.line && read.hiddenRows.has(r.line)).length : 0;
   // csv는 머리줄의 빈 끝 칸도 열로 센다 (이름,이름, → 3열)
   let width = head ? Math.max(read.width, isCsv ? head.values.length : 0) : 0;
   if (isCsv) for (const r of body) for (let c = r.values.length; c > width; c--) if (!isBlank(r.values[c - 1])) width = c;
@@ -139,7 +174,7 @@ export async function readRoster(path, { sheet } = {}) {
     columns.push(name);
   }
   const rows = body.map((r) => ({ line: r.line, values: columns.map((_, c) => r.values[c] ?? '') }));
-  return { path, sheet: read.sheet, sheets: read.sheets, columns, rows };
+  return { path, sheet: read.sheet, sheets: read.sheets, columns, rows, hidden };
 }
 
 // ── 계획 ─────────────────────────────────────────────────
@@ -160,6 +195,65 @@ async function templateFields(template) {
   }
 }
 
+// ── 채우지 못하는 자리 ───────────────────────────────────
+
+// XML 부품의 글을 문단·칸 단위로 (여러 조각으로 나뉜 {{이름}}도 이어서 본다)
+const BLOCK_END = /<\/(?:\w+:)?(?:p|si|is|f|c|v|pt|text|comment|(?:odd|even|first)(?:Header|Footer))>/g;
+const xmlTexts = (xml) => xml.replace(/<((?:\w+:)?(?:delText|instrText|rPh))[\s>][\s\S]*?<\/\1>/g, '')
+  .replace(BLOCK_END, '\0').replace(/<[^>]*>/g, '').split('\0').map(unxml);
+
+// 부품 이름 → 사람이 아는 자리 이름
+const PLACES = [
+  [/slideLayouts\//, '슬라이드 레이아웃'], [/slideMasters\//, '슬라이드 마스터'], [/notesMasters\/|handoutMasters\//, '노트 마스터'],
+  [/comments/i, '메모'], [/charts?\//, '차트'], [/diagrams\//, 'SmartArt'], [/drawings\//, '그림·글상자'],
+  [/header\d*\.xml$|footer\d*\.xml$/, '머리글·바닥글'], [/^ppt\//, '슬라이드'], [/^xl\//, '시트'], [/^word\//, '본문'],
+];
+const HIDDEN_PARTS = /^(docProps|customXml)\/|\/(theme|glossary|tags)\/|styles\.xml$|Content_Types/;
+
+async function zipLeftovers(path, add) {
+  const zip = await JSZip.loadAsync(readFileSync(path));
+  for (const f of zip.file(/\.xml$/)) {
+    if (HIDDEN_PARTS.test(f.name)) continue;
+    let xml = await f.async('string');
+    if (!xml.includes('{')) continue;
+    const place = PLACES.find(([re]) => re.test(f.name))?.[1] ?? '다른 곳';
+    if (/^xl\/worksheets\//.test(f.name)) {
+      xml = xml.replace(/<((?:\w+:)?)headerFooter[\s>][\s\S]*?<\/\1headerFooter>/g, (part) => { add(xmlTexts(part), '시트 머리글·바닥글'); return ''; });
+      xml = xml.replace(/<((?:\w+:)?f)(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/\1>/g, (part) => { add(xmlTexts(part), '시트 수식'); return ''; });
+      xml = xml.replace(/<((?:\w+:)?v)>[\s\S]*?<\/\1>/g, ''); // 수식의 저장된 결과와 번호
+    }
+    add(xmlTexts(xml), place);
+  }
+}
+
+function hwpLeftovers(path, fields, add) {
+  const h = Hwp.open(path);
+  try {
+    add([h.text()], '본문');
+    for (const a of h.asideTexts()) add([a.text], a.where);
+    // 머리말 같은 곳의 누름틀은 글에 {{}}가 없다
+    for (const a of h.aside()) add(a.fields.filter((f) => fields.includes(f)).map((f) => `{{${f}}}`), a.where);
+  } finally { h.close(); }
+}
+
+/**
+ * 빈 값으로 한 번 채워 보고 → { fields: 채울 수 있는 칸, unreachable: ['이름 (자리)'] }
+ * 채운 뒤에도 남은 {{이름}}이 엔진이 닿지 않는 자리다.
+ */
+async function inspectTemplate(template) {
+  const listed = await templateFields(template);
+  const work = mkdtempSync(join(tmpdir(), 'officekit-merge-'));
+  try {
+    const trial = join(work, `trial.${extOf(template)}`);
+    const { missing } = await fillFields(template, Object.fromEntries(listed.map((f) => [f, ''])), { output: trial, engine: 'file' });
+    const found = new Set();
+    const add = (texts, place) => { for (const t of texts) for (const m of t.matchAll(PLACEHOLDER)) found.add(`${m[1]} (${place})`); };
+    if (isHwp(extOf(template))) hwpLeftovers(trial, listed, add);
+    else await zipLeftovers(trial, add);
+    return { fields: listed.filter((f) => !missing.includes(f)), unreachable: [...found] };
+  } finally { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); }
+}
+
 // 틀에 값을 넣어 만든 글을 Windows에서 쓸 수 있는 파일 이름(확장자 제외)으로
 function safeName(raw, ext, fallback, max) {
   const trim = (s) => s.replace(/[.\s]+$/, '').trim();
@@ -169,16 +263,17 @@ function safeName(raw, ext, fallback, max) {
   return n;
 }
 
-// 있는 파일·taken에 든 이름을 피해 'a.x' → 'a (2).x'
-function freePath(folder, stem, ext, taken) {
-  for (let n = 1; ; n++) {
+// 있는 파일·taken에 든 이름을 피해 'a.x' → 'a (2).x'. last: 이름마다 마지막에 쓴 번호 (같은 이름이 많아도 처음부터 다시 세지 않게)
+function freePath(folder, stem, ext, taken, last) {
+  const key = keyOf(join(folder, `${stem}.${ext}`));
+  for (let n = (last?.get(key) ?? 0) + 1; ; n++) {
     const p = join(folder, `${stem}${n > 1 ? ` (${n})` : ''}.${ext}`);
-    if (!taken(p)) return p;
+    if (!taken(p)) { last?.set(key, n); return p; }
   }
 }
 
 /**
- * 만들기 전 계획 → { template, roster(명단 경로), outDir, fields, unmatched, items: [{ line, out, values: {칸: 값}, empty: [값이 빈 칸] }] }
+ * 만들기 전 계획 → { template, roster(명단 경로), outDir, fields, unreachable: ['이름 (자리)'], hidden, unmatched, items: [{ line, out, values: {칸: 값}, empty: [값이 빈 칸] }] }
  * roster: readRoster() 결과. map: { 칸: 열 이름 | '' (비워 두기) }, 없는 칸은 이름으로 짝짓는다.
  * name: 파일 이름 틀 ({{열 이름}}, {{번호}})
  */
@@ -186,7 +281,8 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
   if (!outDir) throw fail('NO_FOLDER', '저장할 폴더를 골라 주세요');
   template = resolve(template);
   outDir = resolve(outDir);
-  const fields = await templateFields(template);
+  const { fields, unreachable } = await inspectTemplate(template);
+  if (!fields.length && unreachable.length) throw fail('NO_FIELDS', `채울 수 있는 칸이 없어요. 이 자리의 칸은 채우지 못해요: ${unreachable.join(', ')}. 본문이나 표 안에 적어 주세요`);
   if (!fields.length) throw fail('NO_FIELDS', `이 양식에는 채울 칸이 없어요. 값이 들어갈 자리에 ${FIELD_EXAMPLE}처럼 적거나 한글 누름틀을 넣어 주세요`);
   const { columns, rows } = roster;
   if (!rows.length) throw fail('NO_ROWS', '명단에 만들 줄이 없어요. 첫 줄은 열 이름, 그 아래 줄부터 값이에요');
@@ -212,12 +308,13 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
 
   const width = String(rows.length).length;
   const used = new Set();
+  const last = new Map();
   const items = rows.map((row, i) => {
     const at = (column) => (column ? row.values[columns.indexOf(column)] ?? '' : '');
     const number = String(i + 1).padStart(width, '0');
     const raw = pattern.replace(tokens, (_, token) => (token === '번호' ? number : at(findColumn(token, columns))));
     const stem = safeName(raw, ext, safeName(`${base}_${number}`, ext, number, max), max);
-    const out = freePath(outDir, stem, ext, (p) => used.has(keyOf(p)) || exists(p));
+    const out = freePath(outDir, stem, ext, (p) => used.has(keyOf(p)) || exists(p), last);
     used.add(keyOf(out));
     return {
       line: row.line,
@@ -226,7 +323,7 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
       empty: chosen.filter(([, c]) => c && isBlank(at(c))).map(([f]) => f),
     };
   });
-  return { template, roster: roster.path ?? null, outDir, fields, unmatched, items };
+  return { template, roster: roster.path ?? null, outDir, fields, unreachable, hidden: roster.hidden ?? 0, unmatched, items };
 }
 
 // ── 만들기 ───────────────────────────────────────────────
@@ -238,7 +335,8 @@ function placeNew(tmp, want) {
   for (;;) {
     const existed = existsSync(out);
     try { copyFileSync(tmp, out, constants.COPYFILE_EXCL); return out; } catch (e) {
-      if (e?.code !== 'EEXIST') { if (!existed) drop(out); throw e; } // 반쯤 쓴 파일은 남기지 않는다
+      // 그 사이에 같은 이름의 파일·폴더가 생겼으면 다음 번호. 그 밖에는 반쯤 쓴 파일을 남기지 않고 알린다
+      if (e?.code !== 'EEXIST' && !existed) { drop(out); throw e; }
       out = freePath(dirname(want), basename(want, ext), ext.slice(1), existsSync);
     }
   }
@@ -265,7 +363,8 @@ async function makeOne(plan, item) {
     const notes = [];
     if (out !== item.out) notes.push(`같은 이름의 파일이 이미 있어 ‘${basename(out)}’로 저장`);
     if (item.empty.length) notes.push(`값이 빈 칸: ${item.empty.join(', ')}`);
-    if (r.unreached) notes.push(unreachedNote(r.unreached));
+    if (plan.unreachable.length) notes.push(`채우지 못하는 자리라 그대로 남았어요: ${plan.unreachable.join(', ')}`);
+    else if (r.unreached) notes.push(unreachedNote(r.unreached));
     return { out, notes };
   } finally { drop(tmp); }
 }
@@ -285,8 +384,9 @@ async function makePdf(out, convert) {
 export async function runMerge(plan, { pdf = false, onProgress, isCancelled, convert = convertDocument } = {}) {
   if (plan.unmatched.length) throw fail('UNMATCHED', `짝이 없는 칸이 있어요. 열을 고르거나 비워 두기를 골라 주세요: ${plan.unmatched.join(', ')}`);
   if (plan.roster && !existsSync(plan.roster)) throw fail('NO_ROSTER', `명단 파일이 없습니다: ${plan.roster}`);
-  const now = await templateFields(plan.template);
-  if (now.length !== plan.fields.length || now.some((f) => !plan.fields.includes(f))) {
+  const now = await inspectTemplate(plan.template);
+  const same = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+  if (!same(now.fields, plan.fields) || !same(now.unreachable, plan.unreachable)) {
     throw fail('TEMPLATE_CHANGED', '미리 확인한 뒤에 양식의 칸이 바뀌었어요. 다시 확인해 주세요');
   }
   try { mkdirSync(plan.outDir, { recursive: true }); } catch (e) { throw fail('NO_FOLDER', `저장할 폴더를 만들지 못했어요: ${plan.outDir}`, e); }
@@ -303,7 +403,8 @@ export async function runMerge(plan, { pdf = false, onProgress, isCancelled, con
     } catch (err) {
       Object.assign(result, { status: 'fail', notes: [reason(err)] });
     }
-    if (pdf && result.status === 'ok') {
+    if (pdf && result.status === 'ok' && isCancelled?.()) result.notes.push('멈춰서 PDF는 만들지 않았어요');
+    else if (pdf && result.status === 'ok') {
       try {
         const made = await makePdf(result.out, convert);
         result.pdf = made.pdf;
@@ -324,7 +425,7 @@ const STATUS_KO = { ok: '만듦', fail: '실패', cancelled: '취소' };
 export function mergeReportCsv(results) {
   const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const head = ['결과', '줄', '파일', 'PDF', '메모'];
-  const rows = results.map((r) => [STATUS_KO[r.status] ?? r.status, r.line, r.out, r.pdf ?? '', (r.notes ?? []).join(' / ')]);
+  const rows = results.map((r) => [STATUS_KO[r.status] ?? r.status, r.line, r.status === 'ok' ? r.out : '', r.pdf ?? '', (r.notes ?? []).join(' / ')]);
   return `\ufeff${[head, ...rows].map((row) => row.map(q).join(',')).join('\r\n')}\r\n`;
 }
 
@@ -332,7 +433,11 @@ export function mergeReportCsv(results) {
 export function writeMergeReport(path, results) {
   path = resolve(path);
   const ext = extname(path);
-  const out = ext ? freePath(dirname(path), basename(path, ext), ext.slice(1), existsSync) : path;
-  writeFileSync(out, mergeReportCsv(results), { encoding: 'utf8', flag: 'wx' });
+  if (ext.toLowerCase() !== '.csv') throw fail('BAD_REPORT', '보고서 파일 이름은 .csv로 끝나야 해요');
+  if (!existsSync(dirname(path))) throw fail('NO_FOLDER', `보고서를 저장할 폴더가 없어요: ${dirname(path)}`);
+  const out = freePath(dirname(path), basename(path, ext), ext.slice(1), existsSync);
+  try { writeFileSync(out, mergeReportCsv(results), { encoding: 'utf8', flag: 'wx' }); } catch (e) {
+    throw fail('BAD_REPORT', `보고서를 저장하지 못했어요: ${reason(e)}`, e);
+  }
   return out;
 }

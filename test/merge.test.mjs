@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
+import { hidden, makeHwpx } from './helpers/hwpx.mjs';
 import { createDocument, readDocument, convertDocument } from '../src/core/index.mjs';
 import { readRoster, matchFields, planMerge, runMerge, mergeReportCsv, writeMergeReport, MERGE_MAX_ROWS } from '../src/core/merge.mjs';
 
@@ -222,6 +224,7 @@ describe('만들기', () => {
         await convertDocument(join(d, 's.hwpx'), f);
       } else await createDocument(f, md);
       const p = await planMerge({ template: f, roster: await readRoster(csv('성명,학번\n홍길동,0012\n')), outDir: join(d, 'out') });
+      assert.deepEqual(p.unreachable, []);
       const { results, summary } = await runMerge(p);
       assert.deepEqual(summary, { total: 1, ok: 1, fail: 0, cancelled: 0 }, results[0].notes.join());
       assert.ok(results[0].out.endsWith(`.${ext}`));
@@ -309,5 +312,165 @@ describe('만들기', () => {
     assert.equal(readFileSync(list, 'utf8'), 'keep');
     assert.match(got, /명단 \(2\)\.csv$/);
     assert.equal(readFileSync(got, 'utf8'), s);
+  });
+});
+
+// ZIP 안의 부품을 고쳐 엔진이 만들지 않는 구조(머리글·레이아웃 등)를 넣는다
+async function patch(path, part, edit) {
+  const zip = await JSZip.loadAsync(readFileSync(path));
+  zip.file(part, edit(zip.file(part) ? await zip.file(part).async('string') : ''));
+  writeFileSync(path, await zip.generateAsync({ type: 'nodebuffer' }));
+}
+
+describe('채우지 못하는 자리', () => {
+  const roster = async () => readRoster(csv('성명,학번,부서\n가,1,총무\n'));
+
+  test('xlsx: 머리글과 수식 안의 {{…}}는 알리고, 닿는 칸은 채운다', async () => {
+    const d = dir();
+    const f = join(d, '양식.xlsx');
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('s');
+    ws.getCell('A1').value = '{{성명}} {{학번}}';
+    ws.getCell('A2').value = { formula: 'IF(1,"{{학번}}")', result: '{{학번}}' };
+    ws.headerFooter.oddHeader = '&C{{부서}} 신청서';
+    await wb.xlsx.writeFile(f);
+    const p = await planMerge({ template: f, roster: await roster(), outDir: join(d, 'out') });
+    assert.deepEqual(p.fields, ['성명', '학번']);
+    assert.deepEqual(p.unreachable.sort(), ['부서 (시트 머리글·바닥글)', '학번 (시트 수식)']);
+    const { results, summary } = await runMerge(p);
+    assert.equal(summary.ok, 1, results[0].notes.join());
+    assert.match(results[0].notes.join(), /부서 \(시트 머리글·바닥글\)/);
+    assert.match(await text(results[0].out), /가 1/);
+  });
+
+  test('pptx: 레이아웃·마스터의 {{…}}', async () => {
+    const d = dir();
+    const f = join(d, '양식.pptx');
+    await createDocument(f, '# 제목\n\n{{성명}}');
+    const add = (xml) => xml.replace('</p:spTree>', '<p:sp><p:nvSpPr><p:cNvPr id="99" name="x"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>{{부</a:t></a:r><a:r><a:t>서}}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>');
+    await patch(f, 'ppt/slideLayouts/slideLayout1.xml', add);
+    await patch(f, 'ppt/slideMasters/slideMaster1.xml', add);
+    const p = await planMerge({ template: f, roster: await roster(), outDir: join(d, 'out') });
+    assert.deepEqual(p.fields, ['성명']);
+    assert.deepEqual(p.unreachable.sort(), ['부서 (슬라이드 레이아웃)', '부서 (슬라이드 마스터)']);
+    const { results } = await runMerge(p);
+    assert.equal(results[0].status, 'ok');
+    assert.match(results[0].notes.join(), /슬라이드 마스터/);
+  });
+
+  test('xlsx: 메모와 그림 글상자', async () => {
+    const d = dir();
+    const f = join(d, '양식.xlsx');
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('s');
+    ws.getCell('A1').value = '{{성명}}';
+    ws.getCell('A1').note = '{{학번}} 확인';
+    await wb.xlsx.writeFile(f);
+    await patch(f, 'xl/drawings/drawing9.xml', () => '<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><a:p><a:r><a:t>{{부서}}</a:t></a:r></a:p></xdr:wsDr>');
+    const p = await planMerge({ template: f, roster: await roster(), outDir: join(d, 'out') });
+    assert.deepEqual(p.unreachable.sort(), ['부서 (그림·글상자)', '학번 (메모)']);
+  });
+
+  test('채울 수 있는 칸이 하나도 없으면 그 자리를 알려 준다', async () => {
+    const d = dir();
+    const f = join(d, '양식.xlsx');
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('s').headerFooter.oddHeader = '&C{{부서}}';
+    await wb.xlsx.writeFile(f);
+    await assert.rejects(planMerge({ template: f, roster: await roster(), outDir: d }), (e) => e.code === 'NO_FIELDS' && e.message.includes('부서 (시트 머리글·바닥글)'));
+  });
+
+  test('hwpx: 엔진이 닿지 않는 자리(숨은 설명)는 알리고 나머지는 채운다', async () => {
+    const d = dir();
+    const f = join(d, '양식.hwpx');
+    await makeHwpx(f, { body: '{{성명}}', extra: hidden('{{학번}}') });
+    const p = await planMerge({ template: f, roster: await roster(), outDir: join(d, 'out') });
+    assert.deepEqual([p.fields, p.unreachable], [['성명'], ['학번 (숨은 설명)']]);
+    const { results } = await runMerge(p);
+    assert.equal(results[0].status, 'ok', results[0].notes.join());
+    assert.match(results[0].notes.join(), /학번 \(숨은 설명\)/);
+  });
+
+  test('다 채울 수 있으면 unreachable은 비어 있다', async () => {
+    assert.deepEqual((await plan('성명,학번\n가,1\n')).unreachable, []);
+  });
+});
+
+describe('숨긴 줄과 큰 명단', () => {
+  async function xlsx(rows, edit) {
+    const p = join(dir(), '명단.xlsx');
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('s');
+    ws.addRows(rows);
+    edit?.(ws);
+    await wb.xlsx.writeFile(p);
+    return p;
+  }
+
+  test('숨긴 줄·거른 줄은 빼고 몇 줄인지 돌려준다', async () => {
+    const p = await xlsx([['성명', '학번'], ['가', 1], ['숨김', 2], ['나', 3], [], ['거름', 4]], (ws) => {
+      ws.getRow(3).hidden = true; ws.getRow(5).hidden = true; ws.getRow(6).hidden = true;
+      ws.autoFilter = 'A1:B6';
+    });
+    const r = await readRoster(p);
+    assert.deepEqual(r.rows.map((x) => [x.line, x.values[0]]), [[2, '가'], [4, '나']]);
+    assert.equal(r.hidden, 2); // 숨긴 빈 줄은 세지 않는다
+    assert.equal((await planMerge({ template: form, roster: r, outDir: dir() })).hidden, 2);
+    assert.equal((await readRoster(csv('성명\n가\n'))).hidden, 0);
+  });
+
+  test('서식만 있는 빈 줄과 열 전체 유효성 검사가 많아도 빨리 읽는다', async () => {
+    const p = await xlsx([['성명', '학번'], ['가', 1]]);
+    await patch(p, 'xl/worksheets/sheet1.xml', (xml) => {
+      const empty = Array.from({ length: 200_000 }, (_, i) => {
+        const r = i + 3;
+        return `<row r="${r}">${'ABCDEFGHIJ'.split('').map((c) => `<c r="${c}${r}" s="0"/>`).join('')}</row>`;
+      }).join('');
+      const checks = Array.from({ length: 10 }, (_, i) => `<dataValidation type="list" sqref="${'CDEFGHIJKL'[i]}1:${'CDEFGHIJKL'[i]}1048576"><formula1>"a,b"</formula1></dataValidation>`).join('');
+      return xml.replace('</sheetData>', `${empty}<row r="300000"><c r="A300000" t="inlineStr"><is><t>끝</t></is></c></row></sheetData><dataValidations count="10">${checks}</dataValidations>`);
+    });
+    const start = Date.now();
+    const r = await readRoster(p);
+    assert.ok(Date.now() - start < 20_000, `${Date.now() - start} ms`);
+    assert.deepEqual(r.rows.map((x) => [x.line, x.values[0]]), [[2, '가'], [300000, '끝']]);
+  });
+});
+
+describe('작은 것들', () => {
+  test('같은 이름 1,000줄 + 이미 있는 파일: 번호를 기억해 확인 횟수가 줄 수에 비례', async () => {
+    let calls = 0;
+    const out = dir();
+    const taken = new Set([join(out, '가.hwpx'), ...Array.from({ length: 999 }, (_, i) => join(out, `가 (${i + 2}).hwpx`))]);
+    const p = await plan(`성명,학번\n${'가,1\n'.repeat(1000)}`, { name: '{{성명}}', outDir: out, exists: (x) => { calls++; return taken.has(x); } });
+    assert.equal(basename(p.items[999].out), '가 (2000).hwpx');
+    assert.ok(calls < 3000, String(calls));
+  });
+
+  test('멈춘 뒤에는 PDF 변환을 시작하지 않는다', async () => {
+    const p = await plan('성명,학번\n가,1\n나,2\n');
+    let asked = 0; let converted = 0;
+    const { results } = await runMerge(p, { pdf: true, convert: async () => { converted++; }, isCancelled: () => ++asked > 1 });
+    assert.equal(converted, 0);
+    assert.deepEqual(results.map((r) => r.status), ['ok', 'cancelled']);
+    assert.match(results[0].notes.join(), /PDF/);
+  });
+
+  test('계획 뒤에 같은 이름의 폴더가 생기면 다음 번호', async () => {
+    const p = await plan('성명,학번\n가,1\n', { name: '{{성명}}' });
+    mkdirSync(join(p.outDir, '가.hwpx'));
+    const { results } = await runMerge(p);
+    assert.equal(results[0].status, 'ok', results[0].notes.join());
+    assert.equal(basename(results[0].out), '가 (2).hwpx');
+  });
+
+  test('보고서: 만들지 못한 줄은 파일 칸이 비고, 폴더·확장자 문제는 한국어로', () => {
+    const rows = ['fail', 'cancelled'].map((status) => ({ line: 2, out: 'C:\\x.hwpx', status, notes: [], pdf: null }));
+    assert.doesNotMatch(mergeReportCsv(rows), /x\.hwpx/);
+    assert.throws(() => writeMergeReport(join(dir(), '없는 폴더', 'r.csv'), rows), code('NO_FOLDER'));
+    assert.throws(() => writeMergeReport(join(dir(), '보고서'), rows), code('BAD_REPORT'));
+    const existing = join(dir(), '보고서');
+    writeFileSync(existing, 'keep');
+    assert.throws(() => writeMergeReport(existing, rows), code('BAD_REPORT'));
+    assert.equal(readFileSync(existing, 'utf8'), 'keep');
   });
 });

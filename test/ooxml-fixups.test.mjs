@@ -621,6 +621,20 @@ describe('xlsx — 차트 범위 (편집기에서 데이터 범위 안에 행을
     assert.match(chart, /<c:tx><c:strRef><c:f>집행현황!\$B\$3<\/c:f>/);
   });
 
+  test('행 차례만 바뀌었으면(정렬) 범위는 그대로', async () => {
+    const inner = (xml, ref) => new RegExp(`<c r="${ref}"[^>]*>([\\s\\S]*?)</c>`).exec(xml)[1];
+    const reorder = (order) => mutate(orig, async (z, read) => {
+      const xml = await read('xl/worksheets/sheet1.xml');
+      z.file('xl/worksheets/sheet1.xml', xml.replace(/(<c r="A([4-9])"[^>]*>)([\s\S]*?)(<\/c>)/g, (_m, a, r, _v, b) => a + inner(xml, `A${order[r - 4]}`) + b));
+    });
+    for (const order of [[4, 5, 6, 7, 9, 8], [5, 4, 6, 7, 8, 9], [9, 8, 7, 6, 5, 4]]) {
+      const saved = await reorder(order);
+      const before = chartRefs((await unzip(saved)).text('xl/charts/chart1.xml'));
+      const r = await fixOoxml(saved, 'xlsx', { original: orig });
+      assert.deepEqual([r.warnings, chartRefs((await unzip(r.bytes)).text('xl/charts/chart1.xml'))], [[], before], order.join());
+    }
+  });
+
   test('원본에도 같은 범위 글로 있던 길이 차이는 사용자가 만든 것 → 그대로, 자리가 어긋나면 경고만', async () => {
     const odd = await mutate(CARRY('chart-rowhead.saved.xlsx'), async (z, read) => {
       z.file('xl/charts/chart1.xml', (await read('xl/charts/chart1.xml')).replaceAll('집행현황!$A$4:$A$9', '집행현황!$A$5:$A$9'));

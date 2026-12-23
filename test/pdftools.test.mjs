@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFHexString, PDFName } from 'pdf-lib';
 import { parsePages, mergePdfs, extractPages, deletePages, rotatePages, pdfPageCount } from '../src/core/pdftools.mjs';
 import { readPdf } from '../src/core/pdffile.mjs';
 import { ROOT } from './helpers/fixtures.mjs';
@@ -28,6 +28,72 @@ test('parsePages: 범위·낱쪽·끝까지·전체, 틀리면 한국어 오류'
   assert.deepEqual(parsePages(' 2 쪽 ', 3), [1]);
   assert.throws(() => parsePages('7', 6), /범위를 벗어났습니다/);
   assert.throws(() => parsePages('a-b', 6), /알아볼 수 없습니다/);
+});
+
+/** 3쪽: 쪽마다 입력 칸·글, 책갈피 3개, 제목. 1쪽에는 3쪽으로 가는 링크 */
+async function richPdf(path) {
+  const d = await PDFDocument.create();
+  d.setTitle('계약서'); d.setAuthor('김담당');
+  const ctx = d.context;
+  const pages = [0, 1, 2].map((i) => d.addPage([300 + i, 400]));
+  pages.forEach((p, i) => {
+    p.drawText(`PAGE-${i + 1}-SECRET`, { x: 20, y: 300 });
+    const f = d.getForm().createTextField(`칸${i + 1}`);
+    f.setText(String(i + 1)); f.addToPage(p, { x: 20, y: 100, width: 100, height: 20 });
+  });
+  pages[0].node.addAnnot(ctx.register(ctx.obj({ Type: 'Annot', Subtype: 'Link', Rect: [0, 0, 9, 9], Dest: [pages[2].ref, 'Fit'] })));
+  const root = ctx.nextRef(); const items = pages.map(() => ctx.nextRef());
+  items.forEach((ref, i) => ctx.assign(ref, ctx.obj({ Title: PDFHexString.fromText(`장 ${i + 1}`), Parent: root, Dest: [pages[i].ref, 'Fit'],
+    ...(i ? { Prev: items[i - 1] } : {}), ...(items[i + 1] ? { Next: items[i + 1] } : {}) })));
+  ctx.assign(root, ctx.obj({ Type: 'Outlines', First: items[0], Last: items[2], Count: 3 }));
+  d.catalog.set(PDFName.of('Outlines'), root);
+  writeFileSync(path, await d.save({ useObjectStreams: false }));
+}
+function outlineOf(d) {
+  const out = [];
+  const root = d.catalog.lookup(PDFName.of('Outlines'));
+  for (let x = root?.lookup(PDFName.of('First')); x; x = x.lookup(PDFName.of('Next'))) out.push([x.lookup(PDFName.of('Title')).decodeText(), d.getPages().findIndex((p) => p.ref === x.lookup(PDFName.of('Dest'))?.get(0)) + 1]);
+  return out;
+}
+
+test('쪽을 지워도 입력 칸·책갈피·제목은 남고, 지운 쪽의 글은 파일에 남지 않는다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'officekit-pdft-'));
+  try {
+    const a = join(dir, 'a.pdf'); await richPdf(a);
+    const r = await deletePages(a, '2-3', join(dir, '지운.pdf'));
+    assert.deepEqual([r.pages, r.notes], [1, []]);
+    const one = await PDFDocument.load(readFileSync(r.output), { updateMetadata: false });
+    assert.deepEqual([one.getTitle(), one.getAuthor()], ['계약서', '김담당']);
+    assert.deepEqual(one.getForm().getFields().map((f) => [f.getName(), f.getText()]), [['칸1', '1']]);
+    assert.deepEqual(outlineOf(one), [['장 1', 1]]);
+    const pageObjects = one.context.enumerateIndirectObjects().filter(([, o]) => String(o.get?.(PDFName.of('Type'))) === '/Page');
+    assert.equal(pageObjects.length, 1, '지운 쪽은 파일 안에도 없다');
+    assert.doesNotMatch((await readPdf(r.output)).text, /PAGE-[23]/);
+
+    const mid = await deletePages(a, '2', join(dir, '가운데.pdf'));
+    const two = await PDFDocument.load(readFileSync(mid.output), { updateMetadata: false });
+    assert.deepEqual(outlineOf(two), [['장 1', 1], ['장 3', 2]]);
+    assert.equal(two.catalog.lookup(PDFName.of('Outlines')).lookup(PDFName.of('Count')).asNumber(), 2);
+    assert.deepEqual(two.getForm().getFields().map((f) => f.getName()), ['칸1', '칸3']);
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+});
+
+test('합치기·뽑기: 첫 파일의 제목을 잇고, 빠진 입력 칸·책갈피는 알린다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'officekit-pdft-'));
+  try {
+    const a = join(dir, 'a.pdf'); const b = join(dir, 'b.pdf');
+    await richPdf(a); await blankPdf(b, 1);
+    for (const r of [await mergePdfs([a, b], join(dir, '합친.pdf')), await extractPages(a, '1-2', join(dir, '뽑은.pdf'))]) {
+      assert.equal((await PDFDocument.load(readFileSync(r.output))).getTitle(), '계약서');
+      assert.equal(r.notes.length, 2);
+      assert.match(r.notes[0], /입력 칸/); assert.match(r.notes[1], /책갈피/);
+    }
+    assert.deepEqual((await extractPages(b, '1', join(dir, 'c.pdf'))).notes, []);
+    for (const spec of ['', '  ', undefined, ',']) {
+      await assert.rejects(extractPages(a, spec, join(dir, 'd.pdf')), /쪽을 하나 이상 골라 주세요/);
+      await assert.rejects(deletePages(a, spec, join(dir, 'd.pdf')), /쪽을 하나 이상 골라 주세요/);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
 });
 
 test('합치기·쪽 뽑기·쪽 지우기·돌리기, 원본은 그대로', async () => {

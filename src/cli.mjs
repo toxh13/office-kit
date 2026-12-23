@@ -562,7 +562,7 @@ const COMMANDS = {
     for (const it of r.items) print(`  ${it.label}  ${it.value} → ${it.masked} (${it.count}곳)`);
     print(`가린 사본: ${r.output}`);
     if (r.remaining.length) {
-      print(`주의: 가리지 못한 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => x.value).join(', ')} (직접 확인하세요)`);
+      print(`주의: 가리지 못한 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => `${x.value} (${x.where})`).join(', ')} — 직접 확인하세요`);
       process.exitCode = 1;
     } else print('확인: 가린 사본을 다시 읽어 남은 것이 없습니다.');
   },
@@ -583,6 +583,7 @@ const COMMANDS = {
       r = await m.rotatePages(fileArg(rest[0]), rest[1], opt.pages ?? '', out);
     } else throw new Error(`알 수 없는 PDF 작업: ${action} (merge, extract, delete, rotate)`);
     print(`저장: ${r.output} (${r.pages}쪽)`);
+    for (const n of r.notes) print(`참고: ${n}`);
   },
 
   async convert([input, output]) {
