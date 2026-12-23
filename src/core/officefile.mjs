@@ -202,8 +202,9 @@ export async function readXlsx(path, opts) {
   let book;
   try { book = await readBook(zip, opts); } catch (e) { throw damaged(path, e); }
   if (!book) throw damaged(path);
-  const aside = [['메모', book.notes], ['머리글·바닥글', book.headers]].filter(([, l]) => l.length).map(([where, l]) => ({ where, text: l.join('\n') }));
-  return { text: sheetsText(book.sheets), sheets: book.sheets, ...(aside.length ? { aside } : {}) };
+  const aside = [['메모', book.notes], ['머리글·바닥글', book.headers]].filter(([, l]) => l.length)
+    .map(([where, l]) => ({ where, text: l.map((x) => `${x.sheet}${x.cell ? `!${x.cell}` : ''}: ${x.text}`).join('\n') }));
+  return { text: sheetsText(book.sheets), sheets: book.sheets, ...(aside.length ? { aside } : {}), ...(opts?.details ? { notes: book.notes, headers: book.headers } : {}) };
 }
 
 // ── csv ──────────────────────────────────────────────────

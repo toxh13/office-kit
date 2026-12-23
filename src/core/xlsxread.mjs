@@ -127,7 +127,7 @@ function splitFar(cells) {
 const HEADER_CODES = /&(?:"[^"]*"|K[0-9A-Fa-f]{6}|K\d\d[+-]\d{3}|\d+|[LCRPNDTZFAGBIUESXYOH])/g;
 
 /**
- * 통합 문서 읽기 → { sheets: [{ name, rows: [[글]], merges?, far?: [{ cell, text }] }], notes: [글], headers: [글] }
+ * 통합 문서 읽기 → { sheets: [{ name, rows: [[글]], merges?, far?: [{ cell, text }] }], notes: [{ sheet, cell, text }], headers: [{ sheet, text }] }
  * details: 시트마다 part, cells([{ r, c, text, number, formula, result }]) — 비교·가리기용. 값이 있는 칸만 (병합에 가려진 칸은 covered)
  * 통합 문서가 아니면 null
  */
@@ -203,12 +203,12 @@ export async function readBook(zip, { details = false } = {}) {
       const tagName = threads.length ? 'threadedComment' : 'comment';
       for (const m of (await text(r.part)).matchAll(new RegExp(`<(?:\\w+:)?${tagName}\\b([^>]*)>([\\s\\S]*?)</(?:\\w+:)?${tagName}>`, 'g'))) {
         const note = threads.length ? decodeXml(/<(?:\w+:)?text\b[^>]*>([\s\S]*?)<\//.exec(m[2])?.[1] ?? '') : richText(m[2]);
-        if (note.trim()) out.notes.push(`${name}!${attrOf(m[1], 'ref') ?? ''}: ${note}`);
+        if (note.trim()) out.notes.push({ sheet: name, cell: attrOf(m[1], 'ref') ?? '', text: note });
       }
     }
     for (const m of item('headerFooter').matchAll(/<(?:\w+:)?(?:odd|even|first)(?:Header|Footer)\b[^>]*>([\s\S]*?)<\//g)) {
       const t = decodeXml(m[1]).replace(HEADER_CODES, ' ').replace(/&&/g, '&').trim();
-      if (t) out.headers.push(`${name}: ${t}`);
+      if (t) out.headers.push({ sheet: name, text: t });
     }
   }
   return out;
