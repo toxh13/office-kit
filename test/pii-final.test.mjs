@@ -171,7 +171,12 @@ test('xlsx: 결과가 개인정보인 수식은 가린 글로 바꾼다 (Excel�
     row(6, '<c r="A6" t="str"><f t="array" ref="A6:A7">B6:B7&amp;""</f><v>다</v></c>', str('B6', '다')),
     row(7, '<c r="A7" t="str"><v>010-3333-4444</v></c>', str('B7', '010-3333-4444')),
     row(8, '<c r="A8"><f>C1*2</f><v>10</v></c>', '<c r="B8"><f>A1+0</f><v>1012345678</v></c>'),
-  ].join('') }]);
+  ].join('') }], {
+    types: '<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>',
+    wbRels: '<Relationship Id="rIdc" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>',
+    parts: { 'xl/calcChain.xml': '<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="B1" i="1"/><c r="C2"/><c r="A8"/></calcChain>' },
+  });
+  assert.deepEqual(await bookProblems(src), []);
   const out = tmp.path('f-m.xlsx');
   const r = await maskDocument(src, { output: out });
   assert.deepEqual(r.remaining, []);

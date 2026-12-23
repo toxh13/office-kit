@@ -412,7 +412,7 @@ async function dropResults(zip, path) {
 }
 
 /** 저장된 계산 결과를 비우고, 열 때 다시 계산하게 한다 */
-export async function recalcBook(zip, path = '') { await dropResults(zip, path); await forceRecalc(zip, path); }
+export async function recalcBook(zip, path = '', opts) { await dropResults(zip, path); await forceRecalc(zip, path, opts); }
 
 // 표 머리글 칸과 표의 열 이름을 맞추고, 바뀐 열을 가리키는 수식(표1[금액])도 고친다. 어긋나면 Excel이 파일을 고친다
 export async function syncTables(zip, path) {

@@ -183,7 +183,7 @@ async function maskZip(zip, job) {
     zip.file(f.name, r.xml);
     changed = true; recalc ||= !!r.recalc;
   }
-  if (changed && zip.file('xl/workbook.xml')) { await syncTables(zip, ''); if (recalc) await recalcBook(zip); }
+  if (changed && zip.file('xl/workbook.xml')) { await syncTables(zip, ''); if (recalc) await recalcBook(zip, '', { dropChain: true }); } // 수식이 없어진 칸이 계산 순서에 남으면 Excel이 파일을 고친다
   return changed;
 }
 

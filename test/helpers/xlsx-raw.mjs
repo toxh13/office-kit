@@ -106,5 +106,16 @@ export async function bookProblems(file) {
     const need = 1 + (get(tag, 'headerRowCount') === '0' ? 0 : 1) + Number(get(tag, 'totalsRowCount') ?? 0);
     if (b - a + 1 < need) bad.push(`${n}: 데이터 행 없는 표 ${get(tag, 'ref')}`);
   }
+  // 계산 순서에 적힌 칸은 수식이 있어야 한다
+  const chain = await read('xl/calcChain.xml');
+  if (chain) {
+    const ids = [...(await read('xl/workbook.xml')).matchAll(/<sheet\b[^>]*>/g)].map((m) => [get(m[0], 'sheetId'), targets.get('xl/workbook.xml').get(get(m[0], 'r:id'))]);
+    let at = null;
+    for (const [tag] of chain.matchAll(/<c\b[^>]*>/g)) {
+      at = get(tag, 'i') ?? at;
+      const xml = await read(ids.find(([id]) => id === at)?.[1] ?? '-') ?? '';
+      if (!new RegExp(`<c r="${get(tag, 'r')}"[^>]*>\\s*<f`).test(xml)) bad.push(`calcChain: 수식 없는 칸 ${get(tag, 'r')}`);
+    }
+  }
   return bad;
 }
