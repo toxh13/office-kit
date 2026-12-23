@@ -78,5 +78,8 @@
  "탭 창 없음": "No tab window",
  "탭 창을 닫는 중이라 열지 않았어요": "The tab window is closing, so it wasn't opened",
  "추가할 열린 문서": "Open documents to add",
- "새 창": "New window"
+ "새 창": "New window",
+ "파일 이름이 너무 길어 저장하지 못했습니다. 더 짧은 이름으로 저장하세요.": "Couldn't save because the file name is too long. Save it with a shorter name.",
+ "이 폴더는 앱이 잠깐 쓰고 지우는 폴더라 저장할 수 없습니다. 다른 폴더를 고르세요.": "You can't save here because the app uses this folder temporarily and then deletes it. Choose another folder.",
+ "저장하지 못했습니다.": "Couldn't save."
 }

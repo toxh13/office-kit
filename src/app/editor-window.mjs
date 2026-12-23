@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { isIP } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { allows, channelSpec } from './ipc-channels.mjs';
@@ -249,6 +249,8 @@ function saveError(err, name) {
     return fail(`‘${name}’ 파일을 다른 프로그램이 쓰고 있거나 쓸 권한이 없어 저장하지 못했습니다. 그 프로그램을 닫고 다시 저장하거나, 다른 이름으로 저장하세요.`, 'LOCKED');
   }
   if (code === 'ENOSPC') return fail('디스크 공간이 부족해 저장하지 못했습니다.', 'NO_SPACE');
+  // 이름이 255자를 넘으면 Windows는 '없음'(ENOENT)이나 '이름이 잘못됨'으로 답한다 → 폴더 탓으로 말하지 않는다
+  if (name.length > 255 || code === 'ENAMETOOLONG') return fail('파일 이름이 너무 길어 저장하지 못했습니다. 더 짧은 이름으로 저장하세요.', 'NAME_TOO_LONG');
   if (code === 'ENOENT') return fail('문서가 있던 폴더를 찾을 수 없어 저장하지 못했습니다. 다른 이름으로 저장하세요.', 'NOT_FOUND');
   if (code === 'EROFS') return fail('읽기 전용 드라이브라 저장할 수 없습니다. 다른 이름으로 저장하세요.', 'READ_ONLY');
   return fail(`저장하지 못했습니다: ${err?.message ?? err}`, code || 'SAVE_FAILED');
@@ -261,7 +263,8 @@ function saveError(err, name) {
  *   (이름 바꾸기는 폴더의 기본 권한을 물려받아 '나만 읽기' 같은 설정이 풀린다). 복사가 끝내 안 되면 이름 바꾸기로
  */
 export async function atomicWrite(path, bytes, { retries = 8 } = {}) {
-  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+  // 긴 이름에 덧붙이면 255자를 넘을 수 있어 문서 이름은 앞부분만 쓴다
+  const tmp = join(dirname(path), `.${[...basename(path)].slice(0, 60).join('')}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
   const fd = openSync(tmp, 'wx');
   try {
     for (let off = 0; off < bytes.length;) off += writeSync(fd, bytes, off, bytes.length - off);
@@ -631,6 +634,7 @@ export function createEditorManager({
       const ok = available('hwp');
       const hwpDraft = draftOffer(entry, st);
       entry.draftPending = !!hwpDraft;
+      entry.draftRead = false;
       const studioUrl = `${server.studioUrl}${server.studioUrl.includes('?') ? '&' : '?'}lang=${lang() === 'ko' ? 'ko' : 'en'}`;
       return { ...base, available: ok.available, reason: ok.reason, studioUrl, draft: hwpDraft, pdfAvailable: typeof toPdf === 'function' };
     }
@@ -638,6 +642,7 @@ export function createEditorManager({
     const draft = draftOffer(entry, st);
     // 복구 / 버리기를 고르기 전에 창을 닫아도 사본을 지우지 않는다 (다음에 다시 묻는다)
     entry.draftPending = !!draft;
+    entry.draftRead = false;
     return {
       ...base, available: ok.available, reason: ok.reason,
       appUrl: server.officeUrl, locale: lang() === 'ko' ? 'ko-KR' : 'en-US', mime: OOXML_MIME[ext] ?? '', title: labelOf('office', ext),
@@ -651,11 +656,14 @@ export function createEditorManager({
 
   // 자동 저장 복구 사본 (op: 'read' → { bytes, size, mtimeMs } | 'discard' → { discarded: true })
   handle('editor:draft', async (entry, op) => {
-    if (op === 'discard') { entry.draftPending = false; removeDraft(entry); return { discarded: true }; }
+    if (op === 'discard') { entry.draftPending = false; entry.draftRead = false; removeDraft(entry); return { discarded: true }; }
     if (op !== 'read') throw fail('알 수 없는 요청입니다', 'BAD_OP');
     const d = readDraft(entry);
     if (!d) throw fail('복구할 자동 저장 사본이 없습니다', 'NO_DRAFT');
-    entry.draftPending = false; // 복구함 → 편집 창이 저장 안 한 내용으로 들고 있다 (닫을 때 저장 여부를 묻는다)
+    // 복구함 → 편집 창이 저장 안 한 내용으로 들고 있다 (닫을 때 저장 여부를 묻는다).
+    // 아직 제대로 열렸는지 모르므로 저장하거나 '저장 안 함'을 고를 때까지 사본은 남긴다
+    entry.draftPending = false;
+    entry.draftRead = true;
     return d;
   });
 
@@ -663,6 +671,14 @@ export function createEditorManager({
   // 이 창에서 방금(USER_ACT_MS 안) 누르거나 친 것이 있을 때만 받는다. 앱이 시킨 저장(Ctrl+S·닫기 확인)도 사용자 조작으로 친다
   const USER_ACT_MS = 15_000;
   const userActed = (entry) => Date.now() - (entry.userActAt ?? 0) <= USER_ACT_MS;
+  // 사용자가 시킨 저장은 내보내는 데 오래 걸릴 수 있다 → 시작할 때 확인해 두고(allowSave) 바이트가 오면 한 번 쓴다
+  const allowSave = (entry) => { entry.saveAllowedUntil = Date.now() + SAVE_TIMEOUT_MS; };
+  const takeAllowedSave = (entry) => {
+    const ok = Date.now() <= (entry.saveAllowedUntil ?? 0);
+    entry.saveAllowedUntil = 0;
+    return ok;
+  };
+  on('editor:save-start', (entry) => { if (userActed(entry)) allowSave(entry); });
   const needUserAct = (entry, what) => {
     if (!userActed(entry)) throw fail(`편집기가 사용자 조작 없이 ${what}하려 해서 막았어요. 저장 단추나 Ctrl+S 같은 동작으로 다시 해 주세요.`, 'NO_USER_ACTION');
   };
@@ -670,18 +686,32 @@ export function createEditorManager({
   handle('editor:save', async (entry, bytes, opts) => {
     if (entry.kind === 'office') {
       if (opts?.reason === 'auto') return saveDraft(entry, bytes);
-      needUserAct(entry, '저장');
+      if (!takeAllowedSave(entry)) needUserAct(entry, '저장');
+      checkBytes(entry, bytes, extOf(entry.path));
+      if (changedOutside(entry)) return { canceled: true, conflict: true };
       if (entry.convertedFrom) return saveConverted(entry, bytes);
       return saveTo(entry, entry.path, bytes, extOf(entry.path));
     }
     // 한글도 10분 자동 저장은 복구 사본에만 (원본은 그대로)
     if (opts?.reason === 'auto') return saveDraft(entry, bytes);
-    return saveTo(entry, entry.path, bytes, extOf(entry.path) === 'hwpx' ? 'hwpx' : 'hwp');
+    const ext = extOf(entry.path) === 'hwpx' ? 'hwpx' : 'hwp';
+    checkBytes(entry, bytes, ext);
+    if (changedOutside(entry)) return { canceled: true, conflict: true };
+    return saveTo(entry, entry.path, bytes, ext);
   });
 
   /**
+   * 저장 직전: 편집 창이 아는 내용과 디스크의 내용이 다른가 (감시가 아직 못 알렸거나 놓친 바깥 변경).
+   * 다르면 편집 창에 알린다 → '다른 곳에서 이 문서가 바뀌었습니다' 띠. 그 뒤 다시 저장하면 사용자가 고른 것이므로 덮어쓴다
+   */
+  function changedOutside(entry) {
+    if (!entry.known?.hash || entry.saving || !statOf(entry.path)) return false;
+    return checkExternal(entry);
+  }
+
+  /**
    * 옛 형식에서 바꿔 연 문서의 첫 저장: 원본 옆 '<이름>.<새 형식>'(있으면 고르게)으로 저장하고, 그 파일을 편집하는 창이 된다.
-   * 원본(doc·xls …)은 그대로. 임시 사본(userData/converted)은 지운다
+   * 원본(doc·xls …)은 그대로. 임시 사본(userData/converted)은 지운다. '다른 이름으로 저장'도 같은 길이다
    */
   async function saveConverted(entry, bytes) {
     const ext = extOf(entry.path);
@@ -700,6 +730,7 @@ export function createEditorManager({
     entry.convertedFrom = null; // 제목을 새 파일 이름으로 (rekey가 제목을 고친다)
     rekey(entry, target);
     if (!entry.draftPending) removeDraftFile(oldDraft);
+    entry.draftRead = false;
     dropConvertedTemp(entry, temp);
     return res;
   }
@@ -714,6 +745,8 @@ export function createEditorManager({
       throw fail('한글 문서(.hwp, .hwpx)로만 저장할 수 있습니다');
     }
     checkBytes(entry, bytes, ext);
+    // 옛 형식에서 바꿔 연 문서: 지금 파일은 곧 지워지는 임시 사본이라 첫 저장과 똑같이 원본 옆을 권한다
+    if (entry.convertedFrom) return saveConverted(entry, bytes);
     const stem = basename(entry.path).replace(/\.[^.]+$/, '');
     const target = await askTarget(entry, {
       title: '다른 이름으로 저장', defaultPath: join(dirname(entry.path), `${stem}.${ext}`), ext,
@@ -722,19 +755,14 @@ export function createEditorManager({
     if (!target) return { canceled: true };
     const other = entries.get(keyOf(target));
     if (other && other !== entry) throw fail('그 문서는 다른 편집 창에서 열려 있습니다. 그 창을 닫고 다시 저장하세요.', 'IN_USE');
-    const oldPath = entry.path;
-    const oldDraft = draftFileOf(entry); // 바꿔 연 문서면 원본(옛 형식) 경로 기준
+    const oldDraft = draftFileOf(entry);
     const res = await saveTo(entry, target, bytes, ext);
     if (keyOf(target) !== entry.key) {
-      // 옛 형식에서 바꿔 연 문서: 이제 사용자가 고른 새 파일을 편집한다. convertedFrom을 남겨 두면
-      // 닫기·Ctrl+S가 새 파일의 폴더(사용자 폴더)를 임시 사본 폴더로 알고 지운다 (v0.1.13 버그 1·15)
-      const temp = entry.convertedFrom ? oldPath : null;
-      if (temp) entry.convertedFrom = null;
       rekey(entry, target);
       // 편집 내용은 새 파일에 저장됐다. 단 '복구 / 버리기'에 답하지 않은 사본은 옛 파일 몫으로 남긴다
-      if (office && !entry.draftPending) removeDraftFile(oldDraft);
+      if (!entry.draftPending) removeDraftFile(oldDraft);
       entry.draftPending = false;
-      if (temp) dropConvertedTemp(entry, temp);
+      entry.draftRead = false;
     }
     return res;
   });
@@ -752,7 +780,7 @@ export function createEditorManager({
     if (bytes.length > maxBytes) throw fail('내용이 너무 커서 저장할 수 없습니다 (512MB 넘음)', 'TOO_BIG');
     if (!downloadBytesOk(bytes, ext)) throw fail(`편집기가 내보낸 내용이 .${ext} 형식이 아니라 저장하지 않았습니다`, 'BAD_FORMAT');
     const target = await askTarget(entry, {
-      title: '다른 형식으로 내려받기', defaultPath: join(dirname(entry.path), file), ext, filterName: `${TYPE_NAMES[ext]} (.${ext})`,
+      title: '다른 형식으로 내려받기', defaultPath: join(folderOf(entry), file), ext, filterName: `${TYPE_NAMES[ext]} (.${ext})`,
     });
     if (!target) return { canceled: true };
     if (entries.has(keyOf(target))) throw fail('편집 창에서 열려 있는 문서에는 내려받을 수 없습니다. 다른 이름을 고르세요.', 'IN_USE');
@@ -786,7 +814,7 @@ export function createEditorManager({
     }
     const stem = safeFileName(basename(entry.path).replace(/\.[^.]+$/, ''), '문서');
     if (op === 'save') {
-      const target = await askTarget(entry, { title: 'PDF로 저장', defaultPath: join(dirname(entry.path), `${stem}.pdf`), ext: 'pdf', filterName: 'PDF 문서 (.pdf)' });
+      const target = await askTarget(entry, { title: 'PDF로 저장', defaultPath: join(folderOf(entry), `${stem}.pdf`), ext: 'pdf', filterName: 'PDF 문서 (.pdf)' });
       if (!target) return { canceled: true };
       const pdf = await toPdf(bytes);
       const res = await writeFile(target, pdf);
@@ -823,7 +851,7 @@ export function createEditorManager({
     if (typeof err === 'string' && !err) return { opened: true, path: file };
     log('PDF 앱으로 열지 못했습니다:', err);
     const target = await askTarget(entry, {
-      title: '인쇄용 PDF 저장', defaultPath: join(dirname(entry.path), `${stem}.pdf`), ext: 'pdf', filterName: 'PDF 문서 (.pdf)',
+      title: '인쇄용 PDF 저장', defaultPath: join(folderOf(entry), `${stem}.pdf`), ext: 'pdf', filterName: 'PDF 문서 (.pdf)',
     });
     if (!target) return { canceled: true };
     if (entries.has(keyOf(target))) throw fail('편집 창에서 열려 있는 문서에는 저장할 수 없습니다. 다른 이름을 고르세요.', 'IN_USE');
@@ -869,7 +897,10 @@ export function createEditorManager({
   /** host 페이지에 묻고 답(boolean | null)을 기다린다. 시간이 지나거나 창이 없어지면 null */
   function ask(entry, channel, payload = {}, timeoutMs = REPLY_TIMEOUT_MS) {
     channelSpec(channel, 'send'); // 표에 없는 채널은 null로 삼키지 않고 바로 던진다
-    if (channel === 'editor:command') entry.userActAt = Date.now(); // 단축키·닫기 확인창의 '저장'은 사용자가 고른 것
+    if (channel === 'editor:command' && payload.command !== 'autosave') {
+      entry.userActAt = Date.now(); // 단축키·닫기 확인창의 '저장'은 사용자가 고른 것
+      if (payload.command === 'save') allowSave(entry);
+    }
     if (!alive(entry)) return Promise.resolve(null);
     const id = `${++seq}`;
     return new Promise((res) => {
@@ -912,6 +943,16 @@ export function createEditorManager({
     }
   }
 
+  /** 새 파일을 권할 폴더: 문서 폴더. 바꿔 연 문서는 임시 폴더가 아니라 원본 폴더 */
+  const folderOf = (entry) => dirname(entry.convertedFrom ?? entry.path);
+
+  /** 앱의 임시 사본 폴더(userData/converted) 안인가 */
+  function inConverted(path) {
+    if (!userData) return false;
+    const rel = relative(keyOf(join(userData, 'converted')), keyOf(path));
+    return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
+  }
+
   /** 저장 대화상자 → 절대 경로 | null (확장자가 없으면 붙이고, 붙인 이름이 이미 있으면 다시 묻는다) */
   async function askTarget(entry, { title, defaultPath, ext, filterName }) {
     const r = await dialog.showSaveDialog(parentOf(entry), {
@@ -919,6 +960,7 @@ export function createEditorManager({
     });
     if (r.canceled || !r.filePath) return null;
     let target = resolve(r.filePath);
+    if (inConverted(target)) throw fail('이 폴더는 앱이 잠깐 쓰고 지우는 폴더라 저장할 수 없습니다. 다른 폴더를 고르세요.', 'TEMP_FOLDER');
     if (extOf(target) !== ext) {
       target = `${target}.${ext}`;
       // 덮어쓰기 확인은 사용자가 적은 이름으로 받았으므로, 확장자를 붙인 이름이 이미 있으면 다시 묻는다
@@ -963,7 +1005,10 @@ export function createEditorManager({
       const st = statOf(target);
       if (keyOf(target) === entry.key) entry.known = { mtimeMs: st?.mtimeMs ?? 0, size: buf.length, hash: hashOf(buf), missing: false };
       // 정상 저장 → 복구 사본은 필요 없다 (복구 / 버리기를 아직 고르지 않았으면 남긴다)
-      if (keyOf(target) === entry.key && !entry.draftPending) removeDraft(entry);
+      if (keyOf(target) === entry.key) {
+        if (!entry.draftPending) removeDraft(entry);
+        entry.draftRead = false;
+      }
       log(`저장: ${target} (${buf.length}바이트)`);
       try { onSaved?.(target); } catch (err) { log('onSaved 오류:', err); }
       const res = { name, ext: extOf(target), size: buf.length, mtimeMs: st?.mtimeMs ?? null, backup };
@@ -1009,6 +1054,7 @@ export function createEditorManager({
       const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       try { await atomicWrite(file, buf); } catch (err) { throw saveError(err, basename(file)); }
       const st = statOf(file);
+      entry.draftRead = false; // 이 창의 지금 내용으로 바뀌었다 (복구가 잘 됐다는 뜻이기도 하다)
       log(`자동 저장 사본: ${basename(entry.path)} → ${file} (${buf.length}바이트)`);
       return { draft: true, size: buf.length, mtimeMs: st?.mtimeMs ?? null };
     } finally {
@@ -1206,6 +1252,29 @@ export function createEditorManager({
     void requestClose(entry);
   }
 
+  /**
+   * 바꿔 연 문서의 임시 사본이 연 뒤로 바뀌었나 (AI·다른 프로그램이 고침). 임시 사본은 탭이 닫히면 지우므로
+   * 편집 창에 저장 안 한 변경이 없어도 닫을 때 묻는다
+   */
+  function convertedChanged(entry) {
+    if (!entry.convertedFrom || !entry.convertedHash) return false;
+    try { return hashOf(readFileSync(entry.path)) !== entry.convertedHash; } catch { return false; }
+  }
+
+  /** 닫기 확인창의 '저장': 편집 창에 저장을 시킨다. 편집 창은 그대로인데 임시 사본만 바뀌었으면 그 파일을 바로 저장한다 */
+  async function saveForClose(entry, dirty) {
+    if (dirty) return (await ask(entry, 'editor:command', { command: 'save' }, SAVE_TIMEOUT_MS)) === true; // 실패는 창에 알림 띠로 보인다
+    try {
+      return !(await saveConverted(entry, new Uint8Array(readFileSync(entry.path)))).canceled;
+    } catch (err) {
+      await dialog.showMessageBox(parentOf(entry), {
+        type: 'error', title: labelOfEntry(entry), noLink: true, buttons: ['확인'],
+        message: '저장하지 못했습니다.', detail: err?.message ?? String(err),
+      });
+      return false;
+    }
+  }
+
   /** 탭 닫기 흐름: 저장 안 한 변경이 있으면 저장 / 저장 안 함 / 취소 → 닫혔으면 true */
   async function requestClose(entry) {
     if (!alive(entry)) return true;
@@ -1213,7 +1282,7 @@ export function createEditorManager({
     entry.closing = (async () => {
       const answer = await ask(entry, 'editor:request-close');
       const dirty = answer ?? entry.dirty;
-      if (dirty) {
+      if (dirty || convertedChanged(entry)) {
         focus(entry);
         const { response } = await dialog.showMessageBox(parentOf(entry), {
           type: 'warning', title: labelOfEntry(entry),
@@ -1223,9 +1292,8 @@ export function createEditorManager({
         });
         if (response === 2) return false;
         if (response === 0) {
-          const saved = await ask(entry, 'editor:command', { command: 'save' }, SAVE_TIMEOUT_MS);
-          if (saved !== true) return false; // 저장 실패는 창에 알림 띠로 보인다
-        }
+          if (!(await saveForClose(entry, dirty))) return false;
+        } else if (dirty) entry.draftRead = false; // 복구한 내용을 버리기로 했다
       }
       if (!alive(entry)) return true;
       const closed = new Promise((r) => entry.wc.once('destroyed', () => r(true)));
@@ -1392,6 +1460,7 @@ export function createEditorManager({
       log('편집 창 화면 종료:', d.reason);
       if (d.reason === 'clean-exit' || wc.isDestroyed()) return;
       entry.dirty = false;
+      entry.draftPending = true; // 다시 불러와 사본이 있는지 보기 전에 닫아도 지우지 않는다
       updateTitle(entry);
       try { onDirtyChange?.(entry.path, false); } catch {}
       dialog.showMessageBox(parentOf(entry), {
@@ -1409,8 +1478,9 @@ export function createEditorManager({
       byWc.delete(wc.id);
       if (entries.get(entry.key) === entry) entries.delete(entry.key);
       for (const [id, p] of pending) if (p.entry === entry) { clearTimeout(p.timer); pending.delete(id); p.resolve(null); }
-      // 정상 닫기 → 복구 사본을 지운다. 단 '복구 / 버리기'에 아직 답하지 않았으면 남긴다 (다음에 열 때 다시 묻는다)
-      if (entry.cleanClose && !entry.draftPending) removeDraft(entry);
+      // 정상 닫기 → 복구 사본을 지운다. 단 '복구 / 버리기'에 아직 답하지 않았으면 남긴다 (다음에 열 때 다시 묻는다).
+      // 복구한 내용을 저장하지도 버리지도 않았으면(복구하다 실패한 창 등) 그때도 남긴다
+      if (entry.cleanClose && !entry.draftPending && !entry.draftRead) removeDraft(entry);
       // 옛 형식에서 바꿔 연 임시 사본은 저장하지 않고 닫으면 지운다 (원본은 그대로)
       if (entry.convertedFrom) dropConvertedTemp(entry, entry.path);
       try { host.detach(view); } catch {}
@@ -1493,9 +1563,11 @@ export function createEditorManager({
       const entry = {
         path: p, key: keyOf(p), kind, host: null, view: null, wc: null, dirty: false, known: null, saving: false, drafting: false,
         allowClose: false, cleanClose: false, closing: null, watcher: null, watchTimer: null,
-        draftPending: false, printing: false, lastPrintAt: 0, printAllowed: false,
-        convertedFrom: typeof convertedFrom === 'string' && convertedFrom ? resolve(convertedFrom) : null,
+        // 복구 사본이 있는지는 get-document에서 안다 → 그 전에 닫으면 지우지 않게 처음엔 '아직 답 안 함'
+        draftPending: true, draftRead: false, saveAllowedUntil: 0, printing: false, lastPrintAt: 0, printAllowed: false,
+        convertedFrom: typeof convertedFrom === 'string' && convertedFrom ? resolve(convertedFrom) : null, convertedHash: null,
       };
+      if (entry.convertedFrom) { try { entry.convertedHash = hashOf(readFileSync(p)); } catch {} }
       entries.set(entry.key, entry);
       try { createView(entry); } catch (err) { entries.delete(entry.key); throw err; }
       startWatch(entry);
@@ -1513,6 +1585,20 @@ export function createEditorManager({
     isDirty(path) {
       const e = entryOf(path);
       return alive(e) && !!e.dirty;
+    },
+    /** 옛 형식에서 바꿔 연 문서면 원본 경로 (아니거나 열려 있지 않으면 null) */
+    originalOf(path) {
+      const e = entryOf(path);
+      return alive(e) ? e.convertedFrom : null;
+    },
+    /**
+     * Windows를 끝내거나 로그아웃할 때: 저장 안 한 편집이 있는 탭마다 지금 내용을 복구 사본으로 남기게 한다 → 남긴 수.
+     * 묻지 않고 원본은 건드리지 않는다. 다음에 그 문서를 열면 '복구 / 버리기'가 나온다
+     */
+    async saveDrafts({ timeoutMs = 4000 } = {}) {
+      const dirty = [...entries.values()].filter((e) => alive(e) && e.dirty);
+      const done = await Promise.all(dirty.map((e) => ask(e, 'editor:command', { command: 'autosave' }, timeoutMs)));
+      return done.filter((v) => v === true).length;
     },
     /** 열린 편집 창에 저장 명령 → 저장했으면 true, 못 했으면 false, 창이 없으면 null */
     async save(path) {

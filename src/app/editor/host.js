@@ -310,13 +310,14 @@ async function makePdf(op) {
 
 /** 10분마다: 고친 내용이 있으면 복구 사본으로 (원본 형식 그대로, 원본 파일은 건드리지 않음) */
 async function autosave() {
-  if (!state.loaded || state.failed || !state.editor || state.saving || state.reloading || !state.dirty || state.autosaving) return;
+  if (!state.loaded || state.failed || !state.editor || state.saving || state.reloading || !state.dirty || state.autosaving) return false;
   state.autosaving = true;
   try {
     const bytes = state.format === 'hwpx' ? await state.editor.exportHwpx() : await state.editor.exportHwp();
     unwrap(await api.save(bytes, { reason: 'auto' }));
     log('자동 저장 사본을 남겼습니다');
-  } catch (err) { log(`자동 저장 실패: ${err.message}`); } finally { state.autosaving = false; }
+    return true;
+  } catch (err) { log(`자동 저장 실패: ${err.message}`); return false; } finally { state.autosaving = false; }
 }
 
 /** 다시 열었을 때 복구 사본이 파일보다 새로우면 묻는다 */
@@ -407,6 +408,7 @@ function wireApp() {
     if (command === 'save') return save();
     if (command === 'save-as') { if (!state.loaded || state.failed) return false; openMenu(); return true; }
     if (command === 'print') return makePdf('print');
+    if (command === 'autosave') return autosave(); // Windows를 끝낼 때
     return false;
   });
 }

@@ -1558,6 +1558,8 @@ async function start() {
     });
     // 창 닫기(X·Alt+F4) → AI 작업 중이면 한 번 묻고(D17), 편집 탭을 탭 차례로 닫아 본다 (판정 13)
     shell.on('close-requested', () => { void closeWindow(tw).catch((err) => console.error('[tabs] 탭 창을 닫지 못했습니다:', err)); });
+    // Windows 끝내기·로그아웃: 물을 틈이 없으니 저장 안 한 편집은 복구 사본으로 남긴다 (끝내기를 막지는 않는다)
+    shell.win.on('query-session-end', () => { void editors?.saveDrafts?.().catch(() => {}); });
     shell.on('closed', () => {
       tabWindows.delete(shell.id);
       const i = windowOrder.indexOf(shell.id);

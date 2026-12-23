@@ -457,6 +457,10 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     await createBlankDocument(x, { title: 'AI 대화 전 내용' });
     await createBlankDocument(y, { title: 'AI가 고친 내용' });
     writeFileSync(docPath, readFileSync(w));
+    // 바깥에서 바뀐 뒤 첫 저장은 덮어쓰지 않고 알린다 → 다시 저장하면 덮어쓴다
+    const told = await hostCall('editor:save', new Uint8Array(readFileSync(x)));
+    assert.deepEqual(told.value, { canceled: true, conflict: true });
+    assert.equal(sha(docPath), sha(w));
     // 편집 창 저장 = 덮어쓰기 전 상태를 버전으로
     const saved = await hostCall('editor:save', new Uint8Array(readFileSync(x)));
     assert.equal(saved.ok, true, saved.error);

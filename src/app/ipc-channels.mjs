@@ -119,6 +119,8 @@ const TABLE = {
   'editor:draft': { call: 'invoke', kinds: EDIT },
   'editor:save': { call: 'invoke', kinds: EDIT },
   'editor:save-as': { call: 'invoke', kinds: EDIT },
+  // host 화면의 저장 단추를 누름 (내보내기가 오래 걸려도 그 저장을 받게 미리 알린다)
+  'editor:save-start': { call: 'on', kinds: ['office'] },
   'editor:hwp-pdf': { call: 'invoke', kinds: ['hwp'] },
   'editor:download': { call: 'invoke', kinds: ['office'] },
   'editor:print': { call: 'invoke', kinds: ['office'] },
