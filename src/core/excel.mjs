@@ -1605,7 +1605,7 @@ const XLFN_EXCEL_ONLY = new Set(('FILTER SORT SORTBY UNIQUE SEQUENCE RANDARRAY T
   + 'CHOOSECOLS CHOOSEROWS EXPAND MUNIT MODE.MULT LET LAMBDA MAP REDUCE SCAN BYROW BYCOL MAKEARRAY GROUPBY PIVOTBY').split(' '));
 
 /** 파일 엔진이 쓰는 수식(= 없이): 새 함수에 _xlfn. 접두사, 동적 배열·LAMBDA 함수는 거절 */
-function fileFormula(f) {
+export function fileFormula(f) {
   let out = '';
   for (let i = 0; i < f.length;) {
     const ch = f[i];
@@ -2338,6 +2338,7 @@ function syncTableHeaders(st) {
   }
 }
 // 표 XML의 열 이름: 줄바꿈 등은 _x000a_로 적는다
+export const tableName = { decode: (s) => unescName(s), encode: (s) => escName(s) };
 const unescName = (s) => s.replace(/_x([0-9a-f]{4})_/gi, (_m, h) => String.fromCharCode(parseInt(h, 16)));
 const escName = (s) => s.replace(/_x(?=[0-9a-f]{4}_)/gi, '_x005F_x').replace(/[\x00-\x1f]/g, (c) => `_x${c.charCodeAt(0).toString(16).padStart(4, '0')}_`);
 

@@ -14,8 +14,8 @@ export function decodeBytes(buf) {
   const n = Math.min(buf.length, 4096) & ~1;
   let even = 0; let odd = 0;
   for (let i = 0; i < n; i += 2) { if (!buf[i]) even++; if (!buf[i + 1]) odd++; }
-  if (odd > n / 20 && !even) return { text: buf.toString('utf16le'), encoding: 'utf16le' };
-  if (even > n / 20 && !odd) return { text: utf16be(buf).toString('utf16le'), encoding: 'utf16be' };
+  if (odd > n / 40 && odd > even * 2) return { text: buf.toString('utf16le'), encoding: 'utf16le' };
+  if (even > n / 40 && even > odd * 2) return { text: utf16be(buf).toString('utf16le'), encoding: 'utf16be' };
   try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(buf), encoding: 'utf8' }; } catch { /* 다음 */ }
   try { return { text: new TextDecoder('euc-kr', { fatal: true }).decode(buf), encoding: 'cp949' }; } catch { /* 다음 */ }
   return { text: new TextDecoder('windows-1252').decode(buf), encoding: 'unknown' };

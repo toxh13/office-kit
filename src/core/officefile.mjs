@@ -1,12 +1,14 @@
 // officefile.mjs — 프로그램 없이 docx/pptx/xlsx/csv를 읽고 쓰는 파일 엔진.
 // 쓰기는 ZIP 안의 XML을 직접 고친다 (차트·그림·매크로 등 모르는 부분은 그대로 남긴다).
-// xlsx 읽기는 exceljs를 쓴다.
+// xlsx 읽기는 xlsxread.mjs.
 import { readFileSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 import JSZip from 'jszip';
-import ExcelJS from 'exceljs';
 import { copyFileAtomic, writeFileAtomic } from './atomic.mjs';
+import { decodeBytes, guessSeparator } from './csvtext.mjs';
+import { setAttr } from './excel-keep.mjs';
 import { cleanText } from './text.mjs';
+import { eachCell, readBook, richText } from './xlsxread.mjs';
 
 const ENT = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" };
 const decode = (s) => s.replace(/&(amp|lt|gt|quot|apos);|&#(\d+);|&#x([0-9a-f]+);/gi,
@@ -105,12 +107,12 @@ function wordParagraph(el) {
 const dropFallback = (xml) => xml.replace(/<mc:Fallback\b[\s\S]*?<\/mc:Fallback>/g, '');
 
 // 꾸러미 안 관계(_rels) → [{ type(마지막 낱말), target(꾸러미 안 경로) }]
-async function relsOf(zip, part) {
+export async function relsOf(zip, part) {
   const at = part.lastIndexOf('/') + 1;
   const f = zip.file(`${part.slice(0, at)}_rels/${part.slice(at)}.rels`);
   if (!f) return [];
   return [...(await f.async('string')).matchAll(/<Relationship\b[^>]*>/g)].filter((m) => attr(m[0], 'TargetMode') !== 'External').map((m) => ({
-    type: (attr(m[0], 'Type') ?? '').split('/').pop(),
+    id: attr(m[0], 'Id'), type: (attr(m[0], 'Type') ?? '').split('/').pop(),
     target: resolvePart(part.slice(0, at), attr(m[0], 'Target') ?? ''),
   }));
 }
@@ -154,60 +156,61 @@ export async function readDocx(path) {
   return { text: blockText(xml), tables, ...(aside.length ? { aside } : {}) };
 }
 
-export async function readPptx(path) {
-  const zip = await loadZip(path);
-  const slides = [];
-  for (const f of numbered(zip, /^ppt\/slides\/slide\d+\.xml$/)) {
-    const xml = dropFallback(await zip.file(f).async('string'));
-    slides.push(paragraphs(xml, 'a').filter(Boolean).join('\n'));
-  }
-  return { text: slides.map((s, n) => `--- 슬라이드 ${n + 1} ---\n${s}`).join('\n\n'), slides };
+// 슬라이드 부품을 보이는 순서대로 (파일 번호는 만든 순서라 옮긴 슬라이드와 다르다)
+async function slideParts(zip) {
+  const files = numbered(zip, /^ppt\/slides\/slide\d+\.xml$/);
+  const main = (await relsOf(zip, '')).find((r) => r.type === 'officeDocument')?.target ?? 'ppt/presentation.xml';
+  const list = /<p:sldIdLst\b[^>]*>([\s\S]*?)<\/p:sldIdLst>/.exec(await zip.file(main)?.async('string') ?? '')?.[1];
+  if (!list) return files;
+  const byId = new Map((await relsOf(zip, main)).map((r) => [r.id, r.target]));
+  const shown = [...list.matchAll(/<p:sldId\b[^>]*>/g)].map((m) => byId.get(attr(m[0], 'r:id'))).filter((p) => p && zip.file(p));
+  return shown.length ? shown : files;
 }
 
-function cellText(cell) {
-  const v = cell.value;
-  if (v && typeof v === 'object' && 'formula' in v) return v.result === undefined ? `=${v.formula}` : String(v.result);
-  return cell.text ?? '';
+/** → { text, slides, aside?: 슬라이드 노트·메모 } */
+export async function readPptx(path) {
+  const zip = await loadZip(path);
+  const slides = []; const notes = []; const comments = [];
+  const textOf = async (part) => paragraphs(dropFallback(await zip.file(part).async('string')), 'a').filter(Boolean).join('\n');
+  for (const [i, f] of (await slideParts(zip)).entries()) {
+    slides.push(await textOf(f));
+    for (const r of await relsOf(zip, f)) {
+      if (!zip.file(r.target)) continue;
+      if (r.type === 'notesSlide') {
+        // 쪽 번호 자리 등은 빼고 노트 글만
+        const xml = dropFallback(await zip.file(r.target).async('string'));
+        const t = outer(xml, 'p:sp').map(([s, e]) => xml.slice(s, e)).filter((sp) => !/<p:ph\b[^>]*\stype="(?:sldNum|dt|hdr|ftr)"/.test(sp)).flatMap((sp) => paragraphs(sp, 'a')).filter(Boolean).join('\n');
+        if (t) notes.push(`슬라이드 ${i + 1}: ${t}`);
+      } else if (r.type === 'comments') {
+        const xml = await zip.file(r.target).async('string');
+        const t = [...xml.matchAll(/<p:text>([\s\S]*?)<\/p:text>/g)].map((m) => decode(m[1])).concat(paragraphs(xml, 'a')).filter(Boolean);
+        for (const x of t) comments.push(`슬라이드 ${i + 1}: ${x}`);
+      }
+    }
+  }
+  const aside = [['슬라이드 노트', notes], ['메모', comments]].filter(([, l]) => l.length).map(([where, l]) => ({ where, text: l.join('\n') }));
+  return { text: slides.map((s, n) => `--- 슬라이드 ${n + 1} ---\n${s}`).join('\n\n'), slides, ...(aside.length ? { aside } : {}) };
 }
 
 // 병합된 칸은 왼쪽 위 칸에만 값이 있고 나머지는 빈칸이다 → 시트 머리에 병합 범위를 적어 둔다
-const sheetsText = (sheets) => sheets.map((s) => `--- 시트 ${s.name} ---${s.merges?.length ? ` (병합: ${s.merges.join(', ')} — 값은 왼쪽 위 칸에만)` : ''}\n${s.rows.map((r) => r.join('\t')).join('\n')}`).join('\n\n');
+const sheetsText = (sheets) => sheets.map((s) => `--- 시트 ${s.name} ---${s.merges?.length ? ` (병합: ${s.merges.join(', ')} — 값은 왼쪽 위 칸에만)` : ''}\n${s.rows.map((r) => r.join('\t')).join('\n')}${
+  s.far?.length ? `\n(멀리 떨어진 칸 — ${s.far.map((x) => `${x.cell}: ${x.text}`).join(', ')})` : ''}`).join('\n\n');
 
-export async function readXlsx(path) {
-  const wb = new ExcelJS.Workbook();
-  try { await wb.xlsx.load(readFileSync(path)); } catch (e) { throw damaged(path, e); }
-  const sheets = wb.worksheets.map((ws) => {
-    const rows = [];
-    ws.eachRow({ includeEmpty: true }, (row, r) => {
-      const vals = [];
-      for (let c = 1; c <= ws.columnCount; c++) {
-        const cell = row.getCell(c);
-        // 병합된 칸의 나머지 칸은 exceljs가 왼쪽 위 값을 그대로 돌려준다 → 한 번만 (Excel과 같게)
-        vals.push(cell.isMerged && cell.master && cell.master.address !== cell.address ? '' : cellText(cell));
-      }
-      rows[r - 1] = vals;
-    });
-    const merges = Object.values(ws._merges ?? {}).map((m) => String(m.range ?? m.shortRange ?? m)).filter(Boolean);
-    return { name: ws.name, rows: Array.from(rows, (r) => r ?? []), ...(merges.length ? { merges } : {}) };
-  });
-  return { text: sheetsText(sheets), sheets };
+/** → { text, sheets: [{ name, rows, merges?, far?: 멀리 떨어진 칸 }], aside?: 메모·머리글 } (details: readBook 참고) */
+export async function readXlsx(path, opts) {
+  const zip = await loadZip(path);
+  let book;
+  try { book = await readBook(zip, opts); } catch (e) { throw damaged(path, e); }
+  if (!book) throw damaged(path);
+  const aside = [['메모', book.notes], ['머리글·바닥글', book.headers]].filter(([, l]) => l.length).map(([where, l]) => ({ where, text: l.join('\n') }));
+  return { text: sheetsText(book.sheets), sheets: book.sheets, ...(aside.length ? { aside } : {}) };
 }
 
 // ── csv ──────────────────────────────────────────────────
-// 엑셀이 저장한 csv는 UTF-8(BOM) 또는 CP949. UTF-8로 읽히지 않으면 CP949로 본다.
-export function decodeText(buf) {
-  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.subarray(3).toString('utf8');
-  if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf.subarray(2));
-  if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf.subarray(2));
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch {}
-  try { return new TextDecoder('euc-kr').decode(buf); } catch { return buf.toString('latin1'); }
-}
+export const decodeText = (buf) => decodeBytes(buf).text;
 
 export function parseCsv(text, sep) {
-  if (!sep) {
-    const first = text.slice(0, text.search(/\r?\n|$/));
-    sep = first.includes(',') ? ',' : first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
-  }
+  sep ??= guessSeparator(text);
   const rows = [];
   let row = []; let cell = ''; let quoted = false;
   for (let i = 0; i < text.length; i++) {
@@ -268,7 +271,7 @@ function scanRuns(xml, { block, text, skip, sep }) {
   return { runs, byBlock, copies };
 }
 
-function replaceInXml(xml, spec, pairs, weight = () => 1) {
+export function replaceInXml(xml, spec, pairs, weight = () => 1) {
   const { runs, byBlock, copies } = scanRuns(xml, spec);
   const counts = pairs.map(() => 0);
   const repls = pairs.map(([, r]) => (spec.newline ? cleanText(r).replace(/\n/g, BREAK) : cleanText(r)));
@@ -392,6 +395,70 @@ async function forceRecalc(zip, path, { dropChain = false } = {}) {
   }
 }
 
+/** 셀 값이 바뀌면 수식 칸에 저장된 옛 결과는 틀린 값이 된다 → 비운다 (Excel이 열 때 다시 계산) */
+async function dropResults(zip, path) {
+  for (const s of await xlsxSheets(zip, path)) {
+    if (s.kind !== 'worksheet' || !s.part || !zip.file(s.part)) continue;
+    const xml = await zip.file(s.part).async('string');
+    const out = xml.replace(/<((?:\w+:)?)c(?=\s)([^>]*)>(\s*<\1f\b(?![^>]*\st="dataTable")[^>]*?(?:\/>|>[\s\S]*?<\/\1f>))\s*<\1v\b[^>]*>[^<]*<\/\1v>/g,
+      (_m, p, attrs, f) => `<${p}c${attrs.replace(/\st="\w+"/, '')}>${f}`);
+    if (out !== xml) zip.file(s.part, out);
+  }
+}
+
+// 표 머리글 칸과 표의 열 이름을 맞추고, 바뀐 열을 가리키는 수식(표1[금액])도 고친다. 어긋나면 Excel이 파일을 고친다
+async function syncTables(zip, path) {
+  const { _formula, tableName } = await import('./excel.mjs');
+  const sheets = (await xlsxSheets(zip, path)).filter((s) => s.kind === 'worksheet' && s.part && zip.file(s.part));
+  let shared = null;
+  const renames = [];
+  for (const s of sheets) {
+    const tables = (await relsOf(zip, s.part)).filter((r) => r.type === 'table' && zip.file(r.target));
+    if (!tables.length) continue;
+    shared ??= [...(await zip.file('xl/sharedStrings.xml')?.async('string') ?? '').matchAll(/<(?:\w+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?si>)/g)].map((m) => richText(m[1] ?? ''));
+    let xml = await zip.file(s.part).async('string');
+    for (const t of tables) {
+      let tx = await zip.file(t.target).async('string');
+      const tag = /<(?:\w+:)?table\b[^>]*>/.exec(tx)?.[0] ?? '';
+      if (attr(tag, 'headerRowCount') === '0') continue;
+      const from = parseAddr((attr(tag, 'ref') ?? 'A1').split(':')[0]);
+      const names = [...tx.matchAll(/<(?:\w+:)?tableColumn\b[^>]*>/g)].map((m) => tableName.decode(decode(attr(m[0], 'name') ?? '')));
+      const now = names.map(() => null);
+      eachCell(xml, ({ r, c, attrs, body }) => {
+        const k = c - from.col;
+        if (r !== from.row || k < 0 || k >= names.length) return;
+        const v = /<(?:\w+:)?v\b[^>]*>([\s\S]*?)<\/(?:\w+:)?v>/.exec(body)?.[1];
+        const type = /\st="(\w+)"/.exec(attrs)?.[1];
+        now[k] = { text: type === 'inlineStr' ? richText(body) : type === 's' ? shared[Number(v)] ?? '' : decode(v ?? ''), string: type === 's' || type === 'inlineStr' };
+      });
+      const used = new Set(); const changes = new Map();
+      names.forEach((name, k) => {
+        const shown = now[k]?.text ?? '';
+        let h = shown;
+        if (!h.trim() || used.has(h.toLowerCase())) { const base = h.trim() ? h : '열'; for (let n = h.trim() ? 2 : 1; ; n++) if (!used.has(`${base}${n}`.toLowerCase())) { h = `${base}${n}`; break; } }
+        used.add(h.toLowerCase());
+        if (h !== shown || !now[k]?.string) xml = setCellInSheet(xml, `${colName(from.col + k)}${from.row}`, h, { literal: true });
+        if (h !== name) changes.set(name, h);
+      });
+      if (!changes.size) continue;
+      let k = 0;
+      tx = tx.replace(/<(?:\w+:)?tableColumn\b[^>]*>/g, (m) => { const h = changes.get(names[k++]); return h === undefined ? m : setAttr(m, 'name', tableName.encode(h)); });
+      zip.file(t.target, tx);
+      const moved = new Map([...changes].filter(([a, b]) => a.toLowerCase() !== b.toLowerCase()));
+      if (moved.size) renames.push((f) => _formula.columnsInFormula(f, decode(attr(tag, 'name') ?? ''), moved, names));
+    }
+    zip.file(s.part, xml);
+  }
+  if (!renames.length) return;
+  const parts = [...sheets.map((s) => s.part), 'xl/workbook.xml', ...Object.keys(zip.files).filter((f) => /^xl\/tables\/[^/]+\.xml$/.test(f))];
+  for (const part of parts) {
+    const xml = await zip.file(part).async('string');
+    const out = xml.replace(/(<((?:\w+:)?(?:f|formula\d?|definedName|calculatedColumnFormula|totalsRowFormula))(?:\s[^>]*)?(?<!\/)>)([^<]*\[[^<]*)(<\/\2>)/g,
+      (_m, open, _t, f, close) => open + encode(renames.reduce((x, fn) => fn(x), decode(f))) + close);
+    if (out !== xml) zip.file(part, out);
+  }
+}
+
 async function replaceInXlsx(path, pairs, output) {
   const zip = await loadZip(path);
   const sheets = (await xlsxSheets(zip, path)).filter((s) => s.kind === 'worksheet' && s.part && zip.file(s.part));
@@ -415,7 +482,7 @@ async function replaceInXlsx(path, pairs, output) {
     add(r);
     if (r.changed) zip.file(s.part, r.xml);
   });
-  if (counts.some(Boolean)) await forceRecalc(zip, path);
+  if (counts.some(Boolean)) { await syncTables(zip, path); await dropResults(zip, path); await forceRecalc(zip, path); }
   await saveChanged(zip, path, output, changed);
   return counts;
 }
@@ -480,19 +547,19 @@ function parseAddr(addr) {
   return { col: colNum(m[1]), row: Number(m[2]), ref: `${m[1]}${Number(m[2])}` };
 }
 
-function cellXml(p, ref, style, value) {
+function cellXml(p, ref, style, value, { literal = false } = {}) {
   const s = style ? ` s="${style}"` : '';
   if (value === null || value === undefined || value === '') return `<${p}c r="${ref}"${s}/>`;
   if (typeof value === 'number' && Number.isFinite(value)) return `<${p}c r="${ref}"${s}><${p}v>${value}</${p}v></${p}c>`;
   if (typeof value === 'boolean') return `<${p}c r="${ref}"${s} t="b"><${p}v>${value ? 1 : 0}</${p}v></${p}c>`;
   const str = cleanText(value);
-  if (str.startsWith('=') && str.length > 1) return `<${p}c r="${ref}"${s}><${p}f>${encode(str.slice(1))}</${p}f></${p}c>`;
+  if (!literal && str.startsWith('=') && str.length > 1) return `<${p}c r="${ref}"${s}><${p}f>${encode(str.slice(1))}</${p}f></${p}c>`;
   const keep = /^\s|\s$/.test(str) ? ' xml:space="preserve"' : '';
   return `<${p}c r="${ref}"${s} t="inlineStr"><${p}is><${p}t${keep}>${encode(str)}</${p}t></${p}is></${p}c>`;
 }
 
 // 시트 XML 하나에 셀 값을 쓴다 (행·셀이 없으면 순서에 맞춰 만든다)
-function setCellInSheet(xml, addr, value) {
+function setCellInSheet(xml, addr, value, opts) {
   const p = prefixOf(xml, 'worksheet');
   const { col, row, ref } = parseAddr(addr);
   if (new RegExp(`<${p}sheetData\\s*/>`).test(xml)) xml = xml.replace(new RegExp(`<${p}sheetData\\s*/>`), `<${p}sheetData></${p}sheetData>`);
@@ -513,7 +580,7 @@ function setCellInSheet(xml, addr, value) {
     if (r > row) { insertAt = m.index; break; }
   }
   if (!found) {
-    newData = `${data.slice(0, insertAt)}<${p}row r="${row}">${cellXml(p, ref, null, value)}</${p}row>${data.slice(insertAt)}`;
+    newData = `${data.slice(0, insertAt)}<${p}row r="${row}">${cellXml(p, ref, null, value, opts)}</${p}row>${data.slice(insertAt)}`;
   } else {
     const attrs = found[1].replace(/\sspans="[^"]*"/, ''); // 칸 범위 힌트는 바뀔 수 있어 뺀다
     const cells = found[2] ?? '';
@@ -531,11 +598,11 @@ function setCellInSheet(xml, addr, value) {
       if (/<(?:\w+:)?f\b[^>]*\bt="(?:shared|array)"[^>]*\bref="/.test(cell[2] ?? '')) {
         throw new Error(`${ref} 셀은 여러 셀이 함께 쓰는 수식의 기준 셀이라 프로그램 없이 바꿀 수 없습니다 (Excel이 있으면 engine 'app')`);
       }
-      body = cells.slice(0, cell.index) + cellXml(p, ref, attr(cell[1], 's'), value) + cells.slice(cell.index + cell[0].length);
+      body = cells.slice(0, cell.index) + cellXml(p, ref, attr(cell[1], 's'), value, opts) + cells.slice(cell.index + cell[0].length);
     } else {
       // 새 셀은 그 행의 서식을 따른다
       const rowStyle = /\scustomFormat="1"/.test(found[1]) ? attr(found[1], 's') : null;
-      body = cells.slice(0, at) + cellXml(p, ref, rowStyle, value) + cells.slice(at);
+      body = cells.slice(0, at) + cellXml(p, ref, rowStyle, value, opts) + cells.slice(at);
     }
     newData = `${data.slice(0, found.index)}<${p}row${attrs}>${body}</${p}row>${data.slice(found.index + found[0].length)}`;
   }
@@ -554,7 +621,6 @@ function setCellInSheet(xml, addr, value) {
   return xml;
 }
 
-/** 엑셀 셀 쓰기 (파일 엔진). 차트·그림·피벗 등은 그대로 남는다 */
 /** 병합돼 가려진 셀: 쓸 셀 주소들 가운데 → [{ addr, top: 보이는(왼쪽 위) 셀 }] */
 export async function coveredCells(path, addrs, sheet) {
   const zip = await loadZip(path);
@@ -574,6 +640,7 @@ export async function coveredCells(path, addrs, sheet) {
   });
 }
 
+/** 엑셀 셀 쓰기 (파일 엔진). 차트·그림·피벗 등은 그대로 남는다. 수식은 '=…'(excel_edit와 같은 검사), 앞에 '를 붙이면 글자 그대로 */
 export async function setXlsxCells(path, cells, { sheet, output = path } = {}) {
   const zip = await loadZip(path);
   const all = await xlsxSheets(zip, path);
@@ -581,8 +648,16 @@ export async function setXlsxCells(path, cells, { sheet, output = path } = {}) {
   if (!ws) throw new Error(`시트 없음: ${sheet ?? '(일반 시트가 없습니다)'}`);
   if (ws.kind !== 'worksheet' || !ws.part || !zip.file(ws.part)) throw new Error(`셀을 쓸 수 없는 시트입니다(차트 시트 등): ${ws.name}`);
   let xml = await zip.file(ws.part).async('string');
-  for (const [addr, value] of Object.entries(cells)) xml = setCellInSheet(xml, addr, value);
+  const { checkFormula, fileFormula } = await import('./excel.mjs');
+  for (const [addr, raw] of Object.entries(cells)) {
+    let value = raw; let literal = false;
+    if (typeof raw === 'string' && raw.startsWith("'")) { value = raw.slice(1); literal = true; }
+    else if (typeof raw === 'string' && raw.startsWith('=')) value = `=${fileFormula(checkFormula(raw, addr, { cell: true }).slice(1))}`;
+    xml = setCellInSheet(xml, addr, value, { literal });
+  }
   zip.file(ws.part, xml);
+  await syncTables(zip, path);
+  await dropResults(zip, path);
   await forceRecalc(zip, path, { dropChain: true });
   await saveZip(zip, output);
   return Object.keys(cells).length;
