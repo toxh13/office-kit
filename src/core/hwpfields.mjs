@@ -1,6 +1,6 @@
 // hwpfields.mjs — 누름틀(하이퍼링크·메모 포함) 경계를 지키며 문단 글을 바꾸는 계산. 엔진을 부르지 않는다.
 // 엔진은 경계에 바로 넣은 글을 누름틀 안팎 어디로든 보낼 수 있어, 새 글은 되도록 찾은 글 '안쪽'에 넣고 나머지를 지운다.
-// 누름틀 하나 = { start, end, no, tok, outer } (문단 안 글자 위치, start === end면 빈 누름틀. tok = 시작 표시, outer = 품은 누름틀들의 tok)
+// 누름틀 하나 = { start, end, no, tok, outer } (엔진이 세는 문단 안 글자 위치, start === end면 빈 누름틀. tok = 시작 표시, outer = 품은 누름틀들의 tok)
 
 const filled = (f) => f.end > f.start;
 
@@ -51,7 +51,7 @@ export function fillHow(fields, me) {
 
 // ── 문단의 조각(hwpxsection.mjs의 readParagraphs)으로 셈하기 ──
 
-const isChar = (t) => t.c !== undefined;
+const isChar = (t) => t.c !== undefined && !t.hint; // hint = 빈 누름틀에 든 안내문 (엔진은 글로 세지 않는다)
 /** 엔진에서 보이는 글자들 (자동 번호는 NUMBER) */
 export const charsOf = (toks) => toks.filter(isChar).map((t) => t.c);
 
@@ -60,16 +60,24 @@ export function fieldsOf(toks) {
   const out = []; const open = []; let at = 0;
   for (const t of toks) {
     if (isChar(t)) at++;
-    else if (t.mark === 'Begin') open.push({ start: at, end: null, no: t.no, name: t.name, type: t.type, outer: open.map((f) => f.tok), tok: t });
+    else if (t.mark === 'Begin') open.push({ start: at, end: null, no: t.no, name: nameOf(t), type: t.type, outer: open.map((f) => f.tok), tok: t });
     else if (t.mark === 'End') { const i = open.findLastIndex((f) => f.no === t.no); if (i >= 0) { const [f] = open.splice(i, 1); f.end = at; out.push(f); } }
   }
   return out.sort((a, b) => a.start - b.start || a.outer.length - b.outer.length);
 }
 
+/** 누름틀의 이름: 이름이 없으면 안내문 (엔진과 같게) */
+export const nameOf = (t) => t.name || (t.type === 'CLICK_HERE' && t.guide) || '';
+/** 명령 글에서 안내문: 새 형식 'Clickhere:set:n:Direction:wstring:길이:안내문 …', 옛 형식 '안내문;' */
+export function guideOf(command) {
+  const m = /Direction:wstring:(\d+):/.exec(command ?? '');
+  return m ? command.slice(m.index + m[0].length, m.index + m[0].length + Number(m[1])) : /^([^;]+);$/.exec(command ?? '')?.[1] ?? '';
+}
+
 /** 이 문단에서 열리기만 하고 닫히지 않는 누름틀의 이름들 (여러 문단에 걸친 누름틀) */
 export function openFields(toks) {
   const closed = new Set(fieldsOf(toks).map((f) => f.tok));
-  return toks.filter((t) => t.mark === 'Begin' && t.type === 'CLICK_HERE' && t.name && !closed.has(t)).map((t) => t.name);
+  return toks.filter((t) => t.mark === 'Begin' && t.type === 'CLICK_HERE' && nameOf(t) && !closed.has(t)).map(nameOf);
 }
 
 /** 글자 [k, k+len)을 put으로 바꾼 조각들. 새 글은 lead 자리에, 그 글자의 모양으로 */
@@ -87,5 +95,14 @@ export function replaceToks(toks, k, len, put) {
 /** 누름틀(시작 표시 tok)의 값을 put으로 바꾼 조각들 */
 export function fillToks(toks, f, put) {
   if (f.end > f.start) return replaceToks(toks, f.start, f.end - f.start, put);
-  return toks.flatMap((t) => (t === f.tok ? [t, ...[...put].map((c) => ({ c, s: t.s }))] : [t]));
+  if (!put) return toks;
+  if (!f.tok) return [...[...put].map((c) => ({ c, s: toks[0]?.s ?? '' })), ...toks];
+  // 안내문은 값에 자리를 내준다
+  const out = []; let hint = false;
+  for (const t of toks) {
+    if (t === f.tok) { hint = true; out.push(t, ...[...put].map((c) => ({ c, s: t.s }))); continue; }
+    if (hint && t.hint) continue;
+    hint = false; out.push(t);
+  }
+  return out;
 }

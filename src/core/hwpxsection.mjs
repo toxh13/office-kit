@@ -1,6 +1,7 @@
 // hwpxsection.mjs — HWPX 구역 XML을 그대로 들여다보고, 엔진이 잘못 쓴 누름틀 자리를 바로잡는다 (동기).
 // rhwp 엔진이 알려 주지 않는 것: 본문 밖의 글(머리말·각주 …)이 어디까지 있는지, 변경 추적이 들어 있는지
 import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
+import { guideOf } from './hwpfields.mjs';
 
 /** ZIP 바이트에서 이름이 맞는 파일들 [{ name, text }] — 암호·손상된 항목은 건너뛴다 */
 function zipTexts(bytes, wanted) {
@@ -79,6 +80,7 @@ const unescape = (s) => s.replace(/&(?:#x([\da-f]+)|#(\d+)|(\w+));/gi, (m, h, d,
   if (n) return ENTITY[n] ?? m;
   try { return String.fromCodePoint(h ? parseInt(h, 16) : Number(d)); } catch { return m; }
 });
+const escape = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
 const attr = (s, name) => { const m = new RegExp(`\\s${name}="([^"]*)"`).exec(s); return m ? unescape(m[1]) : ''; };
 
 // 엔진의 글에서 자동 번호는 빈칸 한 글자로 보이고, 다른 개체는 자리를 차지하지 않는다
@@ -165,17 +167,18 @@ function walk(xml) {
       continue;
     }
     const parent = stack.at(-1);
+    if (tag === 'stringParam' && attr(attrs, 'name') === 'Command' && !empty) { const f = stack.findLast((e) => e.tag === 'ctrl')?.item; if (f?.mark) f.guide = guideOf(unescape(xml.slice(to, xml.indexOf('<', to)))); }
     const el = { tag, box: false, item: null };
-    if (tag === 'p') { const box = boxes.at(-1); const p = { aside: !!box, far: !!box && !(box.ok && depth === box.depth + 1), toks: [], run: null, from: m.index, to }; el.p = p; out.push(p); if (!empty) paras.push(p); }
+    if (tag === 'p') { const box = boxes.at(-1); const p = { aside: !!box, far: !!box && !(box.ok && depth === box.depth + 1), memo: boxes.some((b) => b.memo), toks: [], run: null, from: m.index, to }; el.p = p; out.push(p); if (!empty) paras.push(p); }
     else if (tag === 'run' && para) para.run = { from: m.index, open: all, close: `</${ns}run>`, style: attr(attrs, 'charPrIDRef'), end: to };
     else if (text) { if (X_CHAR[tag]) para.toks.push({ c: X_CHAR[tag], s: text.run.style, x: true, at: m.index, to, text, first: !text.used++ }); }
     else if (tag === 't') { if (!empty && para?.run) text = { from: m.index, open: all, close: `</${ns}t>`, end: 0, used: 0, run: para.run }; }
     else if (parent?.tag === 'run' && tag !== 'secPr' && para) {
-      el.item = { sig: tag + attrs, tag, s: para.run.style, from: m.index, to, run: para.run };
+      el.item = { sig: tag + attrs, tag, kind: kindOf(tag), s: para.run.style, from: m.index, to, run: para.run };
       if (tag !== 'ctrl') para.toks.push(el.item);
     } else if (parent?.tag === 'ctrl' && parent.item && !parent.used) {
       parent.used = true;
-      Object.assign(parent.item, { sig: tag + attrs, tag });
+      Object.assign(parent.item, { sig: tag + attrs, tag, kind: kindOf(tag) });
       if (tag === 'autoNum') parent.item.c = NUMBER;
       if (tag === 'fieldBegin') Object.assign(parent.item, { mark: 'Begin', no: attr(attrs, 'id'), name: attr(attrs, 'name'), type: attr(attrs, 'type') });
       if (tag === 'fieldEnd') Object.assign(parent.item, { mark: 'End', no: attr(attrs, 'beginIDRef') });
@@ -186,21 +189,29 @@ function walk(xml) {
     const memo = tag === 'fieldBegin' && attr(attrs, 'type') === 'MEMO';
     if (WHERE[tag] || memo) {
       const kind = `${tag}/${attr(attrs, 'applyPageType')}`;
-      el.box = true; boxes.push({ depth, ok: depth === 0 && !memo && tag !== 'hiddenComment' && tag !== 'caption' && (tag.endsWith('Note') || !seen.has(kind)) }); seen.add(kind);
+      el.box = true; boxes.push({ depth, memo, ok: depth === 0 && !memo && tag !== 'hiddenComment' && tag !== 'caption' && (tag.endsWith('Note') || !seen.has(kind)) }); seen.add(kind);
     }
     stack.push(el);
   }
   return out;
 }
 
-const keyOf = (t, loose) => (t.mark ? (loose ? `${t.mark}${t.type ?? ''}${t.name ?? ''}` : `${t.mark}${t.no}`) : loose ? t.tag : t.sig);
+// XML의 개체 이름 → .hwp의 종류 (hwprecords.mjs의 kind와 같게)
+const KIND = {
+  tbl: 'tbl', equation: 'eqed', footNote: 'fn', endNote: 'en', header: 'head', footer: 'foot', autoNum: 'atno', newNum: 'nwno', pageNum: 'pgnp', pageHiding: 'pghd', pageNumCtrl: 'pgct',
+  bookmark: 'bokm', colPr: 'cold', indexmark: 'idxm', compose: 'tcps', dutmal: 'tdut', hiddenComment: 'tcmt', edit: 'form', btn: 'form', radioBtn: 'form', checkBtn: 'form', comboBox: 'form', listBox: 'form', scrollBar: 'form',
+};
+const kindOf = (tag) => KIND[tag] ?? 'gso';
+
+const keyOf = (t, loose) => (t.mark ? `${t.mark}/${loose ? `${t.type ?? ''}/${t.name ?? ''}` : t.no}` : loose ? t.kind : t.sig);
+// 견줄 글자: 빈칸 종류는 가리지 않는다. 한글의 전용 문자(①② 네모 숫자 등)는 HWPX와 .hwp의 번호가 다르다
+export const plainChar = (c) => (/\s/.test(c) ? ' ' : c.codePointAt(0) >= 0xf0000 ? String.fromCodePoint(c.codePointAt(0) - 0xe6000) : c);
 /** 두 문단의 조각이 같은지: 글자, 그리고 개체·표시의 종류와 차례와 자리 (번호·식별자는 다시 열면 바뀔 수 있어 둘 다 그대로일 때만 견준다) */
 export function sameParagraph(a, b) {
   if (a.length !== b.length) return false;
   const ids = (toks) => toks.filter((t) => t.sig && !t.mark).map((t) => t.sig).sort().join('\n');
   const loose = ids(a) !== ids(b);
-  const plain = (c) => (/\s/.test(c) ? ' ' : c);
-  return a.every((t, i) => (t.sig ? !!b[i].sig && keyOf(t, loose || !!t.mark) === keyOf(b[i], loose || !!t.mark) : !b[i].sig && plain(t.c) === plain(b[i].c)));
+  return a.every((t, i) => (t.sig ? !!b[i].sig && keyOf(t, loose || !!t.mark) === keyOf(b[i], loose || !!t.mark) : !b[i].sig && plainChar(t.c) === plainChar(b[i].c)));
 }
 
 /**
@@ -238,33 +249,70 @@ function splice(xml, edits) {
   return s + xml.slice(at);
 }
 
+/**
+ * 있어야 할 글자들(wanted, 번호 포함) ↔ 엔진이 쓴 글자들 → { chars: 남길 글자들, blanks: 지울 빈칸들, gone: 다시 써 넣을 안내문 글자들 }. 글이 다르면 null
+ * 엔진은 번호를 밀어내면서 제자리에 빈칸을 남기기도 하고, 글을 고친 문단의 안내문을 빠뜨리기도 한다
+ */
+function matched(wanted, chars) {
+  const same = (t, i, k) => k < chars.length && plainChar(chars[k].c) === plainChar(t.c);
+  const forks = []; const picks = new Map(); let i = 0; let k = 0;
+  for (;;) {
+    const t = wanted[i]; let ok = true; let n = 1;
+    if (!t) ok = k === chars.length;
+    else if (t.sig) { // 번호: 남은 빈칸이 없다고 보고, 틀리면 있다고
+      if (picks.get(i) === true) k++; else if (chars[k]?.c === ' ') forks.push({ i, k });
+    } else if (t.hint) {
+      while (wanted[i + n]?.hint) n++;
+      if (picks.get(i) === true) { /* 빠진 안내문 */ } else if (wanted.slice(i, i + n).every((x, j) => same(x, i + j, k + j))) { forks.push({ i, k }); k += n; } else picks.set(i, true);
+    } else if (same(t, i, k)) k++; else ok = false;
+    if (ok && !t) break;
+    if (ok) { i += n; continue; }
+    const back = forks.pop();
+    if (!back) return null;
+    ({ i, k } = back); for (const x of picks.keys()) if (x > i) picks.delete(x);
+    picks.set(i, true);
+  }
+  const out = { chars: [], blanks: [], gone: new Set() }; k = 0;
+  for (i = 0; i < wanted.length; i++) {
+    const t = wanted[i]; const picked = picks.get(i) === true;
+    if (t.sig) { if (picked) out.blanks.push(chars[k++]); } else if (t.hint && picked) { for (; wanted[i]?.hint; i++) out.gone.add(wanted[i]); i--; } else if (t.hint) { for (; wanted[i]?.hint; i++) out.chars.push(chars[k++]); i--; } else out.chars.push(chars[k++]);
+  }
+  return out;
+}
+
 // 문단 하나의 고침들 [{ from, to, put }]: 개체·표시를 모두 들어낸 뒤 제자리에 다시 넣는다. 글이 다르거나 없는 개체가 있으면 null
 function rearranged(xml, p, toks) {
-  let chars = p.toks.filter((t) => !t.sig); const wanted = toks.filter((t) => t.c !== undefined);
   const items = p.toks.filter((t) => t.sig); const cuts = items.map((t) => ({ from: t.from, to: t.to, put: '' }));
-  if (chars.length === wanted.length) { // 번호가 자리를 옮기면 제자리에는 빈칸이 남는다
-    chars = chars.filter((t, i) => { if (!wanted[i].sig) return true; cuts.push({ from: t.at, to: t.to, put: '' }); return false; });
-  }
-  const letters = wanted.filter((t) => !t.sig);
-  if (chars.length !== letters.length || chars.some((t, i) => t.c !== letters[i].c)) return null;
+  const plan = matched(toks.filter((t) => t.c !== undefined), p.toks.filter((t) => !t.sig));
+  if (!plan) return null;
+  const { chars, gone } = plan;
+  for (const t of plan.blanks) cuts.push({ from: t.at, to: t.to, put: '' });
   const pool = new Map();
-  for (const t of items) { const k = keyOf(t); if (pool.has(k)) pool.get(k).push(t); else pool.set(k, [t]); }
+  const exact = toks.every((t) => !t.sig || t.mark || items.some((x) => x.sig === t.sig)); // want가 .hwp에서 읽은 것이면 개체는 종류와 차례로
+  const key = (t) => keyOf(t, !exact && !t.mark);
+  for (const t of items) { const k = key(t); if (pool.has(k)) pool.get(k).push(t); else pool.set(k, [t]); }
   const gaps = new Map(); let g = 0; let used = 0;
   for (const t of toks) {
+    if (gone.has(t)) {
+      const list = gaps.get(g) ?? []; const last = list.at(-1);
+      if (last?.text !== undefined && last.s === t.s) last.text += t.c; else list.push({ text: t.c, s: t.s });
+      gaps.set(g, list); continue;
+    }
     if (!t.sig) { g++; continue; }
-    const item = pool.get(keyOf(t))?.shift();
+    const item = pool.get(key(t))?.shift();
     if (!item) return null;
     used++;
-    if (gaps.has(g)) gaps.get(g).push([item, t.s]); else gaps.set(g, [[item, t.s]]);
+    const list = gaps.get(g) ?? []; list.push({ item, s: t.s }); gaps.set(g, list);
   }
   if (used !== items.length) return null;
+  const ns = /<\/([\w-]*:?)run>/.exec((p.run ?? items[0].run).close)[1];
   const puts = [...gaps].map(([k, list]) => {
     const next = chars[k]; const last = chars.at(-1);
     const run = next ? next.text.run : last ? last.text.run : items[0].run;
     const inside = !!next && !next.first;
     const at = next ? (inside ? next.at : next.text.from) : last ? last.text.end : run.end;
     // 개체는 제 글자 모양을 지킨다
-    const put = list.map(([item, s]) => { const part = xml.slice(item.from, item.to); return s === run.style ? part : `${run.close}${run.open.replace(/(\scharPrIDRef=")[^"]*/, (_, a) => a + s)}${part}${run.close}${run.open}`; }).join('');
+    const put = list.map(({ item, s, text }) => { const part = item ? xml.slice(item.from, item.to) : `<${ns}t>${escape(text)}</${ns}t>`; return s === run.style ? part : `${run.close}${run.open.replace(/(\scharPrIDRef=")[^"]*/, (_, a) => a + s)}${part}${run.close}${run.open}`; }).join('');
     return { from: at, to: at, put: inside ? `${next.text.close}${put}${next.text.open}` : put };
   });
   return [...puts, ...cuts];

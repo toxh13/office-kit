@@ -169,7 +169,7 @@ export async function documentInfo(path) {
     appAvailable: await comAvailableFor(ext), fileEngine: READ_EXTS.has(ext), installed: apps };
   if (HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
-    try { Object.assign(info, { pages: h.pageCount, tables: h.tables().length, fields: h.fields().map((f) => f.name) }); }
+    try { Object.assign(info, { pages: h.pageCount, tables: h.tables().length, fields: h.fields().map((f) => f.name).filter(Boolean) }); }
     finally { h.close(); }
   }
   if (ext === 'pdf') {
@@ -289,7 +289,7 @@ export async function listFields(path, opts = {}) {
   let fields = [];
   if (HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
-    try { fields = [...h.fields(), ...h.wideFields().map((name) => ({ name, value: '' }))].map((f) => ({ name: f.name, value: f.value, kind: '누름틀' })); } finally { h.close(); }
+    try { fields = [...h.fields().filter((f) => f.name), ...h.unlisted().map((name) => ({ name, value: '' }))].map((f) => ({ name: f.name, value: f.value, kind: '누름틀' })); } finally { h.close(); }
   } else if (comAppFor(ext) === 'word' && opts.engine !== 'file' && wordAppAllowed(path, opts.engine) && (await comAvailableFor(ext))) {
     fields = list((await comCall({ app: 'word', op: 'fields', path })).fields);
   }

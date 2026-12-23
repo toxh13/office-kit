@@ -342,13 +342,15 @@
  "압축을 풀면 너무 커서 열지 않았습니다: {0}": "Not opened because it is too large when unpacked: {0}",
  "가릴 개인정보를 찾지 못했지만, 열어 보지 못한 개체 {0}개는 확인하지 못했습니다: {1}": "No personal info was found to mask, but {0} objects could not be opened and were not checked: {1}",
  "채울 수 있는 칸이 없어요. 이 칸은 채우지 못해요: {0}. 한글에서 누름틀을 다른 문단으로 옮기거나 양식을 .hwpx로 저장해 보세요": "No fields can be filled. This field cannot be filled: {0}. In Hangul, move the field to another paragraph, or save the template as .hwpx",
- "{0} (채우면 같은 문단의 자동 번호가 밀려남)": "{0} (filling it would move the automatic number in the same paragraph)",
- "{0} (채우면 같은 문단의 그림·표·각주가 밀려남)": "{0} (filling it would move a picture, table or footnote in the same paragraph)",
  "{0} (다른 빈 누름틀과 맞붙어 있음)": "{0} (directly next to another empty field)",
  "{0} (여러 문단에 걸친 누름틀)": "{0} (a field that spans several paragraphs)",
  "{0} (자동 번호 자리와 빈칸을 가를 수 없음)": "{0} (an automatic number cannot be told apart from a space)",
  "{0} (누름틀 자리를 지킬 수 없음)": "{0} (the position of the field cannot be kept)",
  "저장하면 누름틀이나 자동 번호의 자리가 어긋나게 되어 저장하지 않았습니다. 한글에서 직접 고치거나, 다른 형식(.hwpx ↔ .hwp)으로 저장해 보세요": "Not saved, because saving would move a form field or an automatic number. Edit the document in Hangul, or save it in the other format (.hwpx ↔ .hwp)",
  "고치지 않고 그대로 둔 것: {0} — 한글에서 직접 고치세요": "Left unchanged: {0} — edit these in Hangul",
- "이 자리의 칸은 채우지 못해서 만든 문서에 그대로 남아요. 본문이나 표 안의 다른 문단으로 옮기면 채울 수 있어요.": "Fields in these places cannot be filled and stay as they are in the created documents. Moved to another paragraph in the body or in a table, they can be filled."
+ "이 자리의 칸은 채우지 못해서 만든 문서에 그대로 남아요. 본문이나 표 안의 다른 문단으로 옮기면 채울 수 있어요.": "Fields in these places cannot be filled and stay as they are in the created documents. Moved to another paragraph in the body or in a table, they can be filled.",
+ "{0} (겹친 다른 누름틀의 값으로 바뀜)": "{0} (replaced by the value of another field that overlaps it)",
+ "문단 {0}개는 .hwp로 옮기며 누름틀·번호·그림의 자리가 밀렸습니다 — 자리가 중요하면 .hwpx로 저장하세요": "In {0} paragraph(s), form fields, numbers or pictures moved when saving as .hwp — save as .hwpx if their positions matter",
+ "{0} (고치면 같은 문단의 자동 번호가 밀려남)": "{0} (changing it would move the automatic number in the same paragraph)",
+ "{0} (고치면 같은 문단의 그림·표·각주가 밀려남)": "{0} (changing it would move a picture, table or footnote in the same paragraph)"
 }

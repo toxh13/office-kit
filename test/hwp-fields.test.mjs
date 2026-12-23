@@ -86,7 +86,7 @@ for (const ext of ['hwp', 'hwpx']) {
     // 번호 뒤의 누름틀
     const src3 = await make(ext, [p(t('표 ') + autoNum() + t(' ') + field('가', ''))]); const after = tmp.path(`num${++n}.${ext}`);
     const r3 = await fillFields(src3, { 가: '김' }, { ...FILE, output: after });
-    assert.deepEqual(r3.refused?.map((x) => x.label), ext === 'hwp' ? ['가 (채우면 같은 문단의 자동 번호가 밀려남)'] : undefined);
+    assert.deepEqual(r3.refused?.map((x) => x.label), ext === 'hwp' ? ['가 (고치면 같은 문단의 자동 번호가 밀려남)'] : undefined);
     assert.equal(flow(after), ext === 'hwp' ? flow(src3) : flow(src3).replace('# []', '# [김]'));
   });
 

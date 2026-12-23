@@ -24,6 +24,12 @@ export const textbox = (inner) => '<hp:rect id="912" zOrder="5" numberingType="N
   + '<hp:renderingInfo><hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/><hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/><hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/></hp:renderingInfo><hp:lineShape color="#000000" width="33" style="SOLID" endCap="FLAT" headStyle="NORMAL" tailStyle="NORMAL" headfill="1" tailfill="1" headSz="MEDIUM_MEDIUM" tailSz="MEDIUM_MEDIUM" outlineStyle="NORMAL" alpha="0"/><hc:fillBrush><hc:winBrush faceColor="#FFFFFF" hatchColor="#000000" alpha="0"/></hc:fillBrush>'
   + `<hp:drawText lastWidth="4000" name="" editable="0">${sub(p(inner))}<hp:textMargin left="283" right="283" top="283" bottom="283"/></hp:drawText><hc:pt0 x="0" y="0"/><hc:pt1 x="4000" y="0"/><hc:pt2 x="4000" y="2000"/><hc:pt3 x="0" y="2000"/><hp:sz width="4000" widthRelTo="ABSOLUTE" height="2000" heightRelTo="ABSOLUTE" protect="0"/>`
   + '<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="0" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/><hp:outMargin left="0" right="0" top="0" bottom="0"/></hp:rect>';
+/** 아직 채우지 않은 누름틀: 한글은 안내문을 글로 넣어 둔다 */
+export const guided = (name, text) => field(name, t(text), 'CLICK_HERE', `Clickhere:set:${text.length + 40}:Direction:wstring:${text.length}:${text} HelpState:wstring:0:  `);
+/** 찾아보기 표시 */
+export const indexMark = (key) => `<hp:ctrl><hp:indexmark><hp:firstKey>${key}</hp:firstKey></hp:indexmark></hp:ctrl>`;
+/** 형광펜으로 칠한 글 */
+export const marked = (x) => `<hp:t><hp:markpenBegin color="#FFFF00"/>${x}<hp:markpenEnd/></hp:t>`;
 /** 쪽 번호 위치 */
 export const pageNum = () => '<hp:ctrl><hp:pageNum pos="BOTTOM_CENTER" formatType="DIGIT" sideChar="-"/></hp:ctrl>';
 
