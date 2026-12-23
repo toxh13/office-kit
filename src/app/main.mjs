@@ -174,6 +174,15 @@ async function start() {
     }
     return paths.at(-1) ?? null;
   }
+  /** 시작 명령줄의 열 파일 모두 (여러 개를 끌어다 놓음, 끝내는 동안 연 파일로 다시 시작). 없으면 fileFromArgv처럼 마지막 인수 */
+  function filesFromArgv(argv) {
+    const files = argv.slice(1).filter((a) => a && !a.startsWith('-')).map((a) => resolve(a)).filter((p) => {
+      try { return OPENABLE_EXTS.includes(extOf(p)) && statSync(p).isFile(); } catch { return false; }
+    });
+    return files.length ? files : [fileFromArgv(argv)].filter(Boolean);
+  }
+  /** 다시 시작할 때 넘길 인수: 열고 시작한 파일은 뺀다 */
+  const argsWithoutFiles = () => process.argv.slice(1).filter((a) => { try { return !(isAbsolute(a) && statSync(a).isFile()); } catch { return true; } });
 
   /** 살아 있는 화면(wc)에만 보낸다. 채널은 IPC 표로 먼저 검사한다 */
   function sendTo(wc, channel, data) {
@@ -3110,8 +3119,7 @@ async function start() {
   // 언어를 바꾼 뒤 다시 시작: 열린 편집 창은 저장 여부를 묻고 닫힌다 (취소하면 그대로). 열고 시작한 파일은 다시 열지 않는다
   handle('app:relaunch', () => {
     if (SMOKE) return null;
-    const args = process.argv.slice(1).filter((a) => { try { return !(isAbsolute(a) && statSync(a).isFile()); } catch { return true; } });
-    relaunchPending = { args };
+    relaunchPending = { args: argsWithoutFiles() };
     app.quit();
     return null;
   });
@@ -3681,7 +3689,10 @@ async function start() {
           // 확인용 캡처: 문서 탭으로 연 문서를 바뀐 내용으로 바꿔 둔다
           const cur = SMOKE_DIFF && r?.mode === 'doc' ? targetOf(recentWindow()) : null;
           if (cur) copyFileSync(SMOKE_DIFF, cur);
-        } catch (err) { toastIn(recentWindow(), err?.message ?? String(err)); }
+        } catch (err) {
+          if (appQuitting && err?.code === 'OPEN_ABORTED') openQueue.unshift(p); // 여는 사이 끝내기가 시작됐다 → 줄에 되돌린다
+          else toastIn(recentWindow(), err?.message ?? String(err));
+        }
       }
     })().finally(() => {
       flushing = null;
@@ -3691,16 +3702,17 @@ async function start() {
   }
   // 세션(D4·D9·D11): 명령줄에 파일이 있으면 탐색기 시작 — 그 문서만 열고, 그 세션은 끝낼 때 지난 세션을 덮지 않는다.
   // 확인용 캡처는 세션을 적지도 복원하지도 않는다
-  const startFile = fileFromArgv(process.argv);
-  const explorerStart = !!startFile;
+  const startFiles = filesFromArgv(process.argv);
+  const explorerStart = startFiles.length > 0;
   const keeper = SMOKE ? null : createSessionKeeper({ settings, explorer: explorerStart });
   if (keeper) Object.assign(sessionHooks, { finalize: () => keeper.finalize(), resume: (opts) => keeper.resume(opts), removeWindow: (id) => keeper.remove(id), asNormal: () => keeper.asNormal(), moved: (id, from, to) => keeper.moved(id, from, to) });
   // 탐색기 시작 세션의 홈 '지난 탭 다시 열기'를 이미 눌렀는가 (한 번만)
   let lastRestored = false;
-  queueOpen(startFile);
+  for (const p of startFiles) queueOpen(p);
 
   // 끝내기(메뉴·window-all-closed 등): 끝내기를 막고 창마다 차례로 묻는다. 다 닫히면 다시 app.quit() (그때는 막지 않는다)
   let quitBusy = false;
+  let installing = false; // 새 버전 설치로 끝낸다 (다시 시작하지 않는다)
   let updateTimer = null;
   const quitCanceled = () => { relaunchPending = null; cancelInstall(); cancelQuit(); };
   app.on('before-quit', (e) => {
@@ -3718,10 +3730,10 @@ async function start() {
         // 끝내기가 정해진 뒤에만: 취소할 수 있을 때 적으면 지난 탭들을 잃는다
         if (ok && (installPending || relaunchPending)) { sessionCall('asNormal'); sessionCall('finalize'); }
         // 새 버전 설치: 다 닫힌 뒤에만 설치 프로그램을 띄우고 끝낸다 (띄우는 동안 온 끝내기는 quitBusy가 막는다)
-        if (ok && installPending) return startInstaller().finally(() => { quitBusy = false; app.quit(); });
+        if (ok && installPending) { installing = true; return startInstaller().finally(() => { quitBusy = false; app.quit(); }); }
         quitBusy = false;
         if (!ok) { quitCanceled(); return undefined; }
-        if (relaunchPending) app.relaunch(relaunchPending);
+        if (relaunchPending) app.relaunch({ args: [...relaunchPending.args, ...openQueue.splice(0)] });
         app.quit();
         return undefined;
       },
@@ -3741,6 +3753,8 @@ async function start() {
   app.on('will-quit', () => {
     // 세션은 이미 확정했다 (끝내기 차례·마지막 창 닫기). 미뤄 둔 쓰기가 끝난 뒤에 돌지 않게 멈춘다
     keeper?.stop();
+    // 끝내는 동안 탐색기에서 연 문서가 줄에 남았으면 그 문서들로 다시 시작한다
+    if (openQueue.length && !installing && !SMOKE) app.relaunch({ args: [...argsWithoutFiles(), ...openQueue.splice(0)] });
     clearTimeout(updateTimer);
     clearInterval(updateTimer);
     for (const hub of allHubs()) stopWatch(hub);
