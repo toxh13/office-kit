@@ -9,7 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import {
   readDocument, documentInfo, listFields, fillFields, replaceText, setCells, convertDocument,
-  createDocument, probe, Hwp, extOf, kindOf, isHwp, OPENABLE_EXTS, hwpPdfStatus, isFromInternet, UNTRUSTED_APP_MESSAGE,
+  createDocument, probe, Hwp, TRACKED_NOTE, extOf, kindOf, isHwp, OPENABLE_EXTS, hwpPdfStatus, isFromInternet, UNTRUSTED_APP_MESSAGE, unreachedNote,
 } from '../core/index.mjs';
 import { PLACEHOLDER } from '../core/officefile.mjs';
 import { pageImage } from '../core/render.mjs';
@@ -225,6 +225,12 @@ const engineSchema = z.enum(['auto', 'app', 'file']).default('auto')
 const pathSchema = (what = '문서 파일 경로') => z.string().min(1).describe(`${what} (절대 경로 또는 작업 폴더 기준 상대 경로)`);
 const outputSchema = z.string().optional().describe('저장할 경로 (원본과 같은 형식). 생략하면 원본 파일을 덮어씀');
 const overwriteSchema = z.boolean().default(false).describe('output이 이미 있는 다른 파일일 때 덮어쓸지 (기본 false: 거부)');
+// 본문 밖의 글(머리말·각주·메모 등): 종류마다 앞부분만
+function asideText(list, budget) {
+  const each = Math.max(200, Math.floor(budget / list.length));
+  return list.map((a) => `${a.where}: ${a.text.length > each ? `${cut(a.text, 0, each).slice}… (전체 ${a.text.length}자, max_chars를 늘리면 더 보임)` : a.text}`).join('\n');
+}
+
 const scalar = z.union([z.string(), z.number()]);
 
 const SUPPORTED = 'hwp, hwpx, hwt, docx, pptx, xlsx, csv·pdf(읽기, PDF는 office_pdf_tools로 합치기·나누기·돌리기) (프로그램이 있으면 doc, ppt, xls, rtf, odt 등도)';
@@ -344,9 +350,10 @@ export function createServer() {
     const more = end < total;
     const lines = [
       `${basename(full)} — ${doc.kind} (엔진: ${doc.engine})`,
-      `글자 ${offset}~${end} / 전체 ${total}자${more ? ` — 아직 남음. 다음: offset=${end}` : doc.truncated ? '' : ' (끝까지 읽음)'}`,
+      `글자 ${offset}~${end} / 전체 ${total}자${more ? ` — 아직 남음. 다음: offset=${end}` : doc.truncated ? '' : doc.aside?.length ? ' (본문 끝까지 읽음)' : ' (끝까지 읽음)'}`,
     ];
     if (doc.scanned) lines.push('(이 PDF는 글자가 거의 없습니다 — 스캔한 문서일 수 있습니다. office_page_image로 쪽 그림을 보고 읽으세요)');
+    if (doc.tracked) lines.push(`(${TRACKED_NOTE})`);
     // 엑셀 프로그램으로 읽은 큰 시트는 앞부분만 온다
     if (doc.truncated && doc.sheets) {
       lines.push(`(잘림: 문서가 커서 일부만 읽었습니다 — ${(doc.sheets ?? []).filter((s) => s.truncated)
@@ -355,6 +362,7 @@ export function createServer() {
     if (offset === 0) {
       const s = structureOf(doc, Math.min(20000, Math.floor(max_chars / 2)));
       if (s) lines.push('', '[구조]', s);
+      if (doc.aside?.length) lines.push('', '[본문 밖의 글] (아래 본문에는 없음)', asideText(doc.aside, max_chars / 8));
     }
     lines.push('', '[본문]', slice);
     if (more) lines.push('', `[계속] 다음 부분은 offset=${end} 로 다시 읽으세요.`);
@@ -378,7 +386,7 @@ export function createServer() {
       + '이름은 office_fields로 확인. output을 생략하면 원본을 덮어쓴다 (output은 원본과 같은 형식, 한글은 hwp·hwpx끼리 가능).',
     inputSchema: {
       path: pathSchema(),
-      values: z.record(z.string(), scalar).describe('{ "칸 이름": "값" }'),
+      values: z.record(z.string(), scalar.nullable()).describe('{ "칸 이름": "값" }'),
       output: outputSchema,
       overwrite: overwriteSchema,
       engine: engineSchema,
@@ -386,12 +394,13 @@ export function createServer() {
     annotations: { destructiveHint: true },
   }, tool(async ({ path, values, output, overwrite = false, engine = 'auto' }) => {
     const full = mustExist(path);
-    const vals = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)]));
+    const vals = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v ?? '')]));
     if (!Object.keys(vals).length) throw new Error('채울 값이 없습니다');
     const r = await fillFields(full, vals, { output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
     return text([
       `채움 ${r.filled.length}개: ${r.filled.join(', ') || '없음'}`,
       r.missing.length ? `못 찾음 ${r.missing.length}개: ${r.missing.join(', ')} (office_fields로 이름 확인)` : null,
+      r.unreached ? `주의: ${unreachedNote(r.unreached)}` : null,
       `저장: ${r.output}`,
     ].filter(Boolean).join('\n'));
   }));
@@ -411,7 +420,7 @@ export function createServer() {
   }, tool(async ({ path, replacements, output, overwrite = false, engine = 'auto' }) => {
     const full = mustExist(path);
     const r = await replaceText(full, replacements, { output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
-    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}\n저장: ${r.output}`);
+    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}${r.unreached ? `\n주의: ${unreachedNote(r.unreached)}` : ''}\n${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
   }));
 
   server.registerTool('office_set_cells', {

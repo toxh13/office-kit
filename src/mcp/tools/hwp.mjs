@@ -2,7 +2,7 @@
 import { existsSync, rmdirSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { Hwp, extOf, isHwp } from '../../core/index.mjs';
+import { Hwp, extOf, isHwp, unreachedNote } from '../../core/index.mjs';
 import { PLACEHOLDER } from '../../core/officefile.mjs';
 
 // ── 입력 검사 (zod) — 오류는 한국어, 작업 객체는 엄격(모르는 인수 이름은 거절) ───
@@ -189,11 +189,14 @@ function paraSummary(f) {
   return out.join(', ');
 }
 
+const leftText = (n) => (n ? ` (${unreachedNote(n)})` : '');
+
 /**
  * 작업 하나 적용 → 결과 한 줄 (한국어). 실패하면 예외.
  * ctx.resolvePath: 그림 경로를 절대 경로로 (MCP 서버는 작업 폴더 기준)
  */
 export function applyHwpOp(h, op, { resolvePath = (p) => resolve(p) } = {}) {
+  if (op.op !== 'replace' && op.op !== 'fill') h.dirty = true; // 이 둘은 실제로 바꿨을 때만
   switch (op.op) {
     case 'add_paragraph': h.addParagraph(op.text, op.style ?? {}); return `문단 추가: ${op.text.slice(0, 40)}`;
     case 'add_heading': h.addHeading(op.text, op.level ?? 1); return `제목${op.level ?? 1} 추가: ${op.text.slice(0, 40)}`;
@@ -204,25 +207,24 @@ export function applyHwpOp(h, op, { resolvePath = (p) => resolve(p) } = {}) {
     }
     case 'add_page_break': h.addPageBreak(); return '쪽 나누기';
     case 'add_field': h.addField(op.name, { label: op.label }); return `누름틀 추가: ${op.name}`;
-    case 'replace': return `바꾸기 '${op.find}' → '${op.replace}': ${h.replace(op.find, op.replace, { caseSensitive: true })}곳`;
+    case 'replace': {
+      const n = h.replace(op.find, op.replace, { caseSensitive: true });
+      return `바꾸기 '${op.find}' → '${op.replace}': ${n}곳${leftText(h.unreached([op.find]))}`;
+    }
     case 'fill': {
       const own = new Set(h.fields().map((f) => f.name));
       // {{ 이름 }}처럼 띄어 쓴 자리표시자도 문서에 쓰인 표기 그대로 바꾼다
       const spell = new Map();
-      for (const m of h.text().matchAll(PLACEHOLDER)) { if (!spell.has(m[1])) spell.set(m[1], new Set()); spell.get(m[1]).add(m[0]); }
-      const filled = []; const missing = [];
-      for (const [name, value] of Object.entries(op.values)) {
-        if (own.has(name)) {
-          h.fill({ [name]: String(value) });
-          const k = h.lastFillCounts?.[name] ?? 1;
-          filled.push(k > 1 ? `${name}(${k}곳)` : name);
-          continue;
-        }
-        let n = 0;
-        for (const raw of spell.get(name) ?? []) n += h.replace(raw, String(value), { caseSensitive: true });
-        (n > 0 ? filled : missing).push(name);
-      }
-      return `채우기: ${filled.join(', ') || '없음'}${missing.length ? ` / 못 찾음: ${missing.join(', ')}` : ''}`;
+      for (const m of h.searchText().matchAll(PLACEHOLDER)) { if (!spell.has(m[1])) spell.set(m[1], new Set()); spell.get(m[1]).add(m[0]); }
+      const names = Object.keys(op.values); const hits = Object.fromEntries(names.map((n) => [n, 0]));
+      // 자리표시자를 먼저: 누름틀에 넣은 값 속 {{…}}를 다시 채우지 않게
+      const pairs = names.flatMap((n) => [...(spell.get(n) ?? [])].map((raw) => ({ n, pair: [raw, String(op.values[n] ?? '')] })));
+      h.replaceAll(pairs.map((x) => x.pair)).forEach((c, i) => { hits[pairs[i].n] += c; });
+      for (const n of names.filter((x) => own.has(x))) { h.fill({ [n]: op.values[n] }); hits[n] += h.lastFillCounts?.[n] ?? 1; }
+      const filled = names.filter((n) => hits[n]).map((n) => (hits[n] > 1 ? `${n}(${hits[n]}곳)` : n));
+      const missing = names.filter((n) => !hits[n]);
+      const left = h.unreached([], Object.keys(op.values));
+      return `채우기: ${filled.join(', ') || '없음'}${missing.length ? ` / 못 찾음: ${missing.join(', ')}` : ''}${leftText(left)}`;
     }
 
     case 'insert_paragraph': {
@@ -468,9 +470,9 @@ export function register(server, ctx) {
             throw new Error(`${i + 1}번째 작업(${op.op}) 실패: ${koreanError(e)} — 저장하지 않았습니다`);
           }
         }
-        h.save(out);
+        const how = h.saveChanges(full, out);
         saved = true;
-        done.push(`저장: ${out} (${h.pageCount}쪽)`);
+        done.push(how === 'same' ? `바뀐 것이 없어 저장하지 않았습니다: ${out}` : `저장: ${out} (${h.pageCount}쪽)${how === 'copied' ? ' — 바뀐 것이 없어 원본을 그대로 복사' : ''}`);
       } finally { h.close(); }
     } finally {
       if (!saved) for (const d of created) { try { rmdirSync(d); } catch {} }

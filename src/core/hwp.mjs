@@ -5,10 +5,14 @@
 //   문단 n — 모든 구역의 본문 문단을 문서 순서대로 이어 센 번호 (구역 1의 문단 다음에 구역 2의 문단).
 //           표 칸·머리말·꼬리말·각주 안 문단은 세지 않는다. 표가 든 문단도 문단 하나로 센다.
 //   표 n   — 본문에 놓인 표를 문서 순서대로 센 번호 (표 안의 표는 제외). 행·열도 1부터, 병합 칸은 왼쪽 위 칸 번호로.
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { extname } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { extname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { initSync, HwpDocument, version as engineVersion } from '@rhwp/core';
+import { carryZone, copyFileAtomic, writeFileAtomic } from './atomic.mjs';
+import { asideParts, isTrackedHwpx, sectionXmls, TRACKED_MESSAGE } from './hwpxsection.mjs';
+import { planPairs } from './pairs.mjs';
+import { cleanText } from './text.mjs';
 
 const require = createRequire(import.meta.url);
 initSync({ module: readFileSync(require.resolve('@rhwp/core/rhwp_bg.wasm')) });
@@ -32,6 +36,14 @@ function engine(fn, what) {
   }
 }
 
+// 엔진 JSON: 각주 글의 탭·줄바꿈이 이스케이프되지 않은 채 온다
+const looseJson = (s) => JSON.parse(s.replace(/[\x00-\x1f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
+
+const countIn = (text, find) => text.split(find).length - 1;
+
+/** 엔진이 고칠 수 없는 자리에 남은 글이 있을 때 결과에 붙이는 안내 (없으면 '') */
+export const unreachedNote = (n) => (n > 0 ? `${n}곳은 고칠 수 없는 자리(머리말·각주 안의 표, 표 칸 안의 각주, 숨은 설명·메모 등)라 그대로 있습니다 — 한글에서 직접 고치세요` : '');
+
 const ALIGN = { left: 'left', center: 'center', right: 'right', justify: 'justify', distribute: 'distribute' };
 const ALIGN_KO = { left: '왼쪽', center: '가운데', right: '오른쪽', justify: '양쪽', distribute: '배분' };
 const BASE_CHAR = { bold: false, italic: false, underline: false, strikethrough: false, fontSize: 1000, textColor: '#000000' };
@@ -50,6 +62,8 @@ export const PAPERS = { A3: [297, 420], A4: [210, 297], A5: [148, 210], B4: [257
 // 구역 첫 문단에 있어도 되는(지우면 안 되는) 구조 개체 — 구역·단 정의, 머리말·꼬리말, 쪽 번호 위치 등
 const STRUCTURAL = new Set(['secd', 'cold', 'head', 'foot', 'pgnp', 'pghd', 'nwno', 'pgct', 'bokm', 'atno', 'tcps']);
 const CONTROL_KO = { tbl: '표', gso: '그림·도형', fn: '각주', en: '미주', eqed: '수식', '': '누름틀·필드' };
+// 구조 개체 가운데 문단과 함께 사라지면 알려야 하는 것
+const STRUCTURAL_KO = { head: '머리말', foot: '꼬리말', bokm: '책갈피', pgnp: '쪽 번호', nwno: '새 쪽 번호' };
 
 // 사용자 친화 스타일 {bold, italic, underline, size(pt), color, font} → rhwp 글자 속성 (기본값 위에 덮어씀)
 function charProps(style = {}) {
@@ -108,7 +122,9 @@ export class Hwp {
   /** 파일 열기 (.hwp / .hwpx / .hml). 암호 문서는 { password } */
   static open(path, { password } = {}) {
     const bytes = readFileSync(path);
-    return new Hwp(password ? HwpDocument.openWithPassword(bytes, password) : new HwpDocument(bytes));
+    const h = new Hwp(password ? HwpDocument.openWithPassword(bytes, password) : new HwpDocument(bytes));
+    h.tracked = isTrackedHwpx(bytes);
+    return h;
   }
 
   /**
@@ -124,6 +140,7 @@ export class Hwp {
     if (empty) {
       try {
         const v = new Hwp(new HwpDocument(h.toBytes('hwp')));
+        v.tracked = h.tracked;
         h.close();
         h = v;
       } catch {}
@@ -217,8 +234,101 @@ export class Hwp {
 
   /** 모두 바꾸기 → 바꾼 개수. 영문 대소문자를 구분한다 (Word·Excel·PowerPoint와 같게) */
   replace(find, replacement, { caseSensitive = true } = {}) {
-    return call(this.doc.replaceAll(find, replacement, caseSensitive), '바꾸기').count ?? 0;
+    find = String(find); replacement = cleanText(replacement);
+    const n = call(this.doc.replaceAll(find, replacement, caseSensitive), '바꾸기').count ?? 0;
+    const all = n + (find && caseSensitive ? this._replaceAside(find, replacement) : 0);
+    if (all) this.dirty = true;
+    return all;
   }
+
+  /** 여러 쌍을 차례로 바꾸기 → 쌍마다 바꾼 수. 앞에서 넣은 글은 뒤 쌍이 다시 바꾸지 않는다 */
+  replaceAll(pairs) {
+    const plan = planPairs(pairs);
+    return plan.counts(plan.pairs.map(([f, r]) => this.replace(f, r)));
+  }
+
+  // ── 본문 밖의 글 (머리말·꼬리말·각주·미주 …) ─────────────
+
+  // 머리말·꼬리말·각주·미주의 문단들: [{ text, insert(위치, 글), remove(위치, 길이) }] — 위치는 글자(코드 포인트) 단위
+  _asideParagraphs() {
+    const d = this.doc; const out = [];
+    for (let s = 0; s < d.getSectionCount(); s++) {
+      for (const isH of [true, false]) for (const a of [0, 1, 2]) {
+        const info = (i) => looseJson(d.getHeaderFooterParaInfo(s, isH, a, i));
+        try { if (!looseJson(d.getHeaderFooter(s, isH, a)).exists) continue; } catch { continue; }
+        for (let i = 0, n = info(0).paraCount; i < n; i++) {
+          out.push({ text: info(i).text, insert: (k, x) => d.insertTextInHeaderFooter(s, isH, a, i, k, x), remove: (k, len) => d.deleteTextInHeaderFooter(s, isH, a, i, k, len) });
+        }
+      }
+    }
+    for (const [g, list] of this._controlMap()) for (const c of list) {
+      if (c.id !== 'fn' && c.id !== 'en') continue;
+      const { sec, para } = this.locate(g + 1);
+      looseJson(d.getFootnoteInfo(sec, para, c.index)).texts.forEach((text, i) => {
+        out.push({ text, insert: (k, x) => d.insertTextInFootnote(sec, para, c.index, i, k, x), remove: (k, len) => d.deleteTextInFootnote(sec, para, c.index, i, k, len) });
+      });
+    }
+    return out;
+  }
+
+  _replaceAside(find, replacement) {
+    const hits = this._asideParagraphs().filter((x) => x.text.includes(find));
+    if (!hits.length || !this._asideMatches(find, hits)) return 0;
+    let n = 0;
+    for (const x of hits) {
+      const at = [];
+      for (let k = x.text.indexOf(find); k >= 0; k = x.text.indexOf(find, k + find.length)) at.push([...x.text.slice(0, k)].length);
+      const len = [...find].length;
+      // 뒤에서부터: 새 글을 찾은 글 바로 뒤에 넣고(글자 모양을 물려받게) 찾은 글을 지운다
+      for (const k of at.reverse()) {
+        if (replacement) engine(() => x.insert(k + len, replacement), '머리말·각주 바꾸기');
+        engine(() => x.remove(k, len), '머리말·각주 바꾸기');
+      }
+      n += at.length;
+    }
+    return n;
+  }
+
+  // 저장된 쪽 번호·각주 번호 자리는 엔진에서 빈칸으로 보인다 → 찾을 글에 빈칸이 있으면 그 자리를 글로 잘못 찾은 것이 아닌지 실제 글과 견준다
+  _asideMatches(find, hits) {
+    if (!/\s/.test(find)) return true;
+    const real = this.aside().reduce((n, a) => n + a.paras.reduce((m, q) => m + (q.ok ? countIn(q.text, find) : 0), 0), 0);
+    return real === hits.reduce((n, x) => n + countIn(x.text, find), 0);
+  }
+
+  /** 본문 밖의 글 전부 (고칠 수 없는 자리 포함) → hwpxsection.mjs의 asideParts */
+  aside() {
+    let list = [];
+    try { list = JSON.parse(this.doc.getControls()); } catch {}
+    const has = list.some((c) => ['head', 'foot', 'fn', 'en', 'tcmt', ''].includes(String(c.ctrlId ?? '').trim()));
+    return has ? asideParts(sectionXmls(this.toBytes('hwpx'))) : [];
+  }
+
+  /** 본문 밖의 글을 종류별로 [{ where, text }] (빈 것은 뺀다) */
+  asideTexts() {
+    const by = new Map();
+    for (const a of this.aside()) {
+      const text = a.paras.map((q) => q.text.replace(/\ufffc/g, '')).join('\n').trim();
+      if (text) by.set(a.where, by.has(a.where) ? `${by.get(a.where)}\n${text}` : text);
+    }
+    return [...by].map(([where, text]) => ({ where, text }));
+  }
+
+  /** 엔진이 고치지 못해 남은 곳 수. finds: 찾을 글들, names: 칸 이름들 ({{이름}}, 머리말 안 누름틀) */
+  unreached(finds, names = []) {
+    let n = 0;
+    for (const a of this.aside()) {
+      n += a.fields.filter((f) => names.includes(f)).length;
+      for (const q of a.paras) if (!q.ok) {
+        for (const f of finds) if (f) n += countIn(q.text, f);
+        if (names.length) n += [...q.text.matchAll(/\{\{\s*([^{}]+?)\s*\}\}/g)].filter((m) => names.includes(m[1])).length;
+      }
+    }
+    return n;
+  }
+
+  /** {{이름}}을 찾을 글: 본문 + 본문 밖 */
+  searchText() { return [this.text(), ...this.asideTexts().map((a) => a.text)].join('\n'); }
 
   // ── 번호 ↔ 위치 ─────────────────────────────────────────
 
@@ -272,7 +382,7 @@ export class Hwp {
 
   static _describe(controls) {
     const n = new Map();
-    for (const c of controls) { const k = c.id === 'gso' ? (c.desc || '그림·도형') : (CONTROL_KO[c.id] ?? (c.desc || c.id)); n.set(k, (n.get(k) ?? 0) + 1); }
+    for (const c of controls) { const k = c.id === 'gso' ? (c.desc || '그림·도형') : (CONTROL_KO[c.id] ?? STRUCTURAL_KO[c.id] ?? (c.desc || c.id)); n.set(k, (n.get(k) ?? 0) + 1); }
     return [...n].map(([k, v]) => (v > 1 ? `${k} ${v}개` : k)).join(', ');
   }
 
@@ -540,7 +650,7 @@ export class Hwp {
    * → { paragraph: 첫 새 문단 번호, count }
    */
   insertParagraph(text = '', { at, style, like, format, align } = {}) {
-    const lines = String(text ?? '').split(/\r?\n/);
+    const lines = cleanText(text).split('\n');
     const look = this._look({ style, like });
     const mods = format && Object.keys(format).length ? JSON.stringify(this.charMods(format)) : null;
     const paraJson = align ? JSON.stringify(this.paraMods({ align })) : null;
@@ -565,7 +675,7 @@ export class Hwp {
     if (vis.length) {
       throw new Error(`문단 ${n}에는 ${Hwp._describe(vis)}이(가) 있어 글 전체를 바꿀 수 없습니다 — 일부만 고치려면 replace, 누름틀은 fill, 표 칸은 table_set_cell을 쓰세요`);
     }
-    const lines = String(text ?? '').split(/\r?\n/);
+    const lines = cleanText(text).split('\n');
     // 글을 다 지우면 글자 모양이 기본으로 돌아가므로 첫 글자 모양을 기억해 두었다가 새 글에 입힌다
     const csid = call(this.doc.getCharPropertiesAt(sec, para, 0), '글자 모양 조회').charShapeId;
     const len = this.doc.getParagraphLength(sec, para);
@@ -587,7 +697,7 @@ export class Hwp {
     return lines.length;
   }
 
-  /** 문단 지우기 (표·그림이 든 문단이면 함께 지움) → 함께 지운 개체 설명 ('' = 없음) */
+  /** 문단 지우기 (표·그림·머리말·책갈피가 든 문단이면 함께 지움) → 함께 지운 개체 설명 ('' = 없음) */
   deleteParagraph(n) {
     const { sec, para } = this.locate(n);
     const count = this.doc.getParagraphCount(sec);
@@ -595,6 +705,8 @@ export class Hwp {
     const vis = this._visibleControls(sec, para);
     if (this._isLast(sec, para)) this._fresh = false;
     if (para > 0) {
+      const all = this._controlMap().get(this.numberOf(sec, para) - 1) ?? [];
+      vis.push(...all.filter((c) => STRUCTURAL_KO[c.id]));
       engine(() => this.doc.deleteParagraph(sec, para), '문단 지우기');
     } else {
       // 구역 첫 문단을 통째로 지우면 구역 정의·머리말·꼬리말이 함께 사라진다
@@ -651,6 +763,7 @@ export class Hwp {
    * style: { bold, italic, underline, size(pt), color('#rrggbb'), font, align('left'|'center'|'right'|'justify') }
    */
   addParagraph(text = '', style = {}) {
+    text = cleanText(text);
     const { sec, para } = this._newParagraph();
     if (text) call(this.doc.insertText(sec, para, 0, text), '텍스트 삽입');
     const len = this.doc.getParagraphLength(sec, para);
@@ -679,7 +792,7 @@ export class Hwp {
     // 칸 안 위·아래 여백: 엔진 기본(0.5mm)은 글자가 테두리에 붙어 보인다 → 1mm (왼쪽·오른쪽 1.8mm는 그대로)
     try { this.doc.setTableProperties(sec, t.paraIdx, t.controlIdx, JSON.stringify({ paddingTop: CELL_PAD_TB, paddingBottom: CELL_PAD_TB })); } catch {}
     rows.forEach((row, r) => row.forEach((value, c) => {
-      const text = String(value ?? '');
+      const text = cleanText(value);
       if (!text) return;
       const cell = r * colCount + c;
       call(this.doc.insertTextInCell(sec, t.paraIdx, t.controlIdx, cell, 0, 0, text), '셀 입력');
@@ -790,7 +903,7 @@ export class Hwp {
     }
     const len = this.doc.getCellParagraphLength(s, p, c, cell, 0);
     if (len) engine(() => this.doc.deleteTextInCell(s, p, c, cell, 0, 0, len), '칸 비우기');
-    String(text ?? '').split(/\r?\n/).forEach((line, i) => {
+    cleanText(text).split('\n').forEach((line, i) => {
       if (i > 0) engine(() => this.doc.splitParagraphInCell(s, p, c, cell, i - 1, this.doc.getCellParagraphLength(s, p, c, cell, i - 1)), '칸 줄 나누기');
       if (line) engine(() => this.doc.insertTextInCell(s, p, c, cell, i, 0, line), '칸 입력');
     });
@@ -907,7 +1020,7 @@ export class Hwp {
    */
   setHeaderFooter(kind, text = '', { pageNumbers = false, align } = {}) {
     const isH = kind === 'header';
-    let body = String(text ?? '');
+    let body = cleanText(text);
     if (pageNumbers && !/\{pages?\}/.test(body)) body = body ? `${body} {page}` : '- {page} -';
     const sections = this.doc.getSectionCount();
     const exists = (s, a) => { try { return JSON.parse(this.doc.getHeaderFooter(s, isH, a)).exists; } catch { return false; } };
@@ -922,7 +1035,7 @@ export class Hwp {
       for (const a of [1, 2]) if (exists(s, a)) engine(() => this.doc.deleteHeaderFooter(s, isH, a), '머리말 지우기');
       if (exists(s, 0) && !this._clearHeaderFooter(s, isH)) engine(() => this.doc.deleteHeaderFooter(s, isH, 0), '머리말 지우기');
       if (!exists(s, 0)) engine(() => this.doc.createHeaderFooter(s, isH, 0), isH ? '머리말 만들기' : '꼬리말 만들기');
-      body.split(/\r?\n/).forEach((line, i) => {
+      body.split('\n').forEach((line, i) => {
         let off = 0;
         if (i > 0) engine(() => this.doc.splitParagraphInHeaderFooter(s, isH, 0, i - 1, JSON.parse(this.doc.getHeaderFooterParaInfo(s, isH, 0, i - 1)).charCount), '머리말 줄 나누기');
         for (const part of line.split(/(\{pages?\})/)) {
@@ -947,7 +1060,7 @@ export class Hwp {
     const r = engine(() => this.doc.insertFootnote(m.sec, m.para, m.charOffset + m.length), '각주 넣기');
     const para = r.paraIdx ?? m.para;
     const info = engine(() => this.doc.getFootnoteInfo(m.sec, para, r.controlIdx), '각주 조회');
-    const body = String(text ?? '').replace(/\r?\n/g, ' ');
+    const body = cleanText(text).replace(/\n/g, ' ');
     if (body) engine(() => this.doc.insertTextInFootnote(m.sec, para, r.controlIdx, 0, info.totalTextLen ?? 0, body), '각주 글 넣기');
     return { number: r.footnoteNumber ?? info.number, paragraph: this.numberOf(m.sec, para) };
   }
@@ -1132,18 +1245,21 @@ export class Hwp {
   fill(values) {
     const done = [];
     this.lastFillCounts = {};
-    for (const [name, value] of Object.entries(values)) {
+    for (const [name, v] of Object.entries(values)) {
+      const value = cleanText(v);
       const ids = this.fields().filter((f) => f.name === name && f.fieldId !== undefined).map((f) => f.fieldId);
-      if (!ids.length) call(this.doc.setFieldValueByName(name, String(value)), `필드 '${name}' 채우기`);
-      for (const id of ids) call(this.doc.setFieldValue(id, String(value)), `필드 '${name}' 채우기`);
+      if (!ids.length) call(this.doc.setFieldValueByName(name, value), `필드 '${name}' 채우기`);
+      for (const id of ids) call(this.doc.setFieldValue(id, value), `필드 '${name}' 채우기`);
       this.lastFillCounts[name] = Math.max(ids.length, 1);
       done.push(name);
+      this.dirty = true;
     }
     return done;
   }
 
   /** 새 문단에 누름틀 추가 (label이 있으면 "label: [누름틀]" 형태) */
   addField(name, { label, guide = name } = {}) {
+    [name, label, guide] = [name, label, guide].map((v) => cleanText(v).replace(/\n/g, ' '));
     const { sec, para } = this._newParagraph();
     let offset = 0;
     if (label) offset = call(this.doc.insertText(sec, para, 0, `${label}: `), '텍스트 삽입').charOffset;
@@ -1171,31 +1287,27 @@ export class Hwp {
     throw new Error(`지원하지 않는 형식: ${format}`);
   }
 
+  /**
+   * source를 연 뒤 고친 것(dirty)을 out에 저장한다. 바뀐 것이 없으면 원본은 다시 쓰지 않고, 같은 형식의 다른 이름이면 그대로 복사한다
+   * → 'saved' | 'copied' | 'same'
+   */
+  saveChanges(source, out) {
+    const same = resolve(source).toLowerCase() === resolve(out).toLowerCase();
+    let how = 'saved';
+    if (this.dirty || extname(source).toLowerCase() !== extname(out).toLowerCase()) this.save(out);
+    else if (same) return 'same';
+    else { copyFileAtomic(source, out); how = 'copied'; }
+    carryZone(source, out);
+    return how;
+  }
+
   /** 저장. 형식은 확장자로 결정 (.hwp / .hwpx / .hwt / .hml) */
   save(path) {
+    if (this.tracked) throw Object.assign(new Error(TRACKED_MESSAGE), { code: 'TRACKED' });
     const format = extname(path).slice(1).toLowerCase() || 'hwp';
-    const bytes = this.toBytes(format);
-    // 쓰는 도중 끊겨도 원본이 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 이름을 바꿔 끼운다
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-    try {
-      writeFileSync(tmp, bytes);
-    } catch (e) {
-      try { unlinkSync(tmp); } catch {}
-      throw e;
-    }
-    // Windows: 백신·미리보기가 잠깐 잡고 있으면 이름 바꾸기가 실패한다 → 몇 번 다시 해 보고, 그래도 안 되면 바로 쓴다
-    for (let i = 0; ; i++) {
-      try { renameSync(tmp, path); return path; } catch (e) {
-        if (i < 4 && ['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) {
-          try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (i + 1)); } catch {}
-          continue;
-        }
-        try { unlinkSync(tmp); } catch {}
-        if (!['EPERM', 'EACCES', 'EBUSY', 'EXDEV'].includes(e.code)) throw e;
-        writeFileSync(path, bytes);
-        return path;
-      }
-    }
+    // 쓰는 도중 끊겨도 원본이 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 바꿔 넣는다
+    writeFileAtomic(path, this.toBytes(format));
+    return path;
   }
 
   close() { this.doc.free(); }

@@ -8,6 +8,7 @@ import { copyFileSync, existsSync, mkdtempSync, openSync, readSync, closeSync, r
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tempBeside } from './atomic.mjs';
 import { Hwp } from './hwp.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -82,7 +83,7 @@ function isPdf(file) {
 
 // 쓰는 도중 끊겨도 이미 있던 output이 반쯤 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 이름을 바꿔 끼운다
 function place(from, output) {
-  const part = `${output}.${process.pid}.${Date.now()}.tmp`;
+  const part = tempBeside(output);
   try {
     copyFileSync(from, part);
     renameSync(part, output);
@@ -108,9 +109,9 @@ export async function hwpToPdf(path, output, { timeoutMs } = {}) {
   if (!st.ok) throw new Error(`한글 문서를 PDF로 바꿀 수 없습니다: ${st.reason}`);
   const started = Date.now();
   // 미리보기와 같은 화면용 사본 → hwp 바이트 (파일을 못 읽으면 여기서 한국어 오류)
-  let bytes; let pages;
+  let bytes; let pages; let tracked;
   let h;
-  try { h = Hwp.openForView(path); } catch (e) {
+  try { h = Hwp.openForView(path); tracked = h.tracked; } catch (e) {
     throw new Error(`한글 문서를 열지 못해 PDF로 바꿀 수 없습니다: ${e?.message ?? e}`);
   }
   try { pages = h.pageCount; bytes = h.toBytes('hwp'); } finally { h.close(); }
@@ -132,7 +133,7 @@ export async function hwpToPdf(path, output, { timeoutMs } = {}) {
     let manifest = {};
     try { manifest = JSON.parse(r.stdout.trim().split(/\r?\n/).pop()); } catch {}
     place(pdf, output);
-    return { engine: 'rhwp', output, pages: Number(manifest.pageCount) || pages, bytes: statSync(output).size, ms: Date.now() - started };
+    return { engine: 'rhwp', output, pages: Number(manifest.pageCount) || pages, bytes: statSync(output).size, ms: Date.now() - started, ...(tracked ? { tracked } : {}) };
   } finally {
     // 끊은 프로세스가 파일을 잠깐 쥐고 있을 수 있다 → 몇 번 다시, 그래도 안 되면 남겨 둔다 (원래 오류를 가리지 않게)
     try { rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}

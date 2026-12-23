@@ -144,7 +144,8 @@ export function groupPii(found, text = '') {
 async function documentText(path) {
   const r = await readDocument(path);
   // 시트는 칸 사이를 탭으로 (한 칸에 든 번호가 옆 칸과 붙지 않게)
-  return String(r.text ?? '');
+  // 본문 밖의 글(머리말·꼬리말·각주·메모)도 함께
+  return [String(r.text ?? ''), ...(r.aside ?? []).map((a) => a.text)].filter(Boolean).join('\n\n');
 }
 
 /** 문서에서 찾기 → { items: groupPii 결과, total, text길이 } */

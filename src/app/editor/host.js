@@ -192,7 +192,7 @@ async function reloadFromDisk(message) {
     const doc = unwrap(await api.getDocument());
     setDocInfo(doc);
     await loadInto(doc);
-    hideBanner();
+    showNotice(doc);
     toast(message, 'info');
     return true;
   } catch (err) {
@@ -317,6 +317,11 @@ async function autosave() {
     unwrap(await api.save(bytes, { reason: 'auto' }));
     log('자동 저장 사본을 남겼습니다');
   } catch (err) { log(`자동 저장 실패: ${err.message}`); } finally { state.autosaving = false; }
+}
+
+// 변경 추적 문서처럼 저장할 수 없는 까닭 (없으면 띠를 지운다)
+function showNotice(doc) {
+  if (doc.notice) showBanner('notice', doc.notice, [{ label: '확인', onClick: hideBanner }]); else hideBanner();
 }
 
 /** 다시 열었을 때 복구 사본이 파일보다 새로우면 묻는다 */
@@ -454,7 +459,8 @@ async function boot() {
   } catch {}
   startDirtyPoll();
   setInterval(() => { void autosave(); }, AUTOSAVE_MS);
-  if (doc.draft) offerDraft(doc.draft);
+  showNotice(doc);
+  if (doc.draft && !doc.notice) offerDraft(doc.draft);
   try { state.editor.element.focus(); } catch {}
 }
 
