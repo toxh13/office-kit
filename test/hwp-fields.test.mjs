@@ -75,13 +75,19 @@ for (const ext of ['hwp', 'hwpx']) {
     const out = tmp.path(`near${++n}.${ext}`);
     await fillFields(src, { 가: '김철수' }, { ...FILE, output: out });
     assert.equal(flow(out).replace(/^.*본문 갑\|/s, ''), '둘 [김철수][길]|');
-    for (const paras of [[field('가', '') + field('나', '')], [t('표 ') + autoNum() + t(' ') + field('가', '')]]) {
-      const src2 = await make(ext, [p(paras[0]), p(t('끝 ') + field('다', ''))]);
-      const kept = tmp.path(`kept${++n}.${ext}`);
-      const r = await fillFields(src2, { 가: '김', 다: '박' }, { ...FILE, output: kept });
-      assert.deepEqual([r.filled, r.unreached], [['다'], 1]);
-      assert.equal(flow(kept), flow(src2).replace('끝 []', '끝 [박]'));
-    }
+    // 맞붙은 빈 누름틀: .hwp에서는 채우면 둘 다 채워지므로 둔다. .hwpx는 표시를 제자리에 다시 놓을 수 있다
+    const src2 = await make(ext, [p(field('가', '') + field('나', '')), p(t('끝 ') + field('다', ''))]);
+    const kept = tmp.path(`kept${++n}.${ext}`);
+    const r = await fillFields(src2, { 가: '김', 다: '박' }, { ...FILE, output: kept });
+    assert.deepEqual([r.filled, r.missing, r.unreached, r.refused], ext === 'hwp'
+      ? [['다'], [], undefined, [{ name: '가', label: '가 (다른 빈 누름틀과 맞붙어 있음)', count: 1 }]] : [['가', '다'], [], undefined, undefined]);
+    assert.equal(flow(kept), flow(src2).replace('끝 []', '끝 [박]').replace('[][]', ext === 'hwp' ? '[][]' : '[김][]'));
+    assert.equal(values(kept), ext === 'hwp' ? '가=,나=,다=박' : '가=김,나=,다=박');
+    // 번호 뒤의 누름틀
+    const src3 = await make(ext, [p(t('표 ') + autoNum() + t(' ') + field('가', ''))]); const after = tmp.path(`num${++n}.${ext}`);
+    const r3 = await fillFields(src3, { 가: '김' }, { ...FILE, output: after });
+    assert.deepEqual(r3.refused?.map((x) => x.label), ext === 'hwp' ? ['가 (채우면 같은 문단의 자동 번호가 밀려남)'] : undefined);
+    assert.equal(flow(after), ext === 'hwp' ? flow(src3) : flow(src3).replace('# []', '# [김]'));
   });
 
   test(`${ext}: 빈 누름틀로 시작하는 문단 채우기 ([]년 []월 []일)`, async () => {
