@@ -41,12 +41,14 @@
   const counts = (results) => Object.fromEntries(ORDER.map((k) => [k, results.filter((r) => kindOf(r) === k).length]));
 
   /** 다 끝난 뒤의 한마디 → 글 조각들 (글마다 따로 넣어야 번역된다) */
-  function doneTexts({ summary: s, pdfFail }) {
+  function doneTexts({ summary: s, pdfFail, unreachable }) {
+    const left = s.ok > 0 && unreachable.length > 0;
     const [ok, total] = [s.ok.toLocaleString(), s.total.toLocaleString()];
     return [
       s.cancelled ? `멈췄어요. ${total}장 가운데 ${ok}장을 만들었어요` : s.fail ? `${total}장 가운데 ${ok}장을 만들었어요`
-        : pdfFail ? `${ok}장을 만들었어요` : `${ok}장을 모두 만들었어요`,
+        : pdfFail || left ? `${ok}장을 만들었어요` : `${ok}장을 모두 만들었어요`,
       ...(pdfFail ? [`PDF ${pdfFail.toLocaleString()}개는 만들지 못했어요`] : []),
+      ...(left ? ['채우지 못한 자리가 있어요'] : []),
     ];
   }
 
@@ -114,9 +116,9 @@
       h('td', { class: 'memo' }, ...memos(r, { h }).map((n) => h('div', {}, n))));
   }
 
-  /** 갈래마다 몇 장인지 */
-  const resultPills = (n, { h }) => ORDER.filter((k) => n[k])
-    .map((k) => h('span', { class: `pill ${PILL[k][1]}` }, h('span', { text: k === 'check' ? '만들었지만 확인하세요' : PILL[k][0] }), ` ${n[k].toLocaleString()}`));
+  /** 갈래마다 몇 장인지. 못 채운 자리가 있으면 만든 문서가 모두 덜 채워진 것이라 '만듦'도 주의 색으로 */
+  const resultPills = (n, { unreachable }, { h }) => ORDER.filter((k) => n[k])
+    .map((k) => h('span', { class: `pill ${k === 'ok' && unreachable.length ? 'warn' : PILL[k][1]}` }, h('span', { text: k === 'check' ? '만들었지만 확인하세요' : PILL[k][0] }), ` ${n[k].toLocaleString()}`));
 
   globalThis.OKMergeView = Object.freeze({ chosenMap, seenOf, keepPicks, kindOf, inOrder, counts, named, memos, mapRow, unreachableNote, sharedNotes, doneTexts, resultRow, resultPills });
 })();

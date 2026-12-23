@@ -1,12 +1,14 @@
 // store.mjs 단위 시험 (임시 폴더에서만)
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSettings, createBackups, createPreviewCache, createPreviewFiles, writeJsonAtomic, stamp, DEFAULT_SETTINGS, guessModelProvider } from '../src/app/store.mjs';
 
-const tmp = () => mkdtempSync(join(tmpdir(), 'okstore-'));
+const made = [];
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'okstore-')); made.push(d); return d; };
+afterEach(() => { for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 3 }); });
 
 test('설정: 기본값, 저장, 다시 읽기', () => {
   const dir = tmp();

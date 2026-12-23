@@ -331,8 +331,22 @@ test('만들기: PDF를 못 만든 장이 있으면 모두 만들었다고 하�
   const r = await ok('merge:start', { map: {}, pdf: true });
   assert.deepEqual([r.summary.ok, r.pdfFail], [3, 3]);
   assert.deepEqual(V.doneTexts(r), ['3장을 만들었어요', 'PDF 3개는 만들지 못했어요']);
-  assert.deepEqual(V.doneTexts({ summary: { total: 3, ok: 3, fail: 0, cancelled: 0 }, pdfFail: 0 }), ['3장을 모두 만들었어요']);
-  assert.deepEqual(V.doneTexts({ summary: { total: 3, ok: 2, fail: 1, cancelled: 0 }, pdfFail: 1 }), ['3장 가운데 2장을 만들었어요', 'PDF 1개는 만들지 못했어요']);
+  assert.deepEqual(V.doneTexts({ summary: { total: 3, ok: 3, fail: 0, cancelled: 0 }, pdfFail: 0, unreachable: [] }), ['3장을 모두 만들었어요']);
+  assert.deepEqual(V.doneTexts({ summary: { total: 3, ok: 2, fail: 1, cancelled: 0 }, pdfFail: 1, unreachable: [] }), ['3장 가운데 2장을 만들었어요', 'PDF 1개는 만들지 못했어요']);
+});
+
+test('만들기: 못 채운 자리가 있으면 배지·아래 글·읽어 주는 글이 모두 성공이라고 하지 않는다', async () => {
+  const f = join(dir(), '양식.hwpx');
+  await makeHwpx(f, { body: '{{성명}} {{학번}}', extra: hidden('{{비고}}') });
+  await pick({ f, l: csv('성명,학번\n가,1\n나,2\n') });
+  const r = await ok('merge:start', { map: {} });
+  assert.deepEqual([r.summary.ok, r.unreachable.length], [2, 1]);
+  assert.deepEqual(V.doneTexts(r), ['2장을 만들었어요', '채우지 못한 자리가 있어요']);
+  const pill = (x) => V.resultPills(V.counts(x.results), x, ui).map((p) => p.attrs.class);
+  assert.deepEqual(pill(r), ['pill warn']);
+  assert.deepEqual(pill({ ...r, unreachable: [] }), ['pill on']);
+  const none = { ...r, summary: { total: 2, ok: 0, fail: 2, cancelled: 0 }, pdfFail: 0 };
+  assert.deepEqual(V.doneTexts(none), ['2장 가운데 0장을 만들었어요'], '만든 것이 없으면 자리도 말하지 않는다');
 });
 
 test('만들기: 확인한 뒤 명단·양식이 바뀌거나 없어지면 알리고 아무것도 만들지 않는다', async () => {

@@ -360,7 +360,8 @@ export async function convertHwpBuiltIn(path, output) {
  * 한글 → pdf: 한컴오피스 + 자동화 보안 모듈이 있으면 한컴으로(원본 그대로), 없으면 내장 엔진(rhwp, note에 안내)
  * → { engine, output, pages?, note? }
  */
-export async function convertDocument(path, output) {
+/** signal: 멈추기 — 설치된 프로그램의 차례를 기다리는 중이면 바로 code 'STOPPED'로 끝난다 (com.mjs comCall) */
+export async function convertDocument(path, output, { signal } = {}) {
   path = mustExist(path);
   output = resolve(output);
   const from = extOf(path);
@@ -377,7 +378,7 @@ export async function convertDocument(path, output) {
   // 인터넷에서 받은 Word·PowerPoint·Excel 문서는 프로그램(COM)으로 변환하지 않는다 (한글·PDF는 해당 없음)
   if (appTargets.includes(to)) assertTrustedForApp(path);
   if (appTargets.includes(to) && (await comAvailableFor(from))) {
-    await comCall({ app, op: 'convert', path, save: output, saveFormat: to }, { timeoutMs: 180_000 });
+    await comCall({ app, op: 'convert', path, save: output, saveFormat: to }, { timeoutMs: 180_000, signal });
     return { engine: app, output };
   }
   if (rhwpOk) {

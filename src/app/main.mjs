@@ -588,10 +588,11 @@ async function start() {
 
   // ── 오래 걸리는 만들기 (명단으로 여러 장·일괄 변환) ────
   // 창·탭을 닫거나 앱을 끝낼 때 먼저 묻고(confirmStopRuns), 하던 문서까지 마친 뒤 닫는다(stopRuns). 도중에 끝나면 임시 파일이 남는다
-  const runs = new Set(); // { kind: 'merge' | 'preview' | 'batch', wc, tw: 시작한 탭 창, cancelled, done: 끝나면 풀리는 약속 }
+  const runs = new Set(); // { kind: 'merge' | 'preview' | 'batch', wc, tw: 시작한 탭 창, stop(): 멈추기(AbortController), done: 끝나면 풀리는 약속 }
   const runOf = (...kinds) => [...runs].find((r) => kinds.includes(r.kind));
   function startRun(kind, wc, fn) {
-    const run = { kind, wc, tw: viewRecs.get(wc)?.tw ?? null, cancelled: false };
+    const ctl = new AbortController();
+    const run = { kind, wc, tw: viewRecs.get(wc)?.tw ?? null, signal: ctl.signal, stop: () => ctl.abort() };
     runs.add(run);
     run.done = (async () => fn(run))().finally(() => runs.delete(run));
     return run.done;
@@ -607,7 +608,7 @@ async function start() {
   async function confirmStopRuns(parent, list) {
     for (const run of list) {
       // 이미 멈추는 중이거나 앞에서 묻는 사이에 끝났으면 묻지 않는다
-      if (!RUN_ASK[run.kind] || run.cancelled || !runs.has(run)) continue;
+      if (!RUN_ASK[run.kind] || run.signal.aborted || !runs.has(run)) continue;
       const { response } = await dialog.showMessageBox(parent ?? undefined, {
         type: 'warning', ...RUN_ASK[run.kind], buttons: ['멈추고 닫기', '취소'], defaultId: 1, cancelId: 1, noLink: true,
       });
@@ -615,9 +616,12 @@ async function start() {
     }
     return true;
   }
-  /** 하던 문서까지 마치고 멈추게 한 뒤 기다린다 */
+  /** 하던 문서까지 마치고 멈추게 한 뒤 기다린다. 오래 걸릴 수 있어 화면에 닫기를 기다린다고 알린다 (Office PDF 한 장에 3분까지) */
   async function stopRuns(list) {
-    for (const run of list) run.cancelled = true;
+    for (const run of list) {
+      if (RUN_ASK[run.kind]) sendTo(run.wc, `${run.kind}:progress`, { stopping: true });
+      run.stop();
+    }
     await Promise.allSettled(list.map((run) => run.done));
   }
 
@@ -653,7 +657,7 @@ async function start() {
     const out = typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined;
     const r = await m.convertHwpBatch(items, {
       outDir: out, overwrite: overwrite === true,
-      isCancelled: () => run.cancelled,
+      signal: run.signal,
       onProgress: ({ index, total, result }) => sendTo(run.wc, 'batch:progress', { index, total, result }),
     });
     batchLast = r.results;
@@ -739,6 +743,8 @@ async function start() {
   /** 열린 문서(문서 탭이면 그 문서, 홈이면 그 탭 창에서 마지막에 본 문서)에 채울 칸이 있으면 양식으로. 손으로 고른 양식은 그대로 */
   async function mergeSeed(desk, hub, tw) {
     const p = hub?.current?.path ?? tw?.tabs.get(tw.lastDocTab)?.path;
+    // 만든 문서를 열어 보고 돌아왔다: 양식은 그대로 둔다
+    if (p && desk.results?.some((r) => r.status === 'ok' && key(r.out) === key(p))) return;
     let form = null;
     if (p && (await loadMerge()).MERGE_TEMPLATE_EXTS.includes(extOf(p))) {
       const it = desk.form?.path === p ? desk.form : { path: p };
@@ -845,7 +851,8 @@ async function start() {
     const r = await m.runMerge(plan, {
       pdf,
       // 탭·창을 닫아 결과를 볼 화면이 없어지면 거기서 멈춘다 (만든 파일은 남는다)
-      isCancelled: () => run.cancelled || wc.isDestroyed(),
+      signal: run.signal,
+      isCancelled: () => run.signal.aborted || wc.isDestroyed(),
       onProgress: ({ index, total, result }) => sendTo(wc, 'merge:progress', { index, total, result }),
     });
     desk.results = r.results;
@@ -2309,18 +2316,23 @@ async function start() {
     if (!(await confirmStopRuns(recentWindow()?.shell.win, [...runs]))) return false;
     // 끝내면 패널이 모두 사라지므로 재료만 읽는 대화도 함께 묻고 멈춘다
     if (!(await confirmStopAi(recentWindow()?.shell.win, edits, { chats: [...chats.values()] }))) return false;
-    for (const tw of order) {
-      if (!tabWindows.has(tw.shell.id)) continue;
-      if (!(await closeWindow(tw, { asked: true }))) return false;
-    }
-    return true;
+    // 만드는 창은 맨 나중에. 둘이면(명단·일괄 변환) 안쪽 창의 저장 확인까지 끝난 뒤에 멈춘다 → 어디서 취소하든 만들기는 이어진다
+    const busy = (tw) => [...runs].some((r) => r.tw === tw);
+    const closeAll = async ([tw, ...rest]) => {
+      if (!tw) return true;
+      if (!tabWindows.has(tw.shell.id)) return closeAll(rest);
+      // 안에서 이미 닫힌 창은 건너뛴다
+      return (await closeWindow(tw, { asked: true, beforeStop: busy(tw) ? () => closeAll(rest) : null })) && closeAll(rest);
+    };
+    return closeAll([...order.filter((tw) => !busy(tw)), ...order.filter(busy)]);
   }
 
   /**
    * 탭 창 닫기: AI가 고치는 중인 문서가 있으면 한 번 묻고(D17, 끝내기에서 이미 물었으면 asked), 편집 탭을 탭 차례로 닫아 본다
    * (확인한 탭은 바로 닫히고, 취소하면 그 탭부터 모두 그대로, 판정 13). 다 닫히면 세션 정리 → 문서 탭·홈·패널 뷰를 닫고 창을 없앤다
    */
-  function closeWindow(tw, { asked = false } = {}) {
+  // beforeStop: 이 창의 저장 확인 뒤, 만들던 것을 멈추기 전에 할 일 (false면 취소)
+  function closeWindow(tw, { asked = false, beforeStop = null } = {}) {
     if (tw.closing) return tw.closing;
     // 닫는 동안(확인 대화상자 포함) 이 창에는 새 탭을 붙이지 않고, 이웃 탭이 활성이 되어도 지연 탭을 불러오지 않는다
     tw.shutting = true;
@@ -2337,7 +2349,7 @@ async function start() {
       tw.holdSession = true;
       let closed;
       try {
-        closed = !editors || (await editors.closeMany(paths));
+        closed = (!editors || (await editors.closeMany(paths))) && (!beforeStop || (await beforeStop()));
         // 닫기가 정해졌다 → 만들던 것은 하던 문서까지 마치게 한다 (확인 뒤 새로 시작한 것까지)
         if (closed) await stopRuns(runsHere());
       } finally { tw.holdSession = false; }
@@ -3066,7 +3078,7 @@ async function start() {
   });
   handle('batch:scan', (_ctx, args) => batchScan(args && typeof args === 'object' ? args : {}));
   handle('batch:start', ({ wc }, args) => batchStart(wc, args && typeof args === 'object' ? args : {}));
-  handle('batch:cancel', () => { const run = runOf('batch'); if (run) run.cancelled = true; return null; });
+  handle('batch:cancel', () => { runOf('batch')?.stop(); return null; });
   handle('batch:saveReport', () => batchSaveReport());
   handle('merge:pickForm', ({ hub, wc }) => mergePick(hub, wc, 'form'));
   handle('merge:pickList', ({ hub, wc }) => mergePick(hub, wc, 'list'));
@@ -3074,7 +3086,7 @@ async function start() {
   handle('merge:info', (ctx, args) => mergeInfo(ctx, args));
   handle('merge:preview', ({ wc }, args) => mergePreview(wc, args));
   handle('merge:start', ({ wc }, args) => mergeStart(wc, args));
-  handle('merge:cancel', ({ wc }) => { const run = runOf('merge'); if (run?.wc === wc) run.cancelled = true; return null; });
+  handle('merge:cancel', ({ wc }) => { const run = runOf('merge'); if (run?.wc === wc) run.stop(); return null; });
   handle('merge:report', ({ hub, wc }) => mergeReport(hub, wc));
   handle('pdftools:pick', ({ hub }) => pdfPick(hub));
   handle('doc:print', ({ hub }) => printCurrent(hub));

@@ -858,7 +858,7 @@
 
   // ── 한글 → HWPX 일괄 변환 ────────────────────────────
 
-  const batch = { sources: [], outDir: '', running: false, done: false, scanSeq: 0, count: 0 };
+  const batch = { sources: [], outDir: '', running: false, stopping: false, done: false, scanSeq: 0, count: 0 };
   const BATCH_PILL = { ok: ['같음', 'on'], check: ['확인 필요', 'warn'], skipped: ['건너뜀', 'off'], fail: ['실패', 'err'] };
 
   function openBatch() {
@@ -923,7 +923,9 @@
       r = await call(K.batch.start({ inputs: batch.sources, recursive: $('#batch-recursive').checked, overwrite: $('#batch-overwrite').checked, outDir }));
     } catch (err) { showError(err); } finally {
       batch.running = false;
+      batch.stopping = false;
       batch.done = true;
+      $('#batch-cancel').removeAttribute('aria-disabled');
       clearBusy('batch');
       $('#batch-cancel').textContent = '닫기';
     }
@@ -936,6 +938,7 @@
   }
 
   function onBatchProgress(ev) {
+    if (batch.running && ev?.stopping) { batchStopping('지금 파일까지 하고 닫아요…'); return; }
     if (!ev?.result) return;
     const x = ev.result;
     const [txt, cls] = BATCH_PILL[x.status] ?? [x.status, 'off'];
@@ -949,13 +952,25 @@
       h('td', { class: 'memo', text: (x.notes ?? []).join(', ') || (x.pages ? `${x.pages[1]}쪽 · 표 ${x.tables?.[1] ?? 0}개` : '') })));
     $('#batch-bar').style.width = `${Math.round(((ev.index + 1) / ev.total) * 100)}%`;
     // 끝난 뒤 늦게 온 진행 알림이 결과 문구를 덮지 않게
-    if (batch.running) $('#batch-note').textContent = `${ev.index + 1} / ${ev.total}`;
+    if (batch.running && !batch.stopping) $('#batch-note').textContent = `${ev.index + 1} / ${ev.total}`;
     const rows = $('#batch-rows').parentElement.parentElement;
     rows.scrollTop = rows.scrollHeight;
   }
 
+  /** 멈추는 중 (멈추기를 눌렀거나, 창·탭을 닫는 중이라 main이 알렸다) */
+  function batchStopping(text) {
+    batch.stopping = true;
+    $('#batch-note').textContent = text;
+    $('#batch-cancel').setAttribute('aria-disabled', 'true'); // disabled로 하면 초점을 잃는다
+  }
+
   async function actBatchCancel() {
-    if (batch.running) { await call(K.batch.cancel()).catch(() => {}); $('#batch-note').textContent = '지금 파일까지 하고 멈춰요…'; return; }
+    if (batch.running) {
+      if (batch.stopping) return;
+      batchStopping('지금 파일까지 하고 멈춰요…');
+      await call(K.batch.cancel()).catch(() => {});
+      return;
+    }
     $('#dlg-batch').close();
   }
 
@@ -1229,7 +1244,7 @@
     const n = MV.counts(r.results);
     $('#merge-progress').hidden = true;
     $('#merge-table').hidden = false;
-    $('#merge-stats').replaceChildren(...MV.resultPills(n, mergeUI));
+    $('#merge-stats').replaceChildren(...MV.resultPills(n, r, mergeUI));
     $('#merge-common').replaceChildren(...MV.sharedNotes(r, mergeUI));
     $('#merge-rows').replaceChildren(...MV.inOrder(r.results).map((x) => MV.resultRow(x, { ...mergeUI, onopen: mergeOpen })));
     $('#merge-body').scrollTop = 0;
@@ -1252,6 +1267,7 @@
   }
 
   function onMergeProgress(ev) {
+    if (mg.running && ev?.stopping) { mergeStopping('지금 문서까지 하고 닫아요…'); return; }
     if (!mg.running || !ev?.result) return;
     if (ev.result.status === 'fail') mg.failed++;
     const percent = Math.round(((ev.index + 1) / ev.total) * 100);
@@ -1263,9 +1279,14 @@
 
   function mergeStop() {
     if (!mg.running || mg.stopping) return;
-    mg.stopping = true;
     call(K.merge.cancel()).catch(mergeFail);
-    mergeNote('지금 문서까지 하고 멈춰요…');
+    mergeStopping('지금 문서까지 하고 멈춰요…');
+  }
+  /** 멈추는 중 (멈추기를 눌렀거나, 창·탭을 닫는 중이라 main이 알렸다) */
+  function mergeStopping(text) {
+    mg.stopping = true;
+    mergeNote(text);
+    mergeSay(text);
     // disabled로 하면 초점을 잃으므로 aria로만
     $('#merge-stop').setAttribute('aria-disabled', 'true');
   }

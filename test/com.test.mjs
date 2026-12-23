@@ -140,6 +140,27 @@ describe('공유 Office 잠금과 시간 제한', { skip: !WIN && 'Windows만' }
     // 버려진 대기 뒤에도 다음 요청은 잠금을 잡는다
     await assert.rejects(comCall(quickAfterLock(), { timeoutMs: 20_000 }), /\.zzz 형식으로 저장할 수 없습니다/);
   });
+
+  test('멈추면 잠금이나 앞의 일을 기다리던 요청은 바로 끝난다. 다른 요청은 그대로 기다린다', { timeout: 300_000 }, async (t) => {
+    const holder = await holdLock(10_000);
+    if (!holder) return t.skip('다른 Office 작업이 잠금을 오래 쥐고 있음');
+    const stopped = { code: 'STOPPED' };
+    const a = new AbortController(); const b = new AbortController();
+    const waiting = assert.rejects(comCall(quickAfterLock(), { signal: a.signal }), stopped);
+    const other = assert.rejects(comCall(quickAfterLock()), /\.zzz 형식으로 저장할 수 없습니다/);
+    const queued = assert.rejects(comCall(quickAfterLock(), { signal: b.signal }), stopped);
+    await sleep(1500);
+    const start = Date.now();
+    b.abort();
+    await queued;
+    a.abort();
+    await waiting;
+    assert.ok(Date.now() - start < 3000, `${Date.now() - start}ms`);
+    assert.ok(Date.now() < holder.until, '잠금이 풀린 뒤에야 멈춤');
+    await other;
+    await assert.rejects(comCall(quickAfterLock(), { signal: AbortSignal.abort() }), stopped, '이미 멈춘 뒤에는 시작하지 않는다');
+    await holder.done;
+  });
 });
 
 // ── 설치된 프로그램 (COM) — OFFICEKIT_COM_TESTS=1 일 때만 ──────

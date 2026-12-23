@@ -320,5 +320,9 @@
  "멈추면 지금 바꾸는 문서까지만 바꾸고 닫아요. 바꾼 문서는 남아요.": "If you stop, Office Kit finishes the current document and then closes. Documents already converted are kept.",
  "비워 둔 칸:": "Fields left empty:",
  "{0}장을 만들었어요": "{0} documents were created",
- "PDF {0}개는 만들지 못했어요": "{0} PDFs could not be created"
+ "PDF {0}개는 만들지 못했어요": "{0} PDFs could not be created",
+ "채우지 못한 자리가 있어요": "Some places could not be filled",
+ "지금 문서까지 하고 닫아요…": "Closing after the current document…",
+ "지금 파일까지 하고 닫아요…": "Closing after the current file…",
+ "멈춰서 하지 않았습니다": "Stopped before it started"
 }

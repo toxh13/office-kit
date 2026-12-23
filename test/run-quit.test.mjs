@@ -59,7 +59,7 @@ after(async () => {
 
 const ROWS = 12;
 /** 새로 켠 앱: 다른 한글 문서가 편집 탭에 있고, 양식·명단·저장 폴더를 고른 상태 */
-async function boot({ windows = 1 } = {}) {
+async function boot({ windows = 1, seeded = false } = {}) {
   if (boots++) shutdown();
   fake.app.removeAllListeners();
   fake.ipcMain.handlers.clear(); fake.ipcMain.listeners.clear();
@@ -73,12 +73,14 @@ async function boot({ windows = 1 } = {}) {
   fake.app.paths.documents = docs;
   process.env.OFFICEKIT_USER_DATA = ud;
   const doc = join(docs, '공문.hwpx');
-  await core.createDocument(doc, '# 공문');
+  await core.createDocument(doc, seeded ? '{{성명}}' : '# 공문');
+  const docOf = (i) => join(docs, `공문${i}.hwpx`);
+  for (let i = 1; i < windows; i++) await core.createDocument(docOf(i), '# 공문');
   const form = join(docs, '신청서.hwpx');
   await core.createDocument(form, '# 신청서\n\n성명: {{성명}}');
   const list = join(docs, '명단.csv');
   writeFileSync(list, `성명\n${Array.from({ length: ROWS }, (_, i) => `이름${i}`).join('\n')}\n`, 'utf8');
-  const session = { v: 1, at: 2000, explorer: false, finalized: true, windows: Array.from({ length: windows }, (_, i) => ({ bounds: { x: 100, y: 80, width: 1300, height: 850 }, maximized: false, active: i ? 0 : 1, tabs: i ? [] : [{ type: 'editor', path: doc }] })) };
+  const session = { v: 1, at: 2000, explorer: false, finalized: true, windows: Array.from({ length: windows }, (_, i) => ({ bounds: { x: 100, y: 80, width: 1300, height: 850 }, maximized: false, active: 1, tabs: [{ type: 'editor', path: i ? docOf(i) : doc }] })) };
   put(join(ud, 'settings.json'), JSON.stringify({ lastTabSession: session, tabSession: session }));
   await import(`${pathToFileURL(join(ROOT, 'src', 'app', 'main.mjs')).href}?quit=${boots}`);
   const viewWc = () => fake.windows[0]?.contentView.children.map((v) => v.webContents).find((wc) => wc?.mainFrame.url.endsWith('?view=home'));
@@ -91,10 +93,10 @@ async function boot({ windows = 1 } = {}) {
       assert.equal((await fake.invokeFrom(wc, ch)).ok, true, ch);
     }
   };
-  await pickAll(home);
+  if (!seeded) await pickAll(home);
   const files = () => readdirSync(out);
   const app = {
-    docs, out, home, files, pickAll, call: (ch, ...args) => fake.invokeFrom(app.home, ch, ...args), window: fake.windows[0], editor: editor(),
+    docs, out, list, home, files, stopping: () => app.home.sent.filter((s) => s.data?.stopping === true).map((s) => s.channel), pickAll, call: (ch, ...args) => fake.invokeFrom(app.home, ch, ...args), window: fake.windows[0], editor: editor(),
     temp: () => files().filter((f) => f.startsWith('~officekit-')),
     progress: (ch) => app.home.sent.filter((s) => s.channel === ch).length,
     done: false,
@@ -142,6 +144,7 @@ test('끝내기: 멈추기로 했어도 뒤의 저장 확인에서 취소하면 
   assert.ok(await until(() => fake.dialogs.length === 2), '만드는 중 확인 → 저장 확인');
   assert.equal((await run.result).value.summary.ok, ROWS);
   assert.equal(app.window.isDestroyed(), false);
+  assert.deepEqual(app.stopping(), []);
   fake.replies.clear();
 });
 
@@ -152,6 +155,7 @@ test('끝내기: 멈추면 하던 문서까지 마친 뒤 끝나고 임시 파�
   fake.app.quit();
   assert.ok(await until(() => fake.quitDone === 1), '끝낸다');
   assert.deepEqual(app.atQuit, { done: true, temp: [] }, '만들기가 끝난 다음에 끝난다');
+  assert.deepEqual(app.stopping(), ['merge:progress'], '화면에 닫기를 기다린다고 알린다');
   assert.equal(fake.dialogs.length, 1, '한 번만 묻는다');
   const s = (await run.result).value.summary;
   assert.ok(s.ok >= 1 && s.cancelled > 0 && s.fail === 0, JSON.stringify(s));
@@ -242,6 +246,43 @@ test('탭 창이 여럿: 만드는 창을 닫으면 묻고, 다른 창은 묻지
   assert.equal(fake.quitDone, 0, '남은 창이 있다');
 });
 
+for (const at of [0, 1]) {
+  test(`끝내기: 탭 창이 여럿이면 저장 확인을 모두 마친 뒤에 멈춘다 (만드는 창 ${at + 1}번째)`, async () => {
+    const app = await boot({ windows: 2 });
+    const homeOf = (w) => w.contentView.children.map((v) => v.webContents).find((wc) => wc?.mainFrame.url.endsWith('?view=home'));
+    const editorOf = (w) => w.contentView.children.find((v) => v.opts?.webPreferences?.partition)?.webContents;
+    assert.ok(await until(() => fake.windows.length === 2 && fake.windows.every((w) => homeOf(w) && editorOf(w))), '탭 창 둘과 편집 탭');
+    app.home = homeOf(fake.windows[at]);
+    if (at) await app.pickAll(app.home);
+    const run = await start(app);
+    const other = fake.windows[1 - at];
+    fake.replies.set(editorOf(other).id, true);
+    fake.dialogAnswers.push(0, 2);
+    fake.app.quit();
+    assert.ok(await until(() => fake.dialogs.length === 2), '만드는 중 확인 → 다른 창의 저장 확인');
+    assert.equal((await run.result).value.summary.ok, ROWS, '끝까지 만든다');
+    assert.deepEqual(fake.windows.map((w) => w.isDestroyed()), [false, false]);
+    fake.replies.clear();
+    await sleep(50);
+    fake.app.quit();
+    assert.ok(await until(() => fake.quitDone === 1), '다음에는 끝난다');
+  });
+}
+
+test('만든 문서를 열어 보고 돌아와도 양식은 그대로다', async () => {
+  const app = await boot({ seeded: true });
+  const seen = async () => (await app.call('merge:info', { open: true })).value.form?.path;
+  const form = await seen();
+  assert.match(form, /공문\.hwpx$/);
+  for (const [ch, p] of [['merge:pickList', app.list], ['merge:pickOut', app.out]]) {
+    fake.openDialogAnswers.push({ canceled: false, filePaths: [p] });
+    assert.equal((await app.call(ch)).ok, true, ch);
+  }
+  const r = (await app.call('merge:start', { map: {} })).value;
+  assert.equal((await app.call('doc:open', r.results[0].out)).ok, true);
+  assert.equal(await seen(), form);
+});
+
 test('일괄 변환도 같다: 끝내기에서 묻고, 취소하면 이어 하고, 멈추면 하던 문서까지 마친다', async () => {
   const app = await boot();
   const src = join(app.docs, '한글');
@@ -262,6 +303,7 @@ test('일괄 변환도 같다: 끝내기에서 묻고, 취소하면 이어 하�
   fake.app.quit();
   assert.ok(await until(() => fake.quitDone === 1), '끝낸다');
   assert.deepEqual(app.atQuit, { done: true, temp: [] });
+  assert.deepEqual(app.stopping(), ['batch:progress']);
   s = (await run.result).value.summary;
   assert.ok(s.cancelled && s.ok + s.check < ROWS, JSON.stringify(s));
 });

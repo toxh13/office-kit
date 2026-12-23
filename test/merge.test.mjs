@@ -356,6 +356,19 @@ describe('만들기', () => {
     assert.match(results[0].notes.join(), /‘가\.pdf’ 파일을/);
   });
 
+  test('PDF: Office 차례를 기다리는 중에 멈추면 바로 끝나고, 만든 문서는 남는다', { timeout: 10_000 }, async () => {
+    const p = await plan('성명,학번\n가,1\n나,2\n', { name: '{{성명}}' });
+    const stop = new AbortController();
+    const convert = (_src, _out, { signal }) => new Promise((_ok, no) => {
+      signal.addEventListener('abort', () => no(Object.assign(new Error('멈췄어요'), { code: 'STOPPED' })));
+      setTimeout(() => stop.abort(), 20);
+    });
+    const { results, summary } = await runMerge(p, { pdf: true, convert, signal: stop.signal });
+    assert.deepEqual([summary.ok, summary.cancelled, summary.fail], [1, 1, 0]);
+    assert.deepEqual(results[0].notes, ['멈춰서 PDF는 만들지 않았어요']);
+    assert.deepEqual(readdirSync(p.outDir), ['가.hwpx']);
+  });
+
   test('PDF: 문서 옆에 만들고, 있는 PDF는 덮지 않으며, 실패해도 문서는 남긴다', async () => {
     const p = await plan('성명,학번\n가,1\n나,2\n', { name: '{{성명}}' });
     writeFileSync(join(p.outDir, '가.pdf'), 'old');

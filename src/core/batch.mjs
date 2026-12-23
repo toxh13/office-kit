@@ -111,7 +111,7 @@ export function verifyConversion(src, out) {
  *   plan(planBatchOutputs 결과: 저장 경로를 미리 확인한 경우 그 경로를 그대로 쓴다)
  * → { results: [{ src, out, status, engine?, notes, pages?, tables?, error? }], summary: { ok, check, skipped, fail, total, cancelled } }
  */
-export async function convertHwpBatch(items, { outDir, overwrite = false, onProgress, isCancelled, convert = convertDocument, plan } = {}) {
+export async function convertHwpBatch(items, { outDir, overwrite = false, onProgress, signal, isCancelled = () => !!signal?.aborted, convert = convertDocument, plan } = {}) {
   const results = [];
   let cancelled = false;
   // 같은 이름이 겹치면 뒤에 오는 쪽에 (2), (3)을 붙여 앞의 결과나 이미 있는 다른 파일을 덮어쓰지 않는다
@@ -130,13 +130,14 @@ export async function convertHwpBatch(items, { outDir, overwrite = false, onProg
       const tmp = join(dirname(out), `~officekit-${randomBytes(4).toString('hex')}.hwpx`);
       try {
         mkdirSync(dirname(out), { recursive: true });
-        const c = await convert(src, tmp);
+        const c = await convert(src, tmp, { signal });
         const v = verifyConversion(src, tmp);
         if (!v.reopen) throw new Error(v.notes[0]);
         renameSync(tmp, out);
         r = { src, out, status: v.same ? 'ok' : 'check', engine: c?.engine ?? null, pages: v.pages, tables: v.tables, notes: v.notes };
       } catch (err) {
         try { rmSync(tmp, { force: true }); } catch {}
+        if (err?.code === 'STOPPED') { cancelled = true; break; } // 차례를 기다리다 멈췄다: 시작하지 않은 파일이다
         const msg = String(err?.message ?? err);
         const note = /EBUSY|EPERM|EACCES/.test(err?.code ?? msg) ? '저장하지 못했어요 — 같은 이름의 파일이 열려 있거나 쓰기 권한이 없어요'
           : /UNSUPPORTED_FILE_FORMAT|유효하지 않은 파일|지원하지 않는 포맷/i.test(msg) ? '한글 문서가 아니거나 손상된 파일이에요 (또는 지원하지 않는 옛 한글 형식)'

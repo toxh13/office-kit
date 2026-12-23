@@ -206,6 +206,14 @@ test('일괄 변환: 폴더(하위 포함)의 hwp → hwpx, 확인 결과·건�
     const ok = r.results.find((x) => x.src.endsWith('신청서.hwp'));
     assert.deepEqual(ok.pages, [2, 2]);
     // 다시 하면 건너뛴다, 덮어쓰기면 다시 만든다
+    // 한컴 차례를 기다리는 중에 멈추면 그 파일은 실패가 아니라 하지 않은 것이다
+    const stop = new AbortController();
+    const waiting = (_src, _out, { signal }) => new Promise((_ok, no) => {
+      signal.addEventListener('abort', () => no(Object.assign(new Error('멈췄어요'), { code: 'STOPPED' })));
+      setTimeout(() => stop.abort(), 20);
+    });
+    const cut = await convertHwpBatch(items, { overwrite: true, convert: waiting, signal: stop.signal });
+    assert.deepEqual([cut.results, cut.summary.cancelled, cut.summary.fail], [[], true, 0]);
     const again = await convertHwpBatch(items.slice(0, 1));
     assert.equal(again.results[0].status, 'skipped');
     assert.equal((await convertHwpBatch(items.slice(0, 1), { overwrite: true })).results[0].status, 'ok');

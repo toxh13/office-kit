@@ -420,10 +420,10 @@ async function makeOne(plan, item) {
 }
 
 const pdfOf = (out) => join(dirname(out), `${basename(out, extname(out))}.pdf`);
-async function makePdf(out, convert) {
+async function makePdf(out, convert, signal) {
   const tmp = tempIn(dirname(out), 'pdf');
   try {
-    const r = await convert(out, tmp);
+    const r = await convert(out, tmp, { signal });
     return { pdf: placeNew(tmp, pdfOf(out)), note: r?.note };
   } finally { drop(tmp); }
 }
@@ -432,7 +432,7 @@ async function makePdf(out, convert) {
  * 계획대로 만들기. 한글의 PDF는 늘 내장 엔진으로 (한컴을 줄마다 띄우지 않게), 나머지는 설치된 Office로. opts: pdf, onProgress({ index, total, result }), isCancelled(), convert(PDF 변환, 시험용)
  * → { results: [{ line, out, status: 'ok'|'fail'|'cancelled', notes, pdf }], summary: { total, ok, fail, cancelled } }
  */
-export async function runMerge(plan, { pdf = false, onProgress, isCancelled, convert = isHwp(extOf(plan.template)) ? convertHwpBuiltIn : convertDocument } = {}) {
+export async function runMerge(plan, { pdf = false, onProgress, signal, isCancelled = () => !!signal?.aborted, convert = isHwp(extOf(plan.template)) ? convertHwpBuiltIn : convertDocument } = {}) {
   if (plan.unmatched.length) throw fail('UNMATCHED', `짝이 없는 칸이 있어요. 열을 고르거나 비워 두기를 골라 주세요: ${plan.unmatched.join(', ')}`);
   if (plan.roster && !existsSync(plan.roster)) throw fail('NO_ROSTER', `명단 파일이 없습니다: ${plan.roster}`);
   const now = await inspectTemplate(plan.template);
@@ -454,13 +454,14 @@ export async function runMerge(plan, { pdf = false, onProgress, isCancelled, con
     } catch (err) {
       Object.assign(result, { status: 'fail', notes: [reason(err, item.out)] });
     }
-    if (pdf && result.status === 'ok' && isCancelled?.()) result.notes.push('멈춰서 PDF는 만들지 않았어요');
+    const noPdf = () => result.notes.push('멈춰서 PDF는 만들지 않았어요');
+    if (pdf && result.status === 'ok' && isCancelled?.()) noPdf();
     else if (pdf && result.status === 'ok') {
       try {
-        const made = await makePdf(result.out, convert);
+        const made = await makePdf(result.out, convert, signal);
         result.pdf = made.pdf;
         if (made.note) result.notes.push(made.note);
-      } catch (err) { result.notes.push(`PDF를 만들지 못했어요: ${reason(err, pdfOf(result.out))}`); }
+      } catch (err) { if (err?.code === 'STOPPED') noPdf(); else result.notes.push(`PDF를 만들지 못했어요: ${reason(err, pdfOf(result.out))}`); }
     }
     try { onProgress?.({ index, total, result }); } catch {}
   }
