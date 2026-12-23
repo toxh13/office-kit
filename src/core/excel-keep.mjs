@@ -8,6 +8,14 @@ import { basename, dirname } from 'node:path';
 export const decodeXml = (s) => s.replace(/&(amp|lt|gt|quot|apos);|&#(\d+);|&#x([0-9a-f]+);/gi,
   (m, n, d, h) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[n] ?? String.fromCodePoint(d ? Number(d) : parseInt(h, 16))));
 export const encodeXml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const SINGLE = /<[\w:.-]+(?:\s+[^\s=<>/]+\s*=\s*(?:"[^"]*"|'[^']*'))+\s*\/?>/g;
+/** 작은따옴표로 적은 속성(<c r='A1'>)을 큰따옴표로. 이 폴더의 정규식은 큰따옴표만 본다 */
+export const evenQuotes = (xml) => (xml.includes("='") || /=\s+'/.test(xml) ? xml.replace(SINGLE, (tag) => (tag.includes("'") ? tag.replace(/"[^"]*"|\s*=\s*'([^']*)'/g, (m, v) => (v === undefined ? m : `="${v.replace(/"/g, '&quot;')}"`)) : tag)) : xml);
+/** 저장된 결과를 믿을 수 없는 통합 문서: 계산하지 않는 프로그램(XlsxWriter 등)은 수식의 결과를 0으로 적고 열 때 다시 계산하라고 해 둔다. Excel이 저장했던 것은 calcId가 더 크다 */
+export function staleZeros(workbookXml) {
+  const calc = /<(?:\w+:)?calcPr\b[^>]*>/.exec(workbookXml ?? '')?.[0] ?? '';
+  return /\sfullCalcOnLoad="(?:1|true)"/.test(calc) && !(Number(attrOf(calc, 'calcId')) > 125000);
+}
 export const attrOf = (tag, name) => { const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag); return m ? decodeXml(m[1]) : undefined; };
 /** 태그의 속성 하나 바꾸기 (null이면 빼기, 없으면 넣기) */
 export function setAttr(tag, name, value) {

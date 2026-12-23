@@ -10,11 +10,11 @@ import JSZip from 'jszip';
 import { comCall, comAvailableFor, probe } from './com.mjs';
 import { writeFileAtomic } from './atomic.mjs';
 import { decodeBytes, encodeBytes, guessSeparator } from './csvtext.mjs';
-import { parseCsv } from './officefile.mjs';
+import { openZip, parseCsv } from './officefile.mjs';
 import { isoSerial } from './xlsxread.mjs';
 import { assertTrustedForApp, isFromInternet } from './index.mjs';
 import {
-  attrOf, decodeXml, encodeXml, itemsOf, joinSheet, PartCopier, putItem, relsOf, relsPath, restoreSheet, setAttr, splitSheet, stripForExceljs,
+  attrOf, decodeXml, encodeXml, itemsOf, joinSheet, PartCopier, putItem, relsOf, relsPath, restoreSheet, setAttr, splitSheet, staleZeros, stripForExceljs,
 } from './excel-keep.mjs';
 
 // ── 기본 ─────────────────────────────────────────────────
@@ -1441,7 +1441,7 @@ function unshareFormulas(wb) {
 async function loadBook(path) {
   const buf = readFileSync(path);
   let zip;
-  try { zip = await JSZip.loadAsync(buf); } catch (e) { throw damaged(path, e); }
+  try { zip = await openZip(buf); } catch (e) { throw damaged(path, e); }
   const raw = await rawBook(zip, path);
   const wb = new ExcelJS.Workbook();
   try { await wb.xlsx.load(await forExceljs(buf)); } catch (e) { throw damaged(path, e); }
@@ -1452,7 +1452,7 @@ async function loadBook(path) {
 // → 자식 요소를 뺀 사본을 읽힌다 (계산 열 수식은 rawBook이 원문에서 읽어 두었다가 저장할 때 다시 넣는다).
 // 링크·메모·그림·입력 제한 등 원문으로 지키는 것도 뺀다 (excel-keep.mjs)
 async function forExceljs(buf) {
-  const zip = await JSZip.loadAsync(buf);
+  const zip = await openZip(buf);
   await stripForExceljs(zip);
   // exceljs는 '../tables/table1.xml' 꼴의 표 경로만 안다 (openpyxl은 '/xl/tables/table1.xml'로 적는다)
   for (const part of Object.keys(zip.files).filter((x) => /^xl\/worksheets\/_rels\/[^/]+\.rels$/.test(x))) {
@@ -1460,9 +1460,12 @@ async function forExceljs(buf) {
     zip.file(part, xml.replace(/(\sTarget=")\/?(?:xl\/)?(tables\/[^/"]+")/g, '$1../$2'));
   }
   // 날짜를 글로 적은 칸(t="d")은 '2026-12-23'에서 2026만 읽으므로 날짜 번호로 바꿔 읽힌다
-  const d1904 = /<(?:\w+:)?workbookPr\b[^>]*\sdate1904="(?:1|true)"/.test(await zip.file('xl/workbook.xml')?.async('string') ?? '');
+  const book = await zip.file('xl/workbook.xml')?.async('string') ?? '';
+  const d1904 = /<(?:\w+:)?workbookPr\b[^>]*\sdate1904="(?:1|true)"/.test(book); const stale = staleZeros(book);
   for (const part of Object.keys(zip.files).filter((x) => /^xl\/worksheets\/[^/]+\.xml$/.test(x))) {
-    const xml = await zip.file(part).async('string');
+    let xml = await zip.file(part).async('string');
+    // 계산하지 않고 적은 0은 결과가 없는 것으로 읽힌다
+    if (stale) { const was = xml; xml = xml.replace(/(<\/(?:\w+:)?f>|<(?:\w+:)?f\b[^>]*\/>)<((?:\w+:)?)v>0(?:\.0*)?<\/\2v>/g, '$1'); if (xml !== was) zip.file(part, xml); }
     if (!/\st="d"/.test(xml)) continue;
     zip.file(part, xml.replace(/(<(?:\w+:)?c\b[^>]*?)\st="d"([^>]*(?<!\/)>(?:(?!<\/(?:\w+:)?c>)[\s\S])*?<(?:\w+:)?v\b[^>]*>)([^<]*)/g, (m, a, b, v) => { const n = isoSerial(v, d1904); return n === null ? `${a} t="str"${b}${v}` : `${a}${b}${n}`; }));
   }

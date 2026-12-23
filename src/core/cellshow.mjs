@@ -20,14 +20,14 @@ export const BUILTIN_FORMATS = {
   57: 'yyyy"年" mm"月" dd"日"', 58: 'mm-dd',
 };
 
-// 서식 코드 → 구획(양수;음수;0;글) → 토큰 [{ t, v }]
+// 서식 코드 → 구획(양수;음수;0;글) → 토큰 [{ t, v }]. 기호 구실을 하는 것은 t가 mark인 . , % @ / 뿐이다 (따옴표·\\로 적은 것은 lit, 그냥 글자)
 function parse(code) {
   const sections = [{ tokens: [], cond: null, locale: '' }];
   let s = sections[0];
   const push = (t, v) => s.tokens.push({ t, v });
-  const re = /"([^"]*)"?|\\(.)|_(.)|\*(.)|\[([^\]]*)\]|(;)|(General)|(AM\/PM|A\/P|오전\/오후)|(y+|m+|d+|a{3,}|h+|s+)|(E[+-])|([0#?])|([.,%@/])|([\s\S])/giu;
+  const re = /"([^"]*)"?|\\(.)|_(.)|\*(.)|\[([^\]]*)\]|(;)|(General)|(AM\/PM|A\/P|오전\/오후)|(y+|m+|d+|a{3,}|h+|s+)|((?<=[0#?.,])E[+-])|(e+|g+)|([0#?])|([.,%@/])|([\s\S])/giu;
   for (const m of String(code).matchAll(re)) {
-    const [, quoted, escaped, space, fill, bracket, semi, general, ampm, date, sci, digit, mark, other] = m;
+    const [, quoted, escaped, space, fill, bracket, semi, general, ampm, date, sci, era, digit, mark, other] = m;
     if (quoted !== undefined) push('lit', quoted);
     else if (escaped !== undefined) push('lit', escaped);
     else if (space !== undefined) push('lit', ' ');
@@ -43,17 +43,23 @@ function parse(code) {
     else if (ampm) push('ampm', ampm);
     else if (date) push('date', date.toLowerCase());
     else if (sci) push('sci', sci);
+    else if (era) push('era', era);
     else if (digit) push('digit', digit);
     else if (mark) push('mark', mark);
-    else push('lit', other);
+    else push('char', other);
   }
   return sections;
 }
+const is = (token, v) => token?.t === 'mark' && token.v === v;
 
-// 긴 정수는 엑셀 화면(지수 표기)과 달리 모두 보여 준다: 주민번호·전화번호가 숫자 칸에 든 명단이 있다
+// 긴 정수는 엑셀 화면(지수 표기)과 달리 모두 보여 준다: 주민번호·전화번호가 숫자 칸에 든 명단이 있다. 나머지는 엑셀처럼 숫자 열 자리까지
 function general(n) {
   if (Number.isInteger(n) && Math.abs(n) < 1e16) return String(n);
-  return String(Number(n.toPrecision(10))).replace(/e([+-])(\d+)$/, (_, sign, e) => `E${sign}${e.padStart(2, '0')}`);
+  const a = Math.abs(n);
+  const short = a < 1e11 ? n.toFixed(Math.max(0, 9 - Math.max(0, Math.floor(Math.log10(a))))) : '';
+  if (short && (a >= 1e-4 || (a >= 1e-6 && Math.abs(Number(short) - n) < a * 1e-9))) return String(short.includes('.') ? short.replace(/\.?0+$/, '') : short);
+  const [m, e] = n.toExponential(5).split('e');
+  return `${m.replace(/\.?0+$/, '')}E${e[0]}${e.slice(1).padStart(2, '0')}`;
 }
 
 const COMPARE = { '<': (a, b) => a < b, '<=': (a, b) => a <= b, '>': (a, b) => a > b, '>=': (a, b) => a >= b, '=': (a, b) => a === b, '<>': (a, b) => a !== b };
@@ -63,7 +69,9 @@ function pick(sections, n) {
   const list = sections.slice(0, 3);
   if (list.some((s) => s.cond)) {
     const hit = list.find((s) => s.cond && COMPARE[s.cond.op](n, s.cond.n)) ?? list.find((s) => !s.cond) ?? list[list.length - 1];
-    return { section: hit, minus: n < 0 && hit === list[0] };
+    // 음수만 받는 조건([<0], [<=-1], [=-5])이면 서식이 부호를 대신 나타낸다
+    const { op, n: at } = hit.cond ?? {};
+    return { section: hit, minus: n < 0 && !(op === '<' ? at <= 0 : (op === '<=' || op === '=') && at < 0) };
   }
   if (n < 0 && list[1]) return { section: list[1], minus: false };
   if (n === 0 && list[2]) return { section: list[2], minus: false };
@@ -76,9 +84,9 @@ function dateText(serial, { tokens, locale }, date1904) {
   const korean = /412$|^KO|^F[48]00$/.test(locale);
   const fraction = []; // 초 아래 자리 (ss.00)
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i].t === 'date' && tokens[i].v[0] === 's' && tokens[i + 1]?.v === '.') {
+    if (tokens[i].t === 'date' && tokens[i].v[0] === 's' && is(tokens[i + 1], '.')) {
       let j = i + 2;
-      while (tokens[j]?.v === '0') j++;
+      while (tokens[j]?.t === 'digit' && tokens[j].v === '0') j++;
       if (j > i + 2) fraction.push({ at: i + 1, digits: j - i - 2 });
     }
   }
@@ -87,10 +95,15 @@ function dateText(serial, { tokens, locale }, date1904) {
   const total = Math.round(serial * 86400 * unit) / unit;   // 엑셀처럼 보이는 마지막 자리에서 반올림
   let day = Math.floor(total / 86400);
   const secs = total - day * 86400;
+  const serialDay = day;
   if (date1904) day += 1462;
-  else if (day > 0 && day < 60) day += 1;                   // 엑셀에만 있는 1900-02-29
+  else if (day < 60) day += 1;                              // 엑셀에만 있는 1900-02-29
   const date = new Date(Date.UTC(1899, 11, 30) + day * 86400000);
-  const y = date.getUTCFullYear(); const mo = date.getUTCMonth(); const d = date.getUTCDate(); const wd = date.getUTCDay();
+  let y = date.getUTCFullYear(); let mo = date.getUTCMonth(); let d = date.getUTCDate(); let wd = date.getUTCDay();
+  if (!date1904 && serialDay <= 60) {
+    wd = (serialDay + 6) % 7;
+    if (serialDay === 0) [y, mo, d] = [1900, 0, 0]; else if (serialDay === 60) [mo, d] = [1, 29];
+  }
   const H = Math.floor(secs / 3600); const M = Math.floor(secs / 60) % 60; const S = Math.floor(secs % 60);
   const half = tokens.some((t) => t.t === 'ampm');
   const pad = (v, len) => String(v).padStart(len, '0');
@@ -106,7 +119,8 @@ function dateText(serial, { tokens, locale }, date1904) {
       const pm = H >= 12;
       if (korean || v === '오전/오후') out += pm ? '오후' : '오전';
       else out += v.length === 3 ? (pm ? v[2] : v[0]) : pm ? 'PM' : 'AM';
-    } else if (t !== 'date') out += v;
+    } else if (t === 'era') out += v[0] === 'e' ? String(y) : ''; // e는 해, g는 연호 (한국어에서는 비어 있다)
+    else if (t !== 'date') out += v;
     else if (v[0] === 'y') out += v.length > 2 ? String(y) : pad(y % 100, 2);
     else if (v[0] === 'h') out += pad(half ? H % 12 || 12 : H, Math.min(v.length, 2));
     else if (v[0] === 's') out += pad(S, Math.min(v.length, 2));
@@ -155,9 +169,9 @@ function fillInteger(tokens, digits, group) {
 }
 
 function fraction(n, tokens) {
-  const slash = tokens.findIndex((t) => t.v === '/');
+  const slash = tokens.findIndex((t) => is(t, '/'));
   const after = tokens.slice(slash + 1);
-  const fixedDen = Number(after.map((t) => (/\d/.test(t.v) ? t.v : '')).join(''));
+  const fixedDen = Number(after.map((t) => ((t.t === 'char' || t.t === 'digit') && /\d/.test(t.v) ? t.v : '')).join(''));
   const max = 10 ** after.filter((t) => t.t === 'digit').length - 1;
   const whole = tokens.slice(0, slash).some((t) => t.v === ' ');
   const base = whole ? Math.floor(n) : 0;
@@ -179,32 +193,32 @@ function numberText(n, { tokens }) {
   if (tokens.some((t) => t.t === 'general')) return tokens.map((t) => (t.t === 'general' ? general(n) : t.v)).join('');
   const first = tokens.findIndex((t) => t.t === 'digit');
   if (first < 0) return tokens.map((t) => t.v).join('');
-  if (tokens.some((t) => t.v === '/')) return fraction(n, tokens);
-  n *= 100 ** tokens.filter((t) => t.v === '%').length;
+  if (tokens.some((t) => is(t, '/'))) return fraction(n, tokens);
+  n *= 100 ** tokens.filter((t) => is(t, '%')).length;
 
   const sciAt = tokens.findIndex((t) => t.t === 'sci');
   let body = sciAt < 0 ? tokens : tokens.slice(0, sciAt);
   let exponent = '';
   if (sciAt >= 0) {
-    const point = body.findIndex((t) => t.v === '.');
+    const point = body.findIndex((t) => is(t, '.'));
     const width = Math.max(1, body.slice(0, point < 0 ? body.length : point).filter((t) => t.t === 'digit').length);
     const e = n ? Math.floor(Math.floor(Math.log10(n)) / width) * width : 0;
     n /= 10 ** e;
-    const len = tokens.slice(sciAt + 1).filter((t) => t.v === '0').length;
+    const len = tokens.slice(sciAt + 1).filter((t) => t.t === 'digit' && t.v === '0').length;
     exponent = `E${e < 0 ? '-' : tokens[sciAt].v[1] === '+' ? '+' : ''}${String(Math.abs(e)).padStart(len, '0')}`;
   }
-  // 마지막 자리 뒤의 쉼표는 천 단위로 줄이기, 자리 사이의 쉼표는 천 단위 구분
-  let last = body.findLastIndex((t) => t.t === 'digit' || t.v === '.');
+  // 마지막 자리 뒤의 쉼표는 천 단위로 줄이기, 자리와 자리 사이의 쉼표는 천 단위 구분
+  let last = body.findLastIndex((t) => t.t === 'digit' || is(t, '.'));
   let scale = 0;
-  while (body[last + 1 + scale]?.v === ',') scale++;
+  while (is(body[last + 1 + scale], ',')) scale++;
   body = [...body.slice(0, last + 1), ...body.slice(last + 1 + scale)];
   n /= 1000 ** scale;
   const from = body.findIndex((t) => t.t === 'digit');
   const to = body.findLastIndex((t) => t.t === 'digit');
-  const group = body.some((t, i) => t.v === ',' && i > from && i < to);
-  body = body.filter((t, i) => !(t.v === ',' && i > from && i < to));
+  const group = body.some((t, i) => is(t, ',') && body[i - 1]?.t === 'digit' && body[i + 1]?.t === 'digit');
+  body = body.filter((t, i) => !(is(t, ',') && i > from && i < to));
 
-  const dot = body.findIndex((t) => t.v === '.');
+  const dot = body.findIndex((t) => is(t, '.'));
   const intPart = dot < 0 ? body : body.slice(0, dot);
   const fracPart = dot < 0 ? [] : body.slice(dot + 1);
   const places = fracPart.filter((t) => t.t === 'digit');
@@ -230,15 +244,16 @@ export function showValue(value, code, { date1904 = false } = {}) {
   if (typeof value !== 'number') {
     if (plain) return String(value);
     const sections = parse(code);
-    const s = sections[3] ?? (sections.length === 1 && sections[0].tokens.some((t) => t.v === '@') ? sections[0] : null);
-    return s ? s.tokens.map((t) => (t.v === '@' ? String(value) : t.v)).join('').trim() : String(value);
+    const s = sections[3] ?? (sections.length === 1 && sections[0].tokens.some((t) => is(t, '@')) ? sections[0] : null);
+    return s ? s.tokens.map((t) => (is(t, '@') ? String(value) : t.v)).join('').trim() : String(value);
   }
   if (plain) return general(value);
   const sections = parse(code);
   const { section, minus } = pick(sections, value);
   if (section.tokens.some((t) => t.t === 'date' || t.t === 'elapsed' || t.t === 'ampm') || /^F[48]00$/.test(section.locale)) {
-    return value < 0 ? general(value) : dateText(value, section, date1904).trim();
+    return value < 0 || value >= (date1904 ? 2957004 : 2958466) ? general(value) : dateText(value, section, date1904).trim();
   }
+  if (section.tokens.some((t) => is(t, '@'))) return general(value); // 글 서식("No."@)은 숫자에 쓰지 않는다
   const text = numberText(Math.abs(value), section);
   return `${minus && /[1-9]/.test(text) ? '-' : ''}${text}`.trim();
 }

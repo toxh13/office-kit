@@ -3,14 +3,13 @@
 //   부품을 하나하나 아는 대신, 글이 든 요소와 이름 있는 속성을 모두 훑는다. 문서 안의 문서·개체·글 파일도 내용으로 알아보고 연다 (partkind.mjs, hwpmask.mjs).
 //   시트 이름은 가리지 못한다 (남은 곳으로 알린다). 열지 못한 부품(xlsb·pdf·암호가 걸린 것 …)은 확인하지 못한 것으로 알린다.
 import { readFileSync } from 'node:fs';
-import JSZip from 'jszip';
 import { attrOf, decodeXml, encodeXml, relsOf, setAttr } from './excel-keep.mjs';
 import { isCfb, readCfb, writeCfb } from './cfb.mjs';
 import { utf16Text } from './csvtext.mjs';
 import { checkCfb, cutPreview, maskCfb, scanCfb } from './hwpmask.mjs';
 import { decodeText, hasOpaque, kindOf, linesOf, starBytes, starEdits, tailOf, viewsOf } from './partkind.mjs';
 import { makeFinder, sciNumbers, unescapeUrl } from './piifind.mjs';
-import { blockTexts, loadZip, recalcBook, scanRuns, sharedRefs, syncTables, writeDocument, writeRuns } from './officefile.mjs';
+import { blockTexts, loadZip, openZip, recalcBook, scanRuns, sharedRefs, syncTables, writeDocument, writeRuns } from './officefile.mjs';
 import { areaOf, eachCell, readBook } from './xlsxread.mjs';
 
 export const PACKAGE_EXTS = new Set(['docx', 'docm', 'pptx', 'pptm', 'xlsx', 'xlsm', 'hwpx']);
@@ -48,7 +47,7 @@ const isExternal = (attrs) => /\sTargetMode\s*=\s*["']External["']/.test(attrs);
 const targetOf = (attrs) => /\sTarget\s*=\s*("[^"]*"|'[^']*')/.exec(attrs)?.[1].slice(1, -1);
 
 async function open(buf) {
-  try { return await JSZip.loadAsync(buf); } catch { return null; } // 암호가 걸렸거나 꾸러미가 아닌 것
+  try { return await openZip(buf); } catch { return null; } // 암호가 걸렸거나 꾸러미가 아닌 것
 }
 const files = (zip) => Object.values(zip.files).filter((f) => !f.dir);
 const bytes = (f) => f.async('nodebuffer');

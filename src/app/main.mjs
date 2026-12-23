@@ -801,7 +801,7 @@ async function start() {
         r.example = basename(plan.items[0].out);
       } catch (err) {
         // 까닭을 그 단계에 보인다
-        if (['NO_ROWS', 'TOO_MANY'].includes(err?.code)) r.list.error = why(err);
+        if (['NO_ROWS', 'TOO_MANY', 'NOT_CALCULATED'].includes(err?.code)) r.list.error = why(err);
         else if (err?.code === 'PATH_TOO_LONG' && r.out) r.out.error = why(err);
         else if (['BAD_NAME', 'PATH_TOO_LONG'].includes(err?.code)) Object.assign(r, { nameError: why(err), nameColumn: err.column ?? '' });
         else r.form.error = why(err);

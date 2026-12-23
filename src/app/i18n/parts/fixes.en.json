@@ -336,5 +336,6 @@
  "결과가 개인정보인 수식 {0}칸은 가린 글로 바꿨습니다 (수식을 두면 다시 계산할 때 원래 번호가 나옵니다)": "Replaced {0} formula cells whose result was personal data with the masked text (if the formulas stayed, recalculating would bring the original numbers back)",
  "저장된 결과가 없는 수식 {0}칸은 확인하지 못했습니다. Excel에서 열어 저장한 뒤 다시 찾아보세요": "Could not check {0} formula cells that have no saved result. Open the file in Excel, save it, then search again",
  "글자 인코딩을 알 수 없는 csv 파일이라 가린 사본을 만들지 않았어요. Excel이나 메모장에서 UTF-8로 저장한 뒤 다시 하세요": "No masked copy was made because the text encoding of this CSV file is unknown. Save it as UTF-8 in Excel or Notepad, then try again",
- "열어 보지 못한 개체 {0}개는 확인하지 못했습니다: {1}{2}": "Could not open {0} embedded objects, so they were not checked: {1}{2}"
+ "열어 보지 못한 개체 {0}개는 확인하지 못했습니다: {1}{2}": "Could not open {0} embedded objects, so they were not checked: {1}{2}",
+ "명단의 수식 {0}칸은 아직 계산되지 않아 값을 알 수 없어요 ({1}). Excel에서 열어 저장한 뒤 다시 하세요": "{0} formula cells in the list have not been calculated yet, so their values are unknown ({1}). Open and save the list in Excel, then try again"
 }

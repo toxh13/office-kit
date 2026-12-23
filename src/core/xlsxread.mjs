@@ -1,6 +1,6 @@
 // xlsxread.mjs — xlsx 읽기 (XML에서 바로). exceljs는 칸마다 객체를 만들어 2만 행이면 몇 분이 걸리고,
 // 날짜·오류 값을 보이는 글로 주지 않는다. 여기서는 Excel에 보이는 글에 가깝게: 날짜는 2026-01-30 18:00, 오류는 #DIV/0!, 앞자리 0 서식은 채워서.
-import { attrOf, decodeXml, relsOf, splitSheet } from './excel-keep.mjs';
+import { attrOf, decodeXml, relsOf, splitSheet, staleZeros } from './excel-keep.mjs';
 
 export const colNum = (letters) => [...letters].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
 export const colName = (n) => { let s = ''; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
@@ -150,6 +150,7 @@ export async function readBook(zip, { details = false } = {}) {
     .matchAll(/<(?:\w+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?si>)/g)].map((m) => richText(m[1] ?? ''));
   const show = formatters(await text([...rels.values()].find((r) => r.type === 'styles')?.part ?? 'xl/styles.xml'));
   const d1904 = /<(?:\w+:)?workbookPr\b[^>]*\sdate1904="(1|true)"/.test(wb);
+  const stale = staleZeros(wb);
   const out = { sheets: [], notes: [], headers: [] };
   for (const [tag] of wb.matchAll(/<(?:\w+:)?sheet\b[^>]*>/g)) {
     const id = /\s\w+:id="([^"]*)"/.exec(tag);
@@ -183,6 +184,7 @@ export async function readBook(zip, { details = false } = {}) {
         number = Number.isFinite(n); if (number) value = n;
         shown = number ? show[Number(/\ss="(\d+)"/.exec(attrs)?.[1] ?? 0)]?.(n, d1904) ?? String(n) : unescapeText(v);
       }
+      if (f && stale && value === 0) { shown = undefined; value = undefined; } // 계산하지 않고 적은 0
       const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown, ...(value === undefined ? {} : { value }), ...(type === 'str' && !f ? { arrayed: true } : {}) };
       if (f) {
         const si = /\ssi="(\d+)"/.exec(f[1])?.[1];

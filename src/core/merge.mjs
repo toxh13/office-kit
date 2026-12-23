@@ -9,6 +9,7 @@ import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
 import { convertDocument, convertHwpBuiltIn, extOf, fillFields, Hwp, isHwp, listFields, unreachedNote } from './index.mjs';
 import { decodeText, parseCsv, PLACEHOLDER } from './officefile.mjs';
+import { evenQuotes, staleZeros } from './excel-keep.mjs';
 import { cleanDocName, fileNameProblem } from './create.mjs';
 import { BUILTIN_FORMATS, showValue } from './cellshow.mjs';
 
@@ -38,13 +39,26 @@ const EMPTY_ROW = /<(?:\w+:)?row(?=\s)(?=[^>]*\sr=)[^>]*?(?:\/>|>\s*<\/(?:\w+:)?
 const IGNORED_NODES = ['dataValidations', 'conditionalFormatting', 'extLst', 'hyperlinks', 'headerFooter', 'rowBreaks',
   'pageMargins', 'pageSetup', 'printOptions', 'picture', 'drawing', 'tableParts', 'autoFilter', 'sheetProtection'];
 
+// 결과가 저장돼 있지 않은 수식 칸에는 표식을 넣어 읽힌다 (stale: 계산하지 않고 0을 적어 둔 통합 문서). 글 결과(t="str")는 비어 있어도 결과다
+const PENDING = '\ue0fe';
+const VALUE_CELL = /<((?:\w+:)?)c(?=\s)([^>]*?)>([\s\S]*?)<\/\1c>/g;
+function markPending(xml, stale) {
+  if (!/<(?:\w+:)?f[\s/>]/.test(xml)) return xml;
+  return xml.replace(VALUE_CELL, (cell, p, attrs, body) => {
+    if (!/<(?:\w+:)?f[\s/>]/.test(body) || /\st="(?!n")/.test(attrs)) return cell;
+    const v = /<(?:\w+:)?v\b[^>]*>([^<]*)</.exec(body)?.[1].trim() ?? '';
+    if (v && !(stale && Number(v) === 0)) return cell;
+    return `<${p}c${attrs.replace(/\st="n"/, '')} t="str">${body.replace(/<((?:\w+:)?)v\b[^>]*?(?:\/>|>[^<]*<\/\1v>)/, '')}<${p}v>${PENDING}</${p}v></${p}c>`;
+  });
+}
+
 // 시트 XML을 조각으로 풀면서 빈 칸·줄을 뺀다 (통째로 풀면 메모리를 몇 GB 쓴다)
-function slimSheet(file) {
+function slimSheet(file, stale) {
   return new Promise((done, failed) => {
     const decoder = new StringDecoder('utf8');
     const out = [];
     let rest = ''; let rowTag = null;
-    const keep = (xml) => out.push(xml.replace(EMPTY_CELL, '').replace(EMPTY_ROW, ''));
+    const keep = (xml) => out.push(markPending(evenQuotes(xml).replace(EMPTY_CELL, '').replace(EMPTY_ROW, ''), stale));
     file.nodeStream('nodebuffer')
       .on('data', (chunk) => {
         rest += decoder.write(chunk);
@@ -64,7 +78,7 @@ async function loadWorkbook(path) {
   const custom = {};
   const styles = zip.file('xl/styles.xml');
   if (styles) {
-    let xml = await styles.async('string');
+    let xml = evenQuotes(await styles.async('string'));
     const used = new Set();
     for (const m of xml.matchAll(/<(?:\w+:)?numFmt\s[^>]*>/g)) {
       const id = /numFmtId="(\d+)"/.exec(m[0])?.[1];
@@ -82,11 +96,12 @@ async function loadWorkbook(path) {
     if (used.size) xml = xml.replace(/<(?:\w+:)?fonts[\s>/]/, (m) => list + m);
     zip.file('xl/styles.xml', xml);
   }
-  const book = (await zip.file('xl/workbook.xml')?.async('string')) ?? '';
+  const book = evenQuotes((await zip.file('xl/workbook.xml')?.async('string')) ?? '');
   const date1904 = /<(?:\w+:)?workbookPr\s[^>]*date1904="(1|true)"/.test(book);
   // 인쇄 영역·거르기 범위 이름도 칸마다 펼치므로 뺀다
   if (book) zip.file('xl/workbook.xml', book.replace(/<((?:\w+:)?)definedNames>[\s\S]*?<\/\1definedNames>/, ''));
-  for (const f of zip.file(/^xl\/worksheets\/[^/]+\.xml$/)) zip.file(f.name, await slimSheet(f));
+  const stale = staleZeros(book);
+  for (const f of zip.file(/^xl\/worksheets\/[^/]+\.xml$/)) zip.file(f.name, await slimSheet(f, stale));
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(await zip.generateAsync({ type: 'nodebuffer' }), { ignoreNodes: IGNORED_NODES });
   const codeOf = (numFmt) => {
@@ -121,17 +136,20 @@ async function xlsxGrid(path, sheet) {
   if (!ws) throw fail('NO_SHEET', `명단에 ‘${sheet ?? ''}’ 시트가 없어요`);
   const grid = [];
   const hiddenRows = new Set(); // 숨겼거나 거른 줄
+  const pending = new Map(); // 줄 → 계산된 값이 없는 수식 칸 [{ c, cell }]
   let width = 0;
   ws.eachRow((row, r) => {
     const values = [];
     row.eachCell((cell, c) => {
-      values[c - 1] = shownCell(cell, book);
-      if (!isBlank(values[c - 1])) width = Math.max(width, c);
+      const shown = shownCell(cell, book); const waiting = shown === PENDING;
+      values[c - 1] = waiting ? '' : shown;
+      if (waiting) pending.set(r, [...(pending.get(r) ?? []), { c, cell: cell.address }]);
+      if (waiting || !isBlank(shown)) width = Math.max(width, c);
     });
     grid[r - 1] = values;
     if (row.hidden) hiddenRows.add(r);
   });
-  return { grid, hiddenRows, width, sheet: ws.name, sheets: all.map((w) => w.name) };
+  return { grid, hiddenRows, pending, width, sheet: ws.name, sheets: all.map((w) => w.name) };
 }
 
 function csvGrid(path) {
@@ -145,7 +163,7 @@ function csvGrid(path) {
 const letter = (n) => { let s = ''; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
 
 /**
- * 명단 읽기 → { path, sheet, sheets, columns, rows: [{ line(파일의 줄 번호), values: [화면에 보이는 글] }], hidden(뺀 숨긴 줄 수) }
+ * 명단 읽기 → { path, sheet, sheets, columns, rows: [{ line(파일의 줄 번호), values: [화면에 보이는 글], pending?: [{ column, cell }] 계산된 값이 없는 수식 칸 }], hidden(뺀 숨긴 줄 수) }
  * 첫 번째 비어 있지 않은 줄이 열 이름. 빈 줄과 숨겼거나 거른 줄은 건너뛴다.
  */
 export async function readRoster(path, { sheet } = {}) {
@@ -160,7 +178,7 @@ export async function readRoster(path, { sheet } = {}) {
     throw e;
   }
   const filled = [];
-  read.grid.forEach((values, i) => { if (values?.some((v) => v !== undefined && !isBlank(v))) filled.push({ line: i + 1, values }); });
+  read.grid.forEach((values, i) => { if (values?.some((v) => v !== undefined && !isBlank(v)) || read.pending?.has(i + 1)) filled.push({ line: i + 1, values }); });
   const [head, ...body] = filled.filter((r) => !read.hiddenRows.has(r.line));
   const hidden = filled.filter((r) => read.hiddenRows.has(r.line)).length; // 열 이름 줄이 숨겨졌으면 그것도
   // csv는 머리줄의 빈 끝 칸도 열로 센다 (이름,이름, → 3열)
@@ -173,7 +191,7 @@ export async function readRoster(path, { sheet } = {}) {
     for (let n = 2; columns.includes(name); n++) name = `${base} (${n})`;
     columns.push(name);
   }
-  const rows = body.map((r) => ({ line: r.line, values: columns.map((_, c) => r.values[c] ?? '') }));
+  const rows = body.map((r) => ({ line: r.line, values: columns.map((_, c) => r.values[c] ?? ''), ...(read.pending?.has(r.line) ? { pending: read.pending.get(r.line).map((x) => ({ column: columns[x.c - 1], cell: x.cell })) } : {}) }));
   return { path, sheet: read.sheet, sheets: read.sheets, columns, rows, hidden };
 }
 
@@ -345,6 +363,11 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
   for (const [, token] of pattern.matchAll(tokens)) {
     if (token !== '번호' && !findColumn(token, columns)) throw Object.assign(fail('BAD_NAME', `파일 이름 틀에 적은 열이 명단에 없어요: ${token}`), { column: token });
   }
+  // 계산된 값이 없는 수식(다른 프로그램이 만들고 Excel로 연 적이 없는 명단)을 빈칸이나 0으로 채우지 않는다. 쓰지 않는 열이면 괜찮다
+  const wanted = new Set([...pairs.map(([, c]) => c), ...[...pattern.matchAll(tokens)].map(([, token]) => (token === '번호' ? null : findColumn(token, columns)))].filter(Boolean));
+  const waiting = rows.flatMap((row) => (row.pending ?? []).filter((x) => wanted.has(x.column)));
+  if (waiting.length) throw Object.assign(fail('NOT_CALCULATED', `명단의 수식 ${waiting.length}칸은 아직 계산되지 않아 값을 알 수 없어요 (${waiting[0].cell}). Excel에서 열어 저장한 뒤 다시 하세요`), { cells: waiting.map((x) => x.cell) });
+
   const max = Math.min(NAME_MAX, PATH_MAX - join(outDir, 'x').length + 1 - (ext.length + 1) - NUMBER_ROOM);
   if (max < 1) throw fail('PATH_TOO_LONG', '저장 폴더 경로가 너무 길어요. 더 짧은 폴더를 골라 주세요');
 

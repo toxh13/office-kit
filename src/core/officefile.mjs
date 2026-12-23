@@ -6,7 +6,7 @@ import { basename, extname, resolve } from 'node:path';
 import JSZip from 'jszip';
 import { copyFileAtomic, writeFileAtomic } from './atomic.mjs';
 import { decodeBytes, guessSeparator } from './csvtext.mjs';
-import { setAttr } from './excel-keep.mjs';
+import { evenQuotes, setAttr } from './excel-keep.mjs';
 import { cleanText } from './text.mjs';
 import { eachCell, readBook, richText } from './xlsxread.mjs';
 
@@ -21,9 +21,21 @@ function damaged(path, cause) {
   return new Error(`문서 파일이 손상되었거나 ${label ? `${label} ` : ''}문서가 아닙니다: ${basename(path)}`, { cause });
 }
 
+/** 꾸러미 열기. 작은따옴표로 적은 속성은 큰따옴표로 고쳐 둔다 (고칠 것이 없는 부품은 그대로) */
+export async function openZip(buf) {
+  const zip = await JSZip.loadAsync(buf);
+  for (const f of Object.values(zip.files)) {
+    if (f.dir || !/\.(?:xml|rels|vml|hpf)$/i.test(f.name)) continue;
+    const b = await f.async('nodebuffer');
+    if (!b.includes("='") && !b.includes("= '")) continue;
+    const xml = b.toString('utf8'); const next = evenQuotes(xml);
+    if (next !== xml) zip.file(f.name, next);
+  }
+  return zip;
+}
 export async function loadZip(path) {
   const buf = readFileSync(path);
-  try { return await JSZip.loadAsync(buf); } catch (e) { throw damaged(path, e); }
+  try { return await openZip(buf); } catch (e) { throw damaged(path, e); }
 }
 async function partText(zip, name, path) {
   const f = zip.file(name);

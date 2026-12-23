@@ -10,6 +10,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { hidden, makeHwpx } from './helpers/hwpx.mjs';
+import { fml, makeXlsx, num, row, str } from './helpers/xlsx-raw.mjs';
 import { createDocument, readDocument, convertDocument, probe } from '../src/core/index.mjs';
 import '../src/app/i18n/translate.js';
 import { readRoster, matchFields, planMerge, runMerge, mergeReportCsv, writeMergeReport, MERGE_MAX_ROWS } from '../src/core/merge.mjs';
@@ -650,5 +651,36 @@ describe('작은 것들', () => {
     writeFileSync(existing, 'keep');
     assert.throws(() => writeMergeReport(existing, rows), code('BAD_REPORT'));
     assert.equal(readFileSync(existing, 'utf8'), 'keep');
+  });
+});
+
+describe('다른 프로그램이 만든 명단', () => {
+  const CALC = '<calcPr calcId="124519" fullCalcOnLoad="1"/>';
+  const list = async (name, wbAfter, zero = 0) => { const p = join(dir(), name); await makeXlsx(p, [{ name: 'S', data: row(1, str('A1', '이름'), str('B1', '금액')) + row(2, str('A2', '가'), fml('B2', '100*2', 200)) + row(3, str('A3', '나'), fml('B3', '100*3', zero)) }], { wbAfter }); return p; };
+
+  test('작은따옴표로 적은 속성도 제자리에 읽는다', async () => {
+    const p = join(dir(), 'q.xlsx');
+    await makeXlsx(p, [{ name: 'S', data: row(1, str('A1', '이름'), str('D1', '전화')) + row(2, str('A2', '가'), num('D2', 1012345678, 5)) }]);
+    const z = await JSZip.loadAsync(readFileSync(p));
+    for (const n of ['xl/worksheets/sheet1.xml', 'xl/styles.xml', 'xl/workbook.xml']) z.file(n, (await z.file(n).async('string')).replace(/="([^"]*)"/g, "='$1'"));
+    writeFileSync(p, await z.generateAsync({ type: 'nodebuffer' }));
+    const r = await readRoster(p);
+    assert.deepEqual([r.columns, r.rows[0].values], [['이름', 'B열', 'C열', '전화'], ['가', '', '', '01012345678']]);
+  });
+
+  test('계산하지 않고 0을 적어 둔 수식(XlsxWriter)이나 결과가 없는 수식은 채우지 않고 알린다', async () => {
+    const t = join(dir(), 'f.docx'); await createDocument(t, '{{이름}} {{금액}}'); const to = (roster, more) => planMerge({ template: t, roster, outDir: dir(), ...more });
+    for (const zero of [0, '0.0', '']) {
+      const r = await readRoster(await list('w.xlsx', CALC, zero));
+      assert.deepEqual(r.rows.map((x) => x.values), [['가', '200'], ['나', '']]);
+      await assert.rejects(to(r), (e) => e.code === 'NOT_CALCULATED' && /수식 1칸.*B3.*Excel에서 열어 저장/.test(e.message));
+      await assert.rejects(to(r, { map: { 금액: '' }, name: '{{금액}}' }), { code: 'NOT_CALCULATED' });
+      assert.equal((await to(r, { map: { 금액: '' } })).items.length, 2, '쓰지 않는 열이면 된다');
+    }
+    // 진짜 0: Excel이 저장한 파일
+    for (const wbAfter of ['', '<calcPr calcId="191029"/>', '<calcPr calcId="191029" fullCalcOnLoad="1"/>']) assert.deepEqual((await to(await readRoster(await list('x.xlsx', wbAfter)))).items.map((x) => x.values.금액), ['200', '0']);
+    // 모든 칸이 그런 줄도 빠뜨리지 않는다
+    const p = join(dir(), 'all.xlsx'); await makeXlsx(p, [{ name: 'S', data: row(1, str('A1', '이름'), str('B1', '금액')) + row(2, fml('A2', 'C1&amp;"a"', 0), fml('B2', '1+1', 0)) }], { wbAfter: CALC });
+    assert.equal((await readRoster(p)).rows.length, 1);
   });
 });
