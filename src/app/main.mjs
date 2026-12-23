@@ -47,7 +47,7 @@ if (SMOKE) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinO
 // 앱은 인터넷에 Chromium 네트워크를 쓰지 않는다 (AI·MCP는 자식 프로세스, 새 버전 확인은 Node의 fetch, 주 창 CSP connect-src 'none', 링크는 기본 브라우저로).
 // 편집기 서버 주소(127.0.0.1~3)는 빼야 한다 — 빼지 않으면 편집 창이 뜨지 않는다
 // 세션 연결(Task 11)이 채울 자리: 마지막 탭 창 닫기·끝내기 전 확정, 끝내기 취소 뒤 다시 이어 적기, 탭 창 하나 빼기
-export const sessionHooks = { finalize() {}, resume() {}, removeWindow(_id) {}, asNormal() {} };
+export const sessionHooks = { finalize() {}, resume() {}, removeWindow(_id) {}, asNormal() {}, moved(_id, _from, _to) {} };
 // 새 버전 알림이 쓰는 바깥 것 (시험에서 바꿔 끼운다): 인터넷·설치 프로그램 띄우기·시계, 첫 확인까지와 그 뒤 살펴보는 간격
 export const updateDeps = {
   fetch: (...args) => globalThis.fetch(...args), spawn, now: () => Date.now(), firstCheckMs: 10_000, everyMs: 60 * 60 * 1000,
@@ -174,6 +174,15 @@ async function start() {
     }
     return paths.at(-1) ?? null;
   }
+  /** 시작 명령줄의 열 파일 모두 (여러 개를 끌어다 놓음, 끝내는 동안 연 파일로 다시 시작). 없으면 fileFromArgv처럼 마지막 인수 */
+  function filesFromArgv(argv) {
+    const files = argv.slice(1).filter((a) => a && !a.startsWith('-')).map((a) => resolve(a)).filter((p) => {
+      try { return OPENABLE_EXTS.includes(extOf(p)) && statSync(p).isFile(); } catch { return false; }
+    });
+    return files.length ? files : [fileFromArgv(argv)].filter(Boolean);
+  }
+  /** 다시 시작할 때 넘길 인수: 열고 시작한 파일은 뺀다 */
+  const argsWithoutFiles = () => process.argv.slice(1).filter((a) => { try { return !(isAbsolute(a) && statSync(a).isFile()); } catch { return true; } });
 
   /** 살아 있는 화면(wc)에만 보낸다. 채널은 IPC 표로 먼저 검사한다 */
   function sendTo(wc, channel, data) {
@@ -654,10 +663,14 @@ async function start() {
     const m = await loadBatch();
     const { items } = m.collectHwpFiles(pathList(inputs), { recursive: recursive !== false });
     if (!items.length) throw fail('바꿀 한글(.hwp) 파일이 없어요');
+    // 디스크의 파일을 바꾸므로 편집 탭의 저장 안 한 내용은 빠진다 → 명단 창처럼 먼저 저장하게 한다
+    const dirty = items.filter((it) => unsaved(it.src)).map((it) => basename(it.src));
+    if (dirty.length) throw fail(`‘${dirty.slice(0, 5).join('’, ‘')}’에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요`, 'EDITOR_DIRTY');
     const out = typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined;
     const r = await m.convertHwpBatch(items, {
       outDir: out, overwrite: overwrite === true,
       signal: run.signal,
+      onReplace: (p) => keepVersion(p, 'batch'), // 덮어쓰기 전의 .hwpx를 버전으로 남긴다
       onProgress: ({ index, total, result }) => sendTo(run.wc, 'batch:progress', { index, total, result }),
     });
     batchLast = r.results;
@@ -1182,8 +1195,8 @@ async function start() {
   let OFFICE_DRAFTS = 'office-drafts';
   /** 시작할 때 바꿔 연 임시 사본 정리 (editor-window.mjs) */
   let cleanConvertedCopies = null;
-  /** 자동 저장 사본 경로 (editor-window.mjs의 draftPathFor: 아직 불러오지 않은 탭의 저장 안 한 내용 판정, OV6) */
-  let draftPathFor = null;
+  /** 자동 저장 사본 경로 (editor-window.mjs의 draftFilesFor: 아직 불러오지 않은 탭의 저장 안 한 내용 판정, OV6) */
+  let draftFilesFor = null;
   /** 파일 경로 → 'hwp' | 'office' | null */
   const editorKind = (p) => Object.keys(EDITOR_KINDS).find((k) => EDITOR_KINDS[k].includes(extOf(p))) ?? null;
   /** 파일 경로 → '한글 편집' | '문서 편집' | '표 편집' | '슬라이드 편집' */
@@ -1196,7 +1209,7 @@ async function start() {
     } else if (Array.isArray(m.EDITABLE_EXTS)) EDITOR_KINDS = { ...EDITOR_KINDS, hwp: [...m.EDITABLE_EXTS] };
     if (typeof m.OFFICE_DRAFTS_DIR === 'string') OFFICE_DRAFTS = m.OFFICE_DRAFTS_DIR;
     if (typeof m.cleanConvertedCopies === 'function') cleanConvertedCopies = m.cleanConvertedCopies;
-    if (typeof m.draftPathFor === 'function') draftPathFor = m.draftPathFor;
+    if (typeof m.draftFilesFor === 'function') draftFilesFor = m.draftFilesFor;
     // 개발 중 시험용: 편집기 묶음 폴더 바꾸기(없는 폴더 = 묶음 없음), 편집 창 시험 고리(window.__editorTest·__officeTest),
     // 글꼴 모듈 바꾸기 (설치본에서는 모두 무시)
     const dev = !app.isPackaged;
@@ -1264,11 +1277,12 @@ async function start() {
 
   // ── 자동 저장 사본 정리 (Office) ─────────────────────
   // 편집기의 10분 자동 저장은 userData/office-drafts/<경로 sha1>.<ext>에만 쓴다. 정상 저장·정상 닫기에서는 편집 창이 지운다.
+  // '복구 / 버리기'에 답하지 않은 사본은 <경로 sha1>.<시각>[-n].<ext>로 따로 둔다 (같은 기준으로 정리)
   // 강제 종료·충돌로 남은 사본은 다음에 그 문서를 열 때 '복구 / 버리기'로 묻고, 오래 안 연 것은 여기서 지운다
   const DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   const DRAFT_KEEP = 50;
   const DRAFT_TMP_AGE_MS = 60 * 60 * 1000;
-  const DRAFT_NAME = /^[0-9a-f]{40}\.(docx|xlsx|pptx|hwp|hwpx|hwt)$/i;
+  const DRAFT_NAME = /^[0-9a-f]{40}\.(?:\d+(?:-\d+)?\.)?(docx|xlsx|pptx|hwp|hwpx|hwt)$/i;
 
   /** 30일 넘은 사본, 쓰다 남은 임시 파일, 50개 넘는 것(오래된 것부터) 지우기. 열린 편집 창 문서의 사본은 남긴다 → 지운 개수 */
   function cleanOfficeDrafts({ now = Date.now() } = {}) {
@@ -1278,7 +1292,7 @@ async function start() {
     const inUse = new Set();
     for (const p of editors?.list() ?? []) {
       const d = editors.draftPath?.(p);
-      if (d) inUse.add(basename(d).toLowerCase());
+      if (d) inUse.add(basename(d).slice(0, 40).toLowerCase());
     }
     let removed = 0;
     const drop = (file) => { try { rmSync(file, { force: true }); removed++; } catch {} };
@@ -1287,7 +1301,7 @@ async function start() {
       const file = join(dir, name);
       let st;
       try { st = statSync(file); } catch { continue; }
-      if (!st.isFile() || inUse.has(name.toLowerCase())) continue;
+      if (!st.isFile() || inUse.has(name.slice(0, 40).toLowerCase())) continue;
       const age = now - st.mtimeMs;
       if (!DRAFT_NAME.test(name)) { if (age > DRAFT_TMP_AGE_MS) drop(file); continue; }
       if (age > DRAFT_MAX_AGE_MS) drop(file);
@@ -2157,6 +2171,8 @@ async function start() {
     const patch = {};
     if (!samePath(tab.path, p)) Object.assign(patch, { path: p, convertedFrom: null, title: basename(p) });
     if (change.dirty !== undefined) patch.dirty = !!change.dirty;
+    // 닫는 중에는 붙들어 둔(확정한) 세션에도 새 파일을 적는다
+    if (patch.path) sessionCall('moved', tw.shell.id, tab.path, p);
     tw.tabs.update(tab.id, patch);
     // 다른 이름으로 저장해 형식이 바뀌면 묶음 차례도 다시 (형식별 묶기를 켰을 때)
     if (patch.path && settings.get('tabGroups')) tw.tabs.sortByFormat();
@@ -2431,15 +2447,15 @@ async function start() {
   }
 
   /** 편집 창에 저장 안 한 내용이 있는가: 편집 창이 알린 상태이거나, 열린 창의 자동 저장 사본이 원본 파일보다 새것 (OV6) */
-  // 아직 불러오지 않은 탭(뷰 없음, 지난 세션 복원)은 자동 저장 사본(draftPathFor)으로 판정한다. 바꿔 연 탭은 원본 경로·새 형식 확장자로 찾는다
+  // 아직 불러오지 않은 탭(뷰 없음, 지난 세션 복원)은 자동 저장 사본(draftFilesFor)으로 판정한다. 바꿔 연 탭은 원본 경로·새 형식 확장자로 찾는다
   const unsaved = (p) => {
     if (editors?.isDirty(p)) return true;
-    const newer = (d) => !!d && existsSync(d) && statSync(d).mtimeMs > statSync(p).mtimeMs;
+    const newer = (list) => list.some((d) => statSync(d).mtimeMs > statSync(p).mtimeMs);
     try {
-      if (editors?.isOpen(p)) return newer(editors.draftPath?.(p));
+      if (editors?.isOpen(p)) return newer(editors.draftFiles(p));
       const lazy = lazyTabs().find((t) => t.type === 'editor' && samePath(t.convertedFrom ?? t.path, p));
-      if (!lazy || !draftPathFor) return false;
-      return newer(draftPathFor(userData, p, lazy.convertedFrom ? CONVERT_FOR_EDIT[extOf(p)] : extOf(p)));
+      if (!lazy || !draftFilesFor) return false;
+      return newer(draftFilesFor(userData, p, lazy.convertedFrom ? CONVERT_FOR_EDIT[extOf(p)] : extOf(p)));
     } catch { return false; }
   };
 
@@ -3120,8 +3136,7 @@ async function start() {
   // 언어를 바꾼 뒤 다시 시작: 열린 편집 창은 저장 여부를 묻고 닫힌다 (취소하면 그대로). 열고 시작한 파일은 다시 열지 않는다
   handle('app:relaunch', () => {
     if (SMOKE) return null;
-    const args = process.argv.slice(1).filter((a) => { try { return !(isAbsolute(a) && statSync(a).isFile()); } catch { return true; } });
-    relaunchPending = { args };
+    relaunchPending = { args: argsWithoutFiles() };
     app.quit();
     return null;
   });
@@ -3691,7 +3706,10 @@ async function start() {
           // 확인용 캡처: 문서 탭으로 연 문서를 바뀐 내용으로 바꿔 둔다
           const cur = SMOKE_DIFF && r?.mode === 'doc' ? targetOf(recentWindow()) : null;
           if (cur) copyFileSync(SMOKE_DIFF, cur);
-        } catch (err) { toastIn(recentWindow(), err?.message ?? String(err)); }
+        } catch (err) {
+          if (appQuitting && err?.code === 'OPEN_ABORTED') openQueue.unshift(p); // 여는 사이 끝내기가 시작됐다 → 줄에 되돌린다
+          else toastIn(recentWindow(), err?.message ?? String(err));
+        }
       }
     })().finally(() => {
       flushing = null;
@@ -3701,16 +3719,17 @@ async function start() {
   }
   // 세션(D4·D9·D11): 명령줄에 파일이 있으면 탐색기 시작 — 그 문서만 열고, 그 세션은 끝낼 때 지난 세션을 덮지 않는다.
   // 확인용 캡처는 세션을 적지도 복원하지도 않는다
-  const startFile = fileFromArgv(process.argv);
-  const explorerStart = !!startFile;
+  const startFiles = filesFromArgv(process.argv);
+  const explorerStart = startFiles.length > 0;
   const keeper = SMOKE ? null : createSessionKeeper({ settings, explorer: explorerStart });
-  if (keeper) Object.assign(sessionHooks, { finalize: () => keeper.finalize(), resume: (opts) => keeper.resume(opts), removeWindow: (id) => keeper.remove(id), asNormal: () => keeper.asNormal() });
+  if (keeper) Object.assign(sessionHooks, { finalize: () => keeper.finalize(), resume: (opts) => keeper.resume(opts), removeWindow: (id) => keeper.remove(id), asNormal: () => keeper.asNormal(), moved: (id, from, to) => keeper.moved(id, from, to) });
   // 탐색기 시작 세션의 홈 '지난 탭 다시 열기'를 이미 눌렀는가 (한 번만)
   let lastRestored = false;
-  queueOpen(startFile);
+  for (const p of startFiles) queueOpen(p);
 
   // 끝내기(메뉴·window-all-closed 등): 끝내기를 막고 창마다 차례로 묻는다. 다 닫히면 다시 app.quit() (그때는 막지 않는다)
   let quitBusy = false;
+  let installing = false; // 새 버전 설치로 끝낸다 (다시 시작하지 않는다)
   let updateTimer = null;
   const quitCanceled = () => { relaunchPending = null; cancelInstall(); cancelQuit(); };
   app.on('before-quit', (e) => {
@@ -3728,10 +3747,10 @@ async function start() {
         // 끝내기가 정해진 뒤에만: 취소할 수 있을 때 적으면 지난 탭들을 잃는다
         if (ok && (installPending || relaunchPending)) { sessionCall('asNormal'); sessionCall('finalize'); }
         // 새 버전 설치: 다 닫힌 뒤에만 설치 프로그램을 띄우고 끝낸다 (띄우는 동안 온 끝내기는 quitBusy가 막는다)
-        if (ok && installPending) return startInstaller().finally(() => { quitBusy = false; app.quit(); });
+        if (ok && installPending) { installing = true; return startInstaller().finally(() => { quitBusy = false; app.quit(); }); }
         quitBusy = false;
         if (!ok) { quitCanceled(); return undefined; }
-        if (relaunchPending) app.relaunch(relaunchPending);
+        if (relaunchPending) app.relaunch({ args: [...relaunchPending.args, ...openQueue.splice(0)] });
         app.quit();
         return undefined;
       },
@@ -3751,6 +3770,8 @@ async function start() {
   app.on('will-quit', () => {
     // 세션은 이미 확정했다 (끝내기 차례·마지막 창 닫기). 미뤄 둔 쓰기가 끝난 뒤에 돌지 않게 멈춘다
     keeper?.stop();
+    // 끝내는 동안 탐색기에서 연 문서가 줄에 남았으면 그 문서들로 다시 시작한다
+    if (openQueue.length && !installing && !SMOKE) app.relaunch({ args: [...argsWithoutFiles(), ...openQueue.splice(0)] });
     clearTimeout(updateTimer);
     clearInterval(updateTimer);
     for (const hub of allHubs()) stopWatch(hub);

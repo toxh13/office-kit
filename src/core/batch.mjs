@@ -108,10 +108,11 @@ export function verifyConversion(src, out) {
 /**
  * 한꺼번에 바꾸기. items: collectHwpFiles().items
  * opts: outDir(없으면 원본 옆), overwrite(같은 이름 .hwpx가 있으면 덮어쓰기), onProgress({ index, total, result }), isCancelled(),
+ *   onReplace(out): 있던 .hwpx를 바꾸기 바로 전 (앱이 버전으로 남긴다. 던지면 그 파일은 바꾸지 않는다),
  *   plan(planBatchOutputs 결과: 저장 경로를 미리 확인한 경우 그 경로를 그대로 쓴다)
  * → { results: [{ src, out, status, engine?, notes, pages?, tables?, error? }], summary: { ok, check, skipped, fail, total, cancelled } }
  */
-export async function convertHwpBatch(items, { outDir, overwrite = false, onProgress, signal, isCancelled = () => !!signal?.aborted, convert = convertDocument, plan } = {}) {
+export async function convertHwpBatch(items, { outDir, overwrite = false, onProgress, onReplace, signal, isCancelled = () => !!signal?.aborted, convert = convertDocument, plan } = {}) {
   const results = [];
   let cancelled = false;
   // 같은 이름이 겹치면 뒤에 오는 쪽에 (2), (3)을 붙여 앞의 결과나 이미 있는 다른 파일을 덮어쓰지 않는다
@@ -133,6 +134,7 @@ export async function convertHwpBatch(items, { outDir, overwrite = false, onProg
         const c = await convert(src, tmp, { signal });
         const v = verifyConversion(src, tmp);
         if (!v.reopen) throw new Error(v.notes[0]);
+        if (onReplace && existsSync(out)) onReplace(out);
         renameSync(tmp, out);
         r = { src, out, status: v.same ? 'ok' : 'check', engine: c?.engine ?? null, pages: v.pages, tables: v.tables, notes: v.notes };
       } catch (err) {

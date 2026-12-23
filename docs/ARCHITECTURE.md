@@ -419,7 +419,9 @@ docx·xlsx·pptx를 앱 안에서 고치는 창. 한글 편집 창과 같은 틀
   백업 → `atomicWrite` → `onSaved`. 고치기가 실패하면 원래 바이트를 저장하고 로그만 남긴다.
   디스크 내용이 편집 창이 아는 것과 다르면 첫 저장은 쓰지 않고 `{canceled, conflict}`와 `editor:external-change`를 보낸다 (다시 저장하면 덮어쓴다).
 - **자동 저장**: filex 앱이 스스로 부르는 `file.save{reason:'auto'}`는 원본에 쓰지 않고 `userData/office-drafts/<경로 sha1>.<ext>`에 복구 사본만 둔다.
-  사본은 저장하거나 '버리기'·'저장 안 함'을 고를 때만 지운다. Windows를 끝낼 때(`query-session-end`)도 `saveDrafts()`가 이 사본을 남긴다.
+  사본은 저장하거나 '버리기'·'저장 안 함'을 고를 때만 지운다. 문서를 열 때 이전 창이 남긴 사본이 문서보다 새로우면 `<경로 sha1>.<시각 ms>[-n].<ext>`로
+  옮겨 두고 '복구 / 버리기'를 띄운다. 이 이름의 파일은 답할 때까지 남는다: 자동 저장이 덮어쓰지 않고, 문서를 저장해도 띠가 남으며, 시각을 다시 견주지 않는다.
+  여러 개면 새 것부터 하나씩 묻고, 복구할 때 치던 내용도 사본으로 남긴다. 바꿔 연 문서를 새 파일로 저장하면 사본도 새 파일을 따라간다. Windows를 끝낼 때(`query-session-end`)도 `saveDrafts()`가 이 사본을 남긴다.
 - **보안**: 한글 편집 창과 같은 네트워크 차단(webRequest·죽은 프록시·`disable_non_proxied_udp`·맞춤법 사전 주소) + 편집기 HTML에 CSP `sandbox allow-scripts`
   (`'unsafe-eval'`은 ONLYOFFICE가 꼭 쓰므로 네트워크 없는 opaque origin 틀 안에 가둔다). host는 편집기 틀 안에 스크립트를 넣지 않는다. 매크로·플러그인 없음.
 - **이름**: 창 제목·메뉴·기능 이름에 'ONLYOFFICE'를 쓰지 않는다. 편집기 안 로고·'정보'·filex의 아래쪽 법적 고지 줄은 그대로 둔다.

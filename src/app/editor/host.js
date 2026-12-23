@@ -31,6 +31,8 @@ const state = {
   saved: null,
   poll: null, pollTimer: 0,
   bannerKind: null,
+  // 답하지 않은 복구 사본 { size, mtimeMs }, 복구·버리기를 하는 중
+  offer: null, answering: false,
 };
 
 const log = (message) => { try { api?.log(String(message)); } catch {} };
@@ -113,6 +115,8 @@ function showBanner(kind, text, actions = []) {
 function hideBanner() {
   state.bannerKind = null;
   $('banner').hidden = true;
+  // 답하지 않은 복구 사본은 다른 띠가 물러나면 다시 권한다 (저장해도 사라지지 않는다)
+  if (state.offer) offerDraft();
 }
 
 function toast(text, type = 'success') {
@@ -192,6 +196,7 @@ async function reloadFromDisk(message) {
     const doc = unwrap(await api.getDocument());
     setDocInfo(doc);
     await loadInto(doc);
+    state.offer = doc.notice ? null : doc.draft ?? null;
     showNotice(doc);
     toast(message, 'info');
     return true;
@@ -239,6 +244,7 @@ async function sameAsSaved() {
 function save({ ext } = {}) {
   if (!state.loaded || state.failed || !state.editor) return Promise.resolve(false);
   if (state.saving) return state.saving;
+  if (state.answering && state.reloading) return Promise.resolve(false); // 복구한 내용으로 바꿔 여는 중: 앞 내용을 저장하지 않게
   const as = !!ext;
   const format = as ? ext : state.format;
   closeMenu();
@@ -325,23 +331,51 @@ function showNotice(doc) {
   if (doc.notice) showBanner('notice', doc.notice, [{ label: '확인', onClick: hideBanner }]); else hideBanner();
 }
 
-/** 다시 열었을 때 복구 사본이 파일보다 새로우면 묻는다 */
-function offerDraft(draft) {
-  const when = new Date(draft.mtimeMs).toLocaleString(document.documentElement.lang || 'ko');
+/** 답하지 않은 복구 사본(state.offer)을 권한다. 복구나 버리기를 고를 때까지 남는다 */
+function offerDraft() {
+  const when = new Date(state.offer.mtimeMs).toLocaleString(document.documentElement.lang || 'ko');
   showBanner('draft', `저장하지 않고 닫힌 편집 내용이 있습니다 (${when} 자동 저장). 복구할까요?`, [
-    { label: '복구', primary: true, onClick: async () => {
-      try {
-        const d = unwrap(await api.readDraft());
-        await state.editor.loadFile(d.bytes, state.name, { skipUnsavedGuard: true, suppressDialogs: true });
-        state.saved = null;
-        state.lateEdits = true; // 복구한 내용은 아직 파일에 없다 → '저장 안 됨'
-        setDirty(true);
-        hideBanner();
-        toast('자동 저장된 내용을 복구했습니다. 저장하면 문서에 들어갑니다', 'info');
-      } catch (err) { showBanner('error', `복구하지 못했습니다: ${err.message}`, [{ label: '닫기', onClick: hideBanner }]); }
-    } },
-    { label: '버리기', onClick: async () => { try { await api.discardDraft(); } catch {} hideBanner(); } },
+    { label: '복구', primary: true, onClick: () => { void restoreDraft(); } },
+    { label: '버리기', onClick: () => { void discardDraft(); } },
   ]);
+}
+
+async function restoreDraft() {
+  if (state.answering || state.reloading) return;
+  state.answering = true;
+  let read = false;
+  try {
+    if (state.saving) await state.saving;
+    // 여기서 고친 내용도 사본으로 남긴다 → 복구한 뒤에 이어서 권한다
+    if (await refreshDirty() && !(await autosave())) throw new Error('지금 고친 내용을 사본으로 남기지 못했습니다. 잠시 뒤 다시 하거나 먼저 저장하세요.');
+    state.reloading = true; // 바꿔 여는 동안 저장·자동 저장·바뀜 확인을 쉰다
+    const d = unwrap(await api.readDraft());
+    read = true;
+    await state.editor.loadFile(d.bytes, state.name, { skipUnsavedGuard: true, suppressDialogs: true });
+    state.saved = null;
+    state.lateEdits = true; // 복구한 내용은 아직 파일에 없다 → '저장 안 됨'
+    setDirty(true);
+    state.offer = d.next ?? null;
+    hideBanner();
+    toast('자동 저장된 내용을 복구했습니다. 저장하면 문서에 들어갑니다', 'info');
+  } catch (err) {
+    if (read) { try { state.offer = unwrap(await api.keepDraft()).next ?? null; } catch {} }
+    showBanner('error', `복구하지 못했습니다: ${err.message}`, [{ label: '닫기', onClick: hideBanner }]);
+  } finally {
+    state.answering = false;
+    state.reloading = false;
+  }
+}
+
+async function discardDraft() {
+  if (state.answering) return;
+  state.answering = true;
+  try {
+    state.offer = unwrap(await api.discardDraft()).next ?? null;
+    hideBanner();
+  } catch (err) {
+    showBanner('error', `복구용 사본을 지우지 못했습니다: ${err.message}`, [{ label: '닫기', onClick: hideBanner }]);
+  } finally { state.answering = false; }
 }
 
 // ── 다른 이름으로 저장 메뉴 ─────────────────────────────
@@ -461,8 +495,8 @@ async function boot() {
   } catch {}
   startDirtyPoll();
   setInterval(() => { void autosave(); }, AUTOSAVE_MS);
-  showNotice(doc);
-  if (doc.draft && !doc.notice) offerDraft(doc.draft);
+  state.offer = doc.notice ? null : doc.draft ?? null;
+  showNotice(doc); // 알릴 것이 없으면 복구 사본을 권한다
   try { state.editor.element.focus(); } catch {}
 }
 

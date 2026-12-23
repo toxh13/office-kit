@@ -80,6 +80,8 @@ contextBridge.exposeInMainWorld('officeKitOffice', {
   readDraft: () => rpc.draft('read'),
   /** 복구용 사본 지우기 → { discarded: true } */
   discardDraft: () => rpc.draft('discard'),
+  /** 읽은 복구 사본을 열지 못함 → 다시 권한다 → { next? } */
+  keepDraft: () => rpc.draft('keep'),
   /**
    * 저장 (bytes는 원래 형식). reason 'user' = 문서 파일에, 'auto' = 복구용 사본에만
    * → user: { name, ext, size, mtimeMs, backup, warning? } / auto: { draft: true, size, mtimeMs }

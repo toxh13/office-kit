@@ -2,6 +2,8 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSettings, createBackups, createPreviewCache, createPreviewFiles, writeJsonAtomic, stamp, DEFAULT_SETTINGS, guessModelProvider } from '../src/app/store.mjs';
@@ -31,6 +33,39 @@ test('설정: 깨진 JSON이면 기본값', () => {
   const s = createSettings(dir);
   assert.equal(s.get('previewMode'), 'auto');
   assert.deepEqual(s.get('recent'), []);
+});
+
+test('설정: 시작할 때 파일이 잠겨 있으면 읽힐 때까지 쓰지 않는다 (최근 파일·고정·세션을 기본값으로 덮지 않게)', async () => {
+  const dir = tmp();
+  const file = join(dir, 'settings.json');
+  const crashed = { v: 1, finalized: false, explorer: false, windows: [{ tabs: [{ type: 'doc', path: 'a.pdf' }] }] };
+  const saved = JSON.stringify({ previewMode: 'exact', recent: [{ path: join(dir, 'a.hwp'), openedAt: 1, pinned: true }], tabSession: crashed, lastTabSession: { v: 1, old: true } });
+  mkdirSync(file); // 폴더라서 읽을 수 없다 (잠긴 파일 대신)
+  const s = createSettings(dir);
+  assert.equal(s.get('previewMode'), 'auto', '우선 기본값으로 뜬다');
+  assert.throws(() => s.set({ theme: 'dark' }), /설정 파일을 읽지 못해/);
+  assert.throws(() => s.addRecent(join(dir, 'b.hwp')));
+  assert.throws(() => s.officeSet('zoom', 1));
+  assert.equal(s.get('theme'), 'system', '못 쓴 것은 바뀐 것으로 치지 않는다');
+  rmSync(file, { recursive: true });
+  writeFileSync(file, saved);
+  // 풀린 뒤 첫 쓰기: 먼저 읽고 그 위에 쓴다
+  s.addRecent(join(dir, 'b.hwp'));
+  const now = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(now.recent.map((r) => [r.path, !!r.pinned]), [[join(dir, 'b.hwp'), false], [join(dir, 'a.hwp'), true]]);
+  assert.equal(now.previewMode, 'exact');
+  assert.deepEqual(now.lastTabSession, crashed, '강제 종료로 남은 세션도 지난 세션으로 남긴다');
+  rmSync(dir, { recursive: true, force: true });
+
+  // 잠깐 잠긴 것은 기다렸다가 읽는다 / 읽기만 해도 나중에 돌아온다
+  const dir2 = tmp();
+  const file2 = join(dir2, 'settings.json');
+  mkdirSync(file2);
+  const child = spawn(process.execPath, ['-e', `setTimeout(() => { const fs = require('fs'); fs.rmdirSync(process.argv[1]); fs.writeFileSync(process.argv[1], process.argv[2]); }, 700)`, file2, saved]);
+  await once(child, 'spawn');
+  assert.equal(createSettings(dir2).get('previewMode'), 'exact');
+  await once(child, 'exit');
+  rmSync(dir2, { recursive: true, force: true });
 });
 
 test('최근 파일: 중복 제거(대소문자 무시), 10개, 없는 파일 표시', () => {

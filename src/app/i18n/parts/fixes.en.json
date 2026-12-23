@@ -327,5 +327,10 @@
  "채우지 못한 자리가 있어요": "Some places could not be filled",
  "지금 문서까지 하고 닫아요…": "Closing after the current document…",
  "지금 파일까지 하고 닫아요…": "Closing after the current file…",
- "멈춰서 하지 않았습니다": "Stopped before it started"
+ "멈춰서 하지 않았습니다": "Stopped before it started",
+ "지금 고친 내용을 사본으로 남기지 못했습니다. 잠시 뒤 다시 하거나 먼저 저장하세요.": "Your current edits could not be kept as a copy. Try again in a moment, or save first.",
+ "이전 자동 저장 사본을 옮기지 못해 자동 저장하지 않았습니다.": "Autosave was skipped because the earlier autosaved copy could not be moved.",
+ "설정 파일을 읽지 못해 바꾸지 않았습니다. 잠시 뒤 다시 하세요.": "The settings file could not be read, so nothing was changed. Try again in a moment.",
+ "‘{0}’에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요": "‘{0}’ has unsaved changes. Save it in its editing tab first.",
+ "HWPX 일괄 변환 전": "Before batch HWPX conversion"
 }
