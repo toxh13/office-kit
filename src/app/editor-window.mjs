@@ -1109,7 +1109,7 @@ export function createEditorManager({
       const st = statOf(file);
       // 이 창의 지금 내용이 사본에 있다 → 복구했던 사본은 필요 없다 (복구가 잘 됐다는 뜻이기도 하다)
       entry.drafted = true;
-      removeDraftFile(entry.restored);
+      if (entry.restored !== file) removeDraftFile(entry.restored); // 옮기지 못한 사본을 복구했으면 같은 자리다
       entry.restored = null;
       log(`자동 저장 사본: ${basename(entry.path)} → ${file} (${buf.length}바이트)`);
       return { draft: true, size: buf.length, mtimeMs: st?.mtimeMs ?? null };
