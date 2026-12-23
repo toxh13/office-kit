@@ -628,7 +628,7 @@ describe('파일 엔진: 못 하는 것·지키는 것', () => {
     assert.equal(got.getWorksheet('데이터').getImages().length, 1);
     assert.equal(got.getWorksheet('데이터').getImages()[0].range.tl.nativeRow, 2, '그림도 한 행 내려감');
     const outSheet = await zipText(out, 'xl/worksheets/sheet1.xml');
-    assert.match(outSheet, /<hyperlink ref="A4" location="'숨김'!A1"\/>/);
+    assert.match(outSheet, /<hyperlink ref="A4" location="'숨김'!A1" display="나"\/>/);
     assert.doesNotMatch(outSheet, /<hyperlink[^>]*r:id/);
     assert.match(await zipText(out, 'xl/styles.xml'), /<fonts[^>]*><font><sz val="11"\/><color theme="1"\/><name val="맑은 고딕"\/>/);
     // 행을 넣지 않은 시트의 필터 조건은 그대로 (행을 넣으면 Excel처럼 범위만 옮긴다)
