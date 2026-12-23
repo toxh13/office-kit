@@ -431,6 +431,24 @@ async function forceRecalc(zip, path, { dropChain = false } = {}) {
   }
 }
 
+// 배열 수식·데이터 표의 결과가 놓인 칸 일부에만 쓴 값은 결과를 비울 때 사라진다 → 거절한다
+const spillAreas = (xml) => [...xml.matchAll(/<(?:\w+:)?f\s[^>]*>/g)].map((m) => spillOf(m[0])).filter((a) => a?.includes(':')).map(areaOf).filter(Boolean);
+const inArea = (a, r, c) => r >= a.r1 && r <= a.r2 && c >= a.c1 && c <= a.c2;
+function partOfArray(a) {
+  const ref = `${colName(a.c1)}${a.r1}:${colName(a.c2)}${a.r2}`;
+  return new Error(`배열 수식 ${ref}의 일부만 바꿀 수 없습니다 — 배열 전체를 함께 지우거나 먼저 clear로 지우세요`);
+}
+/** 그런 칸에 놓인 글들 → [[범위, 글]] */
+function spillTexts(xml, sst, areas) {
+  const items = [...sst.matchAll(/<(?:\w+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?si>)/g)].map((m) => m[1]);
+  const out = [];
+  eachCell(xml, ({ r, c, attrs, body }) => {
+    const a = /<(?:\w+:)?f\b/.test(body) ? null : areas.find((x) => inArea(x, r, c));
+    if (a) out.push([a, /\st="s"/.test(attrs) ? items[Number(/<(?:\w+:)?v>(\d+)</.exec(body)?.[1])] : body]);
+  });
+  return out;
+}
+
 /** 셀 값이 바뀌면 수식 칸에 저장된 옛 결과는 틀린 값이 된다 → 비운다 (Excel이 열 때 다시 계산) */
 async function dropResults(zip, path) {
   for (const s of await xlsxSheets(zip, path)) {
@@ -521,6 +539,7 @@ async function replaceInXlsx(path, pairs, output) {
   let changed = false;
   const add = (r) => { r.counts.forEach((n, i) => { counts[i] += n; }); changed ||= r.changed; };
   const sst = 'xl/sharedStrings.xml';
+  let texts = ''; let now = '';
   if (zip.file(sst)) {
     const xml = await zip.file(sst).async('string');
     const p = prefixOf(xml, 'sst');
@@ -528,6 +547,7 @@ async function replaceInXlsx(path, pairs, output) {
     const r = replaceInXml(xml, { block: `${p}si`, text: `${p}t`, skip: `${p}rPh`, preserve: true }, pairs, (n) => refs.get(n) ?? 0);
     add(r);
     if (r.changed) zip.file(sst, r.xml);
+    texts = xml; now = r.xml;
   }
   // 셀 안에 직접 든 글자 (inlineStr)
   sheets.forEach((s, i) => {
@@ -535,6 +555,10 @@ async function replaceInXlsx(path, pairs, output) {
     const r = replaceInXml(xmls[i], { block: `${p}is`, text: `${p}t`, skip: `${p}rPh`, preserve: true }, pairs);
     add(r);
     if (r.changed) zip.file(s.part, r.xml);
+    const areas = spillAreas(xmls[i]);
+    if (!areas.length) return;
+    const after = spillTexts(r.xml, now, areas);
+    spillTexts(xmls[i], texts, areas).forEach(([a, t], k) => { if (after[k][1] !== t) throw partOfArray(a); });
   });
   if (counts.some(Boolean)) { await syncTables(zip, path); await dropResults(zip, path); await forceRecalc(zip, path); }
   await saveChanged(zip, path, output, changed);
@@ -725,6 +749,9 @@ export async function setXlsxCells(path, cells, { sheet, output = path } = {}) {
     else if (typeof raw === 'string' && raw.startsWith('=')) value = `=${fileFormula(checkFormula(raw, addr, { cell: true }).slice(1))}`;
     list.push({ addr, value, literal });
   }
+  const at = list.map(({ addr }) => parseAddr(addr));
+  const cut = spillAreas(xml).find((a) => at.some((x) => inArea(a, x.row, x.col)) && !at.some((x) => x.row === a.r1 && x.col === a.c1));
+  if (cut) throw partOfArray(cut);
   xml = setCellsInSheet(xml, list);
   zip.file(ws.part, xml);
   await syncTables(zip, path);

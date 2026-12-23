@@ -89,3 +89,27 @@ test('참·거짓을 글로 적은 칸(<v>false</v>)을 거꾸로 읽지 않는�
   assert.deepEqual((await readRoster(src)).rows[0].values, ['FALSE', 'TRUE']);
   const out = await edit(src, { op: 'format', range: 'A1', bold: true }); assert.deepEqual((await readRoster(out)).rows[0].values, ['FALSE', 'TRUE']);
 });
+
+test('배열 수식이 놓인 칸 하나에 쓴 값은 말없이 사라지지 않는다: 거절한다', async () => {
+  const PART = /배열 수식 C2:C3의 일부만 바꿀 수 없습니다/;
+  const book = (f, c3 = num('C3', 10)) => makeXlsx(at('xlsx'), [{ name: 'S', data: row(1, str('A1', '이름'), num('B1', 1), str('C1', '금액')) + row(2, str('A2', '{{누구}}'), num('B2', 1), `<c r="C2"${/ cm/.test(f) ? ' cm="1"' : ''}>${f.replace(' cm', '')}<v>5</v></c>`) + row(3, str('A3', '나'), num('B3', 2), c3) }], EXCEL);
+  const ARRAY = '<f t="array" ref="C2:C3">B2:B3*5</f>';
+  const src = await book(ARRAY); const xml = (out) => zipPart(out, 'xl/worksheets/sheet1.xml');
+  for (const op of [{ op: 'set_cells', cells: { C3: 999 } }, { op: 'set_range', range: 'B3', values: [[1, 2]] }, { op: 'clear', range: 'C3:D9' }, { op: 'set_cells', cells: { C3: '=1+1' } }]) await assert.rejects(edit(src, op), PART, op.op);
+  for (const f of [ARRAY, '<f t="array" ref="C2:C3" cm>B2:B3*5</f>', '<f t="dataTable" ref="C2:C3" dt2D="0" dtr="0" r1="B1"/>']) {
+    const from = await book(f); const out = at('xlsx');
+    await assert.rejects(setCells(from, { A3: '다', C3: 999 }, { output: out, engine: 'file' }), PART, f);
+    await setCells(from, { D3: 1, C4: 2 }, { output: out, engine: 'file' });
+  }
+  // 전체나 첫 칸을 쓰거나 지우는 것, 서식만 지우는 것은 그대로 된다
+  for (const [op, c3] of [[{ op: 'set_cells', cells: { C2: 1, C3: 999 } }, '999'], [{ op: 'set_range', range: 'C2', values: [[1], [999]] }, '999'], [{ op: 'clear', range: 'C2:C3' }, ''], [{ op: 'set_cells', cells: { C2: 1 } }, '10'], [[{ op: 'clear', range: 'C2' }, { op: 'set_cells', cells: { C3: 999 } }], '999']]) {
+    const out = await edit(src, op); assert.equal((await readRoster(out)).rows.find((r) => r.line === 3).values[2], c3, JSON.stringify(op)); assert.doesNotMatch(await xml(out), /t="array"/);
+  }
+  assert.match(await xml(await edit(src, { op: 'clear', range: 'C3', what: 'formats' })), /t="array"/);
+  // 바꾸기·칸 채우기
+  for (const c3 of [str('C3', '{{누구}}'), '<c r="C3" t="s"><v>0</v></c>']) {
+    const from = await makeXlsx(at('xlsx'), [{ name: 'S', data: row(1, str('A1', '이름')) + row(2, str('A2', '{{이름}}'), `<c r="C2">${ARRAY}<v>5</v></c>`) + row(3, num('B3', 1), c3) }], { ...EXCEL, parts: { 'xl/sharedStrings.xml': '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{{누구}}</t></si></sst>' } });
+    for (const run of [(output) => replaceText(from, [['{{누구}}', '홍']], { output, engine: 'file' }), (output) => fillFields(from, { 누구: '홍' }, { output, engine: 'file' })]) await assert.rejects(run(at('xlsx')), PART);
+    assert.equal((await replaceText(from, [['{{이름}}', '홍']], { output: at('xlsx'), engine: 'file' })).count, 1);
+  }
+});

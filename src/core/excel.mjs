@@ -1929,6 +1929,17 @@ function checkArrays(ws, axis, at, count, del) {
   }
 }
 
+/** 배열 수식이 놓인 칸 일부에 쓴 값은 결과를 비울 때 사라진다 → 쓰기 전에 거절한다. 첫 칸이 들어 있으면 수식째 바뀌므로 된다 */
+function checkArrayWrite(st, ws, areas) {
+  const arrayOf = (cell) => (cell.type === VT.Formula && cell.value?.shareType === 'array' ? parseArea(cell.value.ref ?? '') : null);
+  st.arrays ??= st.wb.worksheets.some((w) => allCells(w).some(arrayOf));
+  if (!st.arrays) return;
+  for (const ref of allCells(ws).map(arrayOf)) {
+    if (!ref || !areas.some((a) => intersects(a, ref)) || areas.some((a) => contains(a, { ...ref, r2: ref.r1, c2: ref.c1 }))) continue;
+    fail(`배열 수식 ${areaText(ref)}의 일부만 바꿀 수 없습니다 — 배열 전체를 함께 지우거나 먼저 clear로 지우세요`);
+  }
+}
+
 /** 행·열 넣기·지우기 → 빈 데이터 행을 남긴 표 이름들 */
 function spliceSheet(st, ws, axis, at, count, del) {
   checkArrays(ws, axis, at, count, del);
@@ -2175,6 +2186,7 @@ function fileOp(st, op) {
     }
     case 'set_cells': {
       const ws = sheetOf(st, op.sheet);
+      checkArrayWrite(st, ws, Object.keys(op.cells).map(parseArea));
       for (const [a, v] of Object.entries(op.cells)) {
         const p = parseCell(a);
         checkWritable(ws, { c1: p.col, r1: p.row });
@@ -2189,6 +2201,7 @@ function fileOp(st, op) {
       const s = parseCell(op.range);
       op.values.forEach((row, i) => row.forEach((v, j) => checkWritable(ws, { c1: s.col + j, r1: s.row + i })));
       const nc = Math.max(1, ...op.values.map((r) => r.length));
+      checkArrayWrite(st, ws, [{ r1: s.row, c1: s.col, r2: s.row + op.values.length - 1, c2: s.col + nc - 1 }]);
       op.values.forEach((row, i) => {
         for (let j = 0; j < nc; j++) putValue(st, ws.getCell(s.row + i, s.col + j), j < row.length ? row[j] : null);
       });
@@ -2201,6 +2214,7 @@ function fileOp(st, op) {
       for (const mg of mergesOf(ws)) {
         if (intersects(a, mg) && !contains(a, mg)) fail(`병합된 영역 ${areaText(mg)}의 일부만 지울 수 없습니다 — 범위에 병합 영역 전체를 넣으세요`);
       }
+      if (op.what !== 'formats') checkArrayWrite(st, ws, [a]);
       if (op.what !== 'contents') {
         // 범위 안의 병합은 풀고(Excel과 같음), 범위 안에만 있는 조건부 서식은 지운다
         for (const mg of mergesOf(ws)) if (contains(a, mg)) ws.unMergeCells(areaText(mg));
