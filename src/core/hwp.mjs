@@ -195,7 +195,7 @@ export function imageInfo(buf) {
 }
 
 export class Hwp {
-  // _kept: 고치지 않고 남긴 것 [{ what: 찾을 글이나 칸 이름, why }]
+  // _kept: 마지막 바꾸기·채우기에서 고치지 않고 남긴 것 [{ what: 찾을 글이나 칸 이름, why }]
   constructor(doc) { this.doc = doc; this._kept = []; }
 
   /** 빈 문서 만들기 */
@@ -341,9 +341,10 @@ export class Hwp {
    */
   guarded(fn) {
     if (this._plan) return fn();
-    const skip = new Set(); const { dirty } = this; const kept = this._kept.length;
+    const skip = new Set(); const { dirty } = this;
     let whole = null; // .hwp: 이번에는 바꾸기를 엔진의 replaceAll로, 여기 든 문단의 누름틀은 setFieldValue로
     for (let turn = 0; ; turn++) {
+      this._kept = [];
       const id = this.doc.saveSnapshot();
       this._plan = { skip: whole ? new Set() : skip, edited: new Set(), whole };
       let ok = false; let bad;
@@ -354,7 +355,7 @@ export class Hwp {
         if (ok) return out;
       } catch (e) { if (!whole) throw e; } finally {
         this._plan = null;
-        if (!ok) { this.doc.restoreSnapshot(id); this.dirty = dirty; this._kept.length = kept; }
+        if (!ok) { this.doc.restoreSnapshot(id); this.dirty = dirty; }
         try { this.doc.discardSnapshot(id); } catch {}
       }
       if (whole) { whole = null; continue; }

@@ -119,6 +119,7 @@ for (const ext of ['hwp', 'hwpx']) {
       const said = await applyHwpOp(h, { op: 'fill', values: { A: '김', B: '010', C: '영업', 없음: 'x' } });
       assert.match(said, /못 찾음: 없음/);
       if (ext === 'hwpx') { assert.equal(opened, 1); assert.match(said, /채우기: A, B, C /); } else assert.match(said, /채우기: C .*A \(채우면 같은 문단의 그림·표·각주가 밀려남\), B \(/);
+      assert.doesNotMatch(await applyHwpOp(h, { op: 'fill', values: { C: '총무' } }), /밀려남/); // 앞 작업에서 남긴 것을 또 알리지 않는다
     } finally { h.close(); }
   });
 }
@@ -151,6 +152,13 @@ test('무작위 문서: 값은 누름틀 안 제자리에 있거나, 그대로 �
     if (!r.skipped) seen[r.refused.length ? 'refused' : 'done']++;
   }
   assert.ok(seen.done > 50 && seen.refused > 5, JSON.stringify(seen));
+});
+
+test('한 문단에 바꿀 곳이 2,000개이고 각주나 누름틀이 있어도 금방 끝난다', { timeout: 20000 }, async () => {
+  for (const more of [note('footNote', '주'), field('A', t('값'))]) {
+    const src = await make('hwpx', [t('홍 길동 '.repeat(2000)) + more]); const h = Hwp.open(src);
+    try { assert.equal(h.replace('홍 길동', '김 철수'), 2000); assert.equal(h.text().split('김 철수').length, 2001); } finally { h.close(); }
+  }
 });
 
 test('저장 직전에도 다시 열어 본다: 고친 뒤 누름틀 자리가 어긋나는 문서는 쓰지 않는다', async () => {
