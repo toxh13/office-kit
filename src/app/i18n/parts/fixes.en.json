@@ -173,5 +173,6 @@
  "지금은 건너뛸 수 없어요": "Can't skip right now",
  "최신 버전을 쓰고 있어요 ({0})": "You have the latest version ({0})",
  "하루 한 번 GitHub에서 새 버전이 나왔는지 확인해 홈 위에 알려요. 문서나 사용 정보는 보내지 않고, 저절로 설치하지 않아요.": "Checks GitHub once a day and tells you at the top of Home when a new version is out. It sends no documents or usage data and never installs by itself.",
- "Office Kit를 닫고 설치해요. Claude·Codex에 연결해 둔 문서 도구도 잠깐 끊겨요.\n끊긴 도구는 그 프로그램을 다시 시작하면 이어져요. 설치가 끝나면 새 버전이 켜지고 지금 탭이 돌아와요.": "Office Kit will close to install the update. Document tools connected to Claude or Codex will also disconnect for a moment.\nRestart those programs to reconnect the tools. When the installation finishes, the new version opens with your current tabs."
+ "Office Kit를 닫고 설치해요. Claude·Codex에 연결해 둔 문서 도구도 잠깐 끊겨요.\n끊긴 도구는 그 프로그램을 다시 시작하면 이어져요. 설치가 끝나면 새 버전이 켜지고 지금 탭이 돌아와요.": "Office Kit will close to install the update. Document tools connected to Claude or Codex will also disconnect for a moment.\nRestart those programs to reconnect the tools. When the installation finishes, the new version opens with your current tabs.",
+ "‘{0}’ 저장이 도중에 끊겨 파일이 온전하지 않을 수 있어요. 새 내용은 ‘{1}’에 남겨 두었어요.": "Saving ‘{0}’ was interrupted, so the file may be damaged. The new content is kept in ‘{1}’."
 }

@@ -16,6 +16,7 @@ import { inflateRawSync } from 'node:zlib';
 import { allows, channelSpec } from './ipc-channels.mjs';
 import { editorAvailable, editorDirs, officeEditorAvailable, startEditorServer } from './editor-server.mjs';
 import { tabCommandOf } from './tabs.mjs';
+import { damagedError, stampOf } from '../core/atomic.mjs';
 import { isTrackedHwpx, TRACKED_MESSAGE, TRACKED_OPEN } from '../core/hwpxsection.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -246,6 +247,7 @@ function statOf(p) {
 /** 파일 오류 → 한국어 */
 function saveError(err, name) {
   const code = err?.code ?? '';
+  if (code === 'DAMAGED') return fail(err.message, code);
   if (['EBUSY', 'EPERM', 'EACCES'].includes(code)) {
     return fail(`‘${name}’ 파일을 다른 프로그램이 쓰고 있거나 쓸 권한이 없어 저장하지 못했습니다. 그 프로그램을 닫고 다시 저장하거나, 다른 이름으로 저장하세요.`, 'LOCKED');
   }
@@ -263,7 +265,7 @@ function saveError(err, name) {
  * - 있는 파일: 내용만 덮어 복사 → 파일의 보안 설정(ACL)·하드 링크·추가 스트림이 그대로 남는다
  *   (이름 바꾸기는 폴더의 기본 권한을 물려받아 '나만 읽기' 같은 설정이 풀린다). 복사가 끝내 안 되면 이름 바꾸기로
  */
-export async function atomicWrite(path, bytes, { retries = 8 } = {}) {
+export async function atomicWrite(path, bytes, { retries = 8, copy = copyFileSync, rename = renameSync } = {}) {
   // 긴 이름에 덧붙이면 255자를 넘을 수 있어 문서 이름은 앞부분만 쓴다
   const tmp = join(dirname(path), `.${[...basename(path)].slice(0, 60).join('')}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
   const fd = openSync(tmp, 'wx');
@@ -277,24 +279,30 @@ export async function atomicWrite(path, bytes, { retries = 8 } = {}) {
   }
   closeSync(fd);
   const busy = (err) => ['EBUSY', 'EPERM', 'EACCES'].includes(err?.code);
+  let keep = false;
   try {
     if (existsSync(path)) {
+      const before = stampOf(path);
       for (let i = 0; ; i++) {
-        try { copyFileSync(tmp, path); return; } catch (err) {
+        try { copy(tmp, path); return; } catch (err) {
           if (busy(err) && i < retries) { await sleep(60 * (i + 1)); continue; }
           // 숨김 속성 등으로 덮어 복사가 안 되거나 도중에 끊겼으면 이름 바꾸기로 (그래도 안 되면 처음 오류)
-          try { renameSync(tmp, path); return; } catch { throw err; }
+          try { rename(tmp, path); return; } catch {
+            const damaged = damagedError(path, before, tmp, err);
+            keep = Boolean(damaged);
+            throw damaged ?? err;
+          }
         }
       }
     }
     for (let i = 0; ; i++) {
-      try { renameSync(tmp, path); return; } catch (err) {
+      try { rename(tmp, path); return; } catch (err) {
         if (!busy(err) || i >= retries) throw err;
         await sleep(60 * (i + 1));
       }
     }
   } finally {
-    rmSync(tmp, { force: true });
+    if (!keep) rmSync(tmp, { force: true });
   }
 }
 
