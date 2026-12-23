@@ -53,7 +53,7 @@ npm run icon       # build/icon.ico · icon.png 다시 그리기
 | `scripts/office-editor/`, `patches/office-editor/` | Office 편집기 묶음의 고정 값·덜어 내기 규칙, filex 패치 (AGPL) |
 | `src/mcp/tools/` | 형식별 MCP 도구 (`hwp`·`word`·`ppt`·`excel`) |
 | `scripts/com/` | 설치된 프로그램을 COM으로 조작 (`office.ps1` + 형식별 `word-ops.ps1`·`ppt-ops.ps1`·`excel-ops.ps1`) |
-| `build/` | 아이콘, NSIS 추가 설정(`installer.nsh`) |
+| `build/` | 아이콘, NSIS 추가 설정(`installer.nsh`), 설치 전에 도는 Office Kit를 찾아 끝내는 매크로(`running.nsh`) |
 | `site/` | 안내 사이트 (GitHub Pages) |
 
 구조와 모듈 약속: [`ARCHITECTURE.md`](ARCHITECTURE.md)

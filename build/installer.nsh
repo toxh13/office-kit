@@ -135,6 +135,16 @@
   !insertmacro ${MACRO} pdf
 !macroend
 
+; 설치·제거 전에 도는 Office Kit를 끝낸다. 찾는 방법만 running.nsh의 것으로 바꾸고 나머지는 electron-builder 그대로다.
+; 이 매크로를 만들면 electron-builder가 아래 둘을 넣지 않으므로 여기서 넣는다
+!include "getProcessInfo.nsh"
+Var pid
+!macro customCheckAppRunning
+  !include "${BUILD_RESOURCES_DIR}\running.nsh"
+  !insertmacro IS_POWERSHELL_AVAILABLE
+  !insertmacro _CHECK_APP_RUNNING
+!macroend
+
 !macro customInstall
   !insertmacro OfficeKitForEachExt OfficeKitAddVerb
   !insertmacro OfficeKitRegisterApp
