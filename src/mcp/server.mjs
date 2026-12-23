@@ -422,6 +422,7 @@ export function createServer() {
       `채움 ${r.filled.length}개: ${r.filled.join(', ') || '없음'}`,
       r.missing.length ? `못 찾음 ${r.missing.length}개: ${r.missing.join(', ')} (office_fields로 이름 확인)` : null,
       r.unreached ? `주의: ${unreachedNote(r.unreached)}` : null,
+      r.note ? `참고: ${r.note}` : null,
       `저장: ${r.output}`,
     ].filter(Boolean).join('\n'));
   }));
@@ -441,7 +442,7 @@ export function createServer() {
   }, tool(async ({ path, replacements, output, overwrite = false, engine = 'auto' }) => {
     const full = mustExist(path);
     const r = await replaceText(full, replacements, { output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
-    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}${r.unreached ? `\n주의: ${unreachedNote(r.unreached)}` : ''}\n${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
+    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}${r.unreached ? `\n주의: ${unreachedNote(r.unreached)}` : ''}${r.note ? `\n참고: ${r.note}` : ''}\n${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
   }));
 
   server.registerTool('office_set_cells', {

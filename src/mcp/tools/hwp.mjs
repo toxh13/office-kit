@@ -470,8 +470,10 @@ export function register(server, ctx) {
             throw new Error(`${i + 1}번째 작업(${op.op}) 실패: ${koreanError(e)} — 저장하지 않았습니다`);
           }
         }
+        const note = h.lossNote(out);
         const how = h.saveChanges(full, out);
         saved = true;
+        if (note) done.push(`참고: ${note}`);
         done.push(how === 'same' ? `바뀐 것이 없어 저장하지 않았습니다: ${out}` : `저장: ${out} (${h.pageCount}쪽)${how === 'copied' ? ' — 바뀐 것이 없어 원본을 그대로 복사' : ''}`);
       } finally { h.close(); }
     } finally {

@@ -23,6 +23,16 @@ function restoreZone(path, zone) {
   } catch { /* 표시를 다시 쓰지 못해도 저장은 끝났다 */ }
 }
 
+/** 두 경로가 같은 파일인지: 대소문자 차이, 폴더·파일 링크(하드 링크 포함)로 이름만 다른 것도 */
+export function sameFile(a, b) {
+  const [x, y] = [resolve(a), resolve(b)];
+  if (process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y) return true;
+  try {
+    const [s, t] = [statSync(x, { bigint: true }), statSync(y, { bigint: true })];
+    return s.ino !== 0n && s.ino === t.ino && s.dev === t.dev;
+  } catch { return false; } // 아직 없는 파일
+}
+
 /** 다른 이름으로 저장한 파일에도 원본의 '웹에서 받은 파일' 표시를 잇는다 (이미 표시가 있으면 그대로) */
 export function carryZone(from, to) {
   if (resolve(from).toLowerCase() === resolve(to).toLowerCase() || readZone(to)) return;
