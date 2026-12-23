@@ -54,6 +54,13 @@ const TABLE = {
   'settings:get': { call: 'invoke', kinds: HOME },
   'settings:set': { call: 'invoke', kinds: HOME },
 
+  // ── 주 창: 새 버전 알림 (홈 위의 띠 · 설정의 '지금 확인') ──
+  'update:check': { call: 'invoke', kinds: HOME },
+  'update:download': { call: 'invoke', kinds: HOME },
+  'update:cancel': { call: 'invoke', kinds: HOME },
+  'update:install': { call: 'invoke', kinds: HOME },
+  'update:skip': { call: 'invoke', kinds: HOME },
+
   // ── 주 창: AI 대화 ──
   'ai:providers': { call: 'invoke', kinds: HUB },
   'ai:send': { call: 'invoke', kinds: PANEL },
@@ -97,6 +104,8 @@ const TABLE = {
   'menu': { call: 'send', kinds: HOME },
   'toast': { call: 'send', kinds: HOME },
   'batch:progress': { call: 'send', kinds: HOME },
+  // 새 버전 { phase, version, current, notes, percent } | null (홈 탭에만)
+  'update:state': { call: 'send', kinds: HOME },
   // AI 패널: 그 탭 창의 AI 대상 { doc: { path, name, dir, ext, kind, editor, hasSession, aiBusy } | null }
   'ai:target': { call: 'send', kinds: PANEL },
 

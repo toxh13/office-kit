@@ -16,7 +16,7 @@ const OUT = join(ROOT, 'src', 'app', 'i18n', 'strings.json');
 export const SOURCES = [
   'src/app/renderer/index.html', 'src/app/renderer/core.js', 'src/app/renderer/doc-actions.js', 'src/app/renderer/home.js', 'src/app/renderer/panel.js',
   'src/app/renderer/target-chips.js', 'src/app/renderer/tabstrip.html', 'src/app/renderer/tabstrip.js',
-  'src/app/main.mjs', 'src/app/editor-window.mjs', 'src/app/store.mjs',
+  'src/app/main.mjs', 'src/app/updater.mjs', 'src/app/editor-window.mjs', 'src/app/store.mjs',
   'src/app/editor/host.html', 'src/app/editor/host.js',
   'src/app/office-editor/host.html', 'src/app/office-editor/host.js',
   'src/setup/fileassoc.mjs', 'src/setup/integrations.mjs', 'src/setup/hancom.mjs',

@@ -1,5 +1,6 @@
 // main.mjs — Office Kit 창, 단일 인스턴스, IPC, 원본 백업, 파일 감시, AI 대화 중계.
 import { app, BaseWindow, BrowserWindow, Menu, WebContentsView, dialog as electronDialog, ipcMain, nativeTheme, screen, session, shell } from 'electron';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,7 @@ import { createBackups, createPreviewCache, createPreviewFiles, createSettings, 
 import { createSessionKeeper, promoteCrashed, restorePlan } from './tab-session.mjs';
 import { createTabWindow, PANEL_MAX, PANEL_MIN, reloadBudget, TABSTRIP_H } from './tab-window.mjs';
 import { createTabList, docKey, formatOfTab, tabCommandOf } from './tabs.mjs';
+import { createUpdater, runInstaller } from './updater.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(here, '../..');
@@ -42,10 +44,14 @@ if (process.env.OFFICEKIT_USER_DATA) app.setPath('userData', resolve(process.env
 if (SMOKE) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 // 이 PC 밖 이름은 풀지 않는다 (ready 전에): 편집기 틀의 스크립트가 <link rel=dns-prefetch>로 문서 내용을 DNS 이름에 실어
 // 내보내지 못하게. 세션 요청 막기·죽은 프록시·CSP는 DNS를 막지 못한다 (보안 검증: 시스템 DNS로 실제 조회가 나감).
-// 앱은 인터넷에 Chromium 네트워크를 쓰지 않는다 (AI·MCP는 자식 프로세스, 주 창 CSP connect-src 'none', 링크는 기본 브라우저로).
+// 앱은 인터넷에 Chromium 네트워크를 쓰지 않는다 (AI·MCP는 자식 프로세스, 새 버전 확인은 Node의 fetch, 주 창 CSP connect-src 'none', 링크는 기본 브라우저로).
 // 편집기 서버 주소(127.0.0.1~3)는 빼야 한다 — 빼지 않으면 편집 창이 뜨지 않는다
 // 세션 연결(Task 11)이 채울 자리: 마지막 탭 창 닫기·끝내기 전 확정, 끝내기 취소 뒤 다시 이어 적기, 탭 창 하나 빼기
 export const sessionHooks = { finalize() {}, resume() {}, removeWindow(_id) {}, asNormal() {} };
+// 새 버전 알림이 쓰는 바깥 것 (시험에서 바꿔 끼운다): 인터넷·설치 프로그램 띄우기·시계, 첫 확인까지와 그 뒤 살펴보는 간격
+export const updateDeps = {
+  fetch: (...args) => globalThis.fetch(...args), spawn, now: () => Date.now(), firstCheckMs: 10_000, everyMs: 60 * 60 * 1000,
+};
 export const HOST_RESOLVER_RULES = 'MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE 127.0.0.2, EXCLUDE 127.0.0.3';
 app.commandLine.appendSwitch('host-resolver-rules', HOST_RESOLVER_RULES);
 
@@ -2382,7 +2388,10 @@ async function start() {
   // ── 설정 ─────────────────────────────────────────────
 
   const PUBLIC_KEYS = ['provider', 'models', 'previewMode', 'openAction', 'theme', 'lang', 'chatWidth', 'chatCollapsed', 'tabGroups'];
-  const publicSettings = () => Object.fromEntries(PUBLIC_KEYS.map((k) => [k, k === 'models' ? { ...settings.get(k) } : settings.get(k)]));
+  const publicSettings = () => ({
+    ...Object.fromEntries(PUBLIC_KEYS.map((k) => [k, k === 'models' ? { ...settings.get(k) } : settings.get(k)])),
+    update: { auto: settings.get('update').auto },
+  });
   const PROVIDER_ID = /^[a-z0-9_-]{1,32}$/i;
 
   function setSettings(patch) {
@@ -2424,6 +2433,9 @@ async function start() {
       } else if (k === 'tabGroups') {
         if (typeof v !== 'boolean') throw fail('잘못된 탭 묶기 설정입니다');
         clean.tabGroups = v;
+      } else if (k === 'update') {
+        if (typeof v?.auto !== 'boolean') throw fail('잘못된 새 버전 알림 설정입니다');
+        clean.update = { ...settings.get('update'), auto: v.auto };
       } else throw fail(`알 수 없는 설정: ${k}`);
     }
     settings.set(clean);
@@ -2435,6 +2447,138 @@ async function start() {
       }
     }
     return publicSettings();
+  }
+
+  // ── 새 버전 알림 (updater.mjs) ────────────────────────
+  // 확인은 저절로 하루 한 번(설정에서 끔)과 '지금 확인', 받기·설치는 사용자가 누를 때만. 개발 실행·확인용 캡처에서는 하지 않는다
+
+  const updater = createUpdater({
+    version: app.getVersion(), dir: join(userData, 'updates'), fetch: (...args) => updateDeps.fetch(...args), now: () => updateDeps.now(),
+  });
+  // phase: null(없음) | 'available'(찾음) | 'downloading' | 'ready'(받아 둠) | 'installing'(설치하려고 끝내는 중)
+  const upd = { phase: null, release: null, file: null, percent: 0, abort: null, checking: null, asking: false };
+  // 끝내기가 다 끝나면 띄울 설치 파일 { release, file }. 끝내기를 취소하면 비운다
+  let installPending = null;
+  const canUpdate = () => app.isPackaged && !SMOKE;
+  const updateBusy = () => ['downloading', 'ready', 'installing'].includes(upd.phase);
+  const updateState = () => (upd.phase
+    ? { phase: upd.phase, version: upd.release.version, current: app.getVersion(), notes: upd.release.notes, percent: upd.percent } : null);
+  /** 상태를 바꾸고 모든 탭 창의 홈에 알린다 (홈 위의 띠) */
+  function setUpdate(patch) {
+    Object.assign(upd, patch);
+    for (const tw of tabWindows.values()) sendTo(tw.home?.webContents, 'update:state', updateState());
+  }
+
+  /** 릴리스 확인 (저절로·지금 확인이 겹치면 한 번만). 실패해도 확인한 때를 적어 하루 한 번을 지킨다 */
+  function checkRelease() {
+    return (upd.checking ??= (async () => {
+      try { settings.set({ update: { ...settings.get('update'), lastCheck: updateDeps.now() } }); } catch (err) { console.error('[update] 확인한 때 적기 실패:', err?.message ?? err); }
+      return updater.check();
+    })().finally(() => { upd.checking = null; }));
+  }
+
+  /** 저절로 확인: 실패는 조용히, 건너뛴 버전은 알리지 않는다 */
+  async function autoCheckUpdate() {
+    if (!canUpdate() || updateBusy() || !updater.due(settings.get('update'))) return;
+    try {
+      const r = await checkRelease();
+      if (r && r.version !== settings.get('update').skip && !updateBusy()) setUpdate({ phase: 'available', release: r });
+    } catch (err) { console.warn('[update] 확인 실패:', err?.detail ?? err?.message ?? err); }
+  }
+
+  /** '지금 확인' → { status: 'available' | 'latest' | 'dev', version?, current } (건너뛴 버전도 보인다) */
+  async function checkUpdateNow() {
+    const current = app.getVersion();
+    if (!canUpdate()) return { status: 'dev', current };
+    if (!updateBusy()) {
+      const r = await checkRelease();
+      if (!updateBusy()) setUpdate(r ? { phase: 'available', release: r } : { phase: null, release: null });
+    }
+    return upd.phase ? { status: 'available', version: upd.release.version, current } : { status: 'latest', current };
+  }
+
+  async function downloadUpdate() {
+    if (upd.phase === 'ready') return { version: upd.release.version };
+    if (upd.phase === 'downloading') throw fail('이미 내려받는 중이에요');
+    if (upd.phase !== 'available') throw fail('받을 새 버전이 없어요');
+    const { release } = upd;
+    const abort = new AbortController();
+    setUpdate({ phase: 'downloading', percent: 0, abort });
+    try {
+      const file = await updater.download(release, {
+        signal: abort.signal,
+        onProgress: ({ received, total }) => {
+          const percent = Math.floor((received / total) * 100);
+          if (percent !== upd.percent) setUpdate({ percent });
+        },
+      });
+      setUpdate({ phase: 'ready', file, percent: 100, abort: null });
+      return { version: release.version };
+    } catch (err) {
+      setUpdate({ phase: 'available', percent: 0, abort: null });
+      if (err?.code === 'CANCELED') return { canceled: true };
+      throw err;
+    }
+  }
+
+  /** 설치: 묻고 → 파일을 다시 확인하고 → 평소처럼 끝낸다. 설치 프로그램은 끝내기가 다 끝난 뒤에 띄운다 (startInstaller) */
+  async function installUpdate(hub) {
+    if (upd.phase !== 'ready' || upd.asking) throw fail('설치할 파일을 먼저 받아 주세요');
+    upd.asking = true;
+    try {
+      // 설치 프로그램은 설치 폴더에서 도는 프로그램을 모두 닫는다: 이 앱과, 같은 exe를 Node로 띄운 MCP 서버(Claude·Codex 연결)
+      const { response } = await dialog.showMessageBox(winOf(hub), {
+        type: 'question', title: 'Office Kit', message: '새 버전을 설치할까요?',
+        detail: 'Office Kit를 닫고 설치해요. Claude·Codex에 연결해 둔 문서 도구도 잠깐 끊겨요.\n끊긴 도구는 그 프로그램을 다시 시작하면 이어져요. 설치가 끝나면 새 버전이 켜지고 지금 탭이 돌아와요.',
+        buttons: ['닫고 설치', '취소'], defaultId: 1, cancelId: 1, noLink: true,
+      });
+      if (response !== 0) return { canceled: true };
+      try { await updater.recheck(upd.release, upd.file); } catch (err) {
+        setUpdate({ phase: 'available', file: null, percent: 0 });
+        throw err;
+      }
+      installPending = { release: upd.release, file: upd.file };
+      setUpdate({ phase: 'installing' });
+    } finally { upd.asking = false; }
+    // 새 버전은 평소 시작(지난 세션 복원)이므로 탐색기 시작 세션이어도 지금 탭들을 남긴다 (app:relaunch와 같게)
+    sessionCall('asNormal');
+    app.quit();
+    return { quitting: true };
+  }
+
+  /** 끝내기를 취소했다 → 설치도 하지 않는다 (받아 둔 파일은 그대로) */
+  function cancelInstall() {
+    if (!installPending) return;
+    installPending = null;
+    setUpdate({ phase: 'ready' });
+  }
+
+  /** 창이 모두 닫히고 세션을 확정한 뒤: 파일을 한 번 더 확인하고 설치 프로그램을 띄운다. 못 하면 알린다 (던지지 않는다) */
+  async function startInstaller() {
+    const { release, file } = installPending;
+    installPending = null;
+    try {
+      await updater.recheck(release, file);
+      await runInstaller(file, { spawn: updateDeps.spawn });
+    } catch (err) {
+      console.error('[update] 설치 실패:', err?.detail ?? err?.message ?? err);
+      const kept = err?.code !== 'BAD_FILE';
+      const { response } = await dialog.showMessageBox(undefined, {
+        type: 'error', title: 'Office Kit', message: '새 버전을 설치하지 못했어요.',
+        detail: kept ? `설치 프로그램을 켜지 못했어요. Office Kit를 다시 켜기 전에 이 파일을 직접 실행해 주세요.\n${file}` : err.message,
+        buttons: kept ? ['폴더 열기', '닫기'] : ['닫기'], defaultId: 0, cancelId: kept ? 1 : 0, noLink: true,
+      }).catch(() => ({ response: 1 }));
+      if (kept && response === 0) await Promise.resolve(shell.openPath(dirname(file))).catch(() => {});
+    }
+  }
+
+  /** 이 버전 건너뛰기: 더 새 버전이 나올 때까지 저절로 알리지 않는다 */
+  function skipUpdate() {
+    if (!upd.phase || ['downloading', 'installing'].includes(upd.phase) || upd.asking) throw fail('지금은 건너뛸 수 없어요');
+    settings.set({ update: { ...settings.get('update'), skip: upd.release.version } });
+    updater.clean();
+    setUpdate({ phase: null, release: null, file: null, percent: 0 });
+    return null;
   }
 
   // ── 외부 연결 · 한글 자동화 ───────────────────────────
@@ -2609,6 +2753,7 @@ async function start() {
       editor: editorInfo(),
       smoke: SMOKE ? { chat: SMOKE_CHAT, settings: SMOKE_SETTINGS, newdoc: SMOKE_NEWDOC, editor: SMOKE_EDITOR, diff: !!SMOKE_DIFF, tool: SMOKE_TOOL, batch: SMOKE_BATCH } : null,
       opening, view: viewRecs.get(wc)?.role ?? null,
+      update: viewRecs.get(wc)?.role === 'home' ? updateState() : null,
     };
   });
 
@@ -2697,6 +2842,12 @@ async function start() {
     return null;
   });
   handle('settings:set', (_ctx, patch) => setSettings(patch));
+
+  handle('update:check', () => checkUpdateNow());
+  handle('update:download', () => downloadUpdate());
+  handle('update:cancel', () => { upd.abort?.abort(); return null; });
+  handle('update:install', ({ hub }) => installUpdate(hub));
+  handle('update:skip', () => skipUpdate());
 
   handle('ai:providers', (_ctx, opts) => providers({ refresh: opts?.refresh === true }));
   // AI 패널의 요청은 그 탭 창의 AI 대상 기준 (판정 3)
@@ -3275,6 +3426,7 @@ async function start() {
 
   // 끝내기(메뉴·window-all-closed 등): 끝내기를 막고 창마다 차례로 묻는다. 다 닫히면 다시 app.quit() (그때는 막지 않는다)
   let quitBusy = false;
+  let updateTimer = null;
   app.on('before-quit', (e) => {
     // 차례 확인 중에 다시 끝내기(마지막 창이 닫혀 window-all-closed 등) → 확인이 끝날 때까지 막는다
     if (quitBusy) { e?.preventDefault?.(); return; }
@@ -3285,8 +3437,14 @@ async function start() {
     e?.preventDefault?.();
     quitBusy = true;
     quitInOrder().then(
-      (ok) => { quitBusy = false; if (ok) app.quit(); else cancelQuit(); },
-      (err) => { quitBusy = false; console.error('[quit] 끝내기 차례 확인 실패:', err); cancelQuit(); },
+      (ok) => {
+        // 새 버전 설치: 다 닫힌 뒤에만 설치 프로그램을 띄우고 끝낸다 (띄우는 동안 온 끝내기는 quitBusy가 막는다)
+        if (ok && installPending) return startInstaller().finally(() => { quitBusy = false; app.quit(); });
+        quitBusy = false;
+        if (ok) app.quit(); else { cancelInstall(); cancelQuit(); }
+        return undefined;
+      },
+      (err) => { quitBusy = false; console.error('[quit] 끝내기 차례 확인 실패:', err); cancelInstall(); cancelQuit(); },
     );
   });
 
@@ -3302,6 +3460,8 @@ async function start() {
   app.on('will-quit', () => {
     // 세션은 이미 확정했다 (끝내기 차례·마지막 창 닫기). 미뤄 둔 쓰기가 끝난 뒤에 돌지 않게 멈춘다
     keeper?.stop();
+    clearTimeout(updateTimer);
+    clearInterval(updateTimer);
     for (const hub of allHubs()) stopWatch(hub);
     for (const c of chats.values()) { try { c.handle.cancel(); } catch {} }
     // 멈춘 대화의 마무리(finally)를 기다리지 않고 끝나므로, 대화가 띄운 숨은 Office를 지금 끝낸다
@@ -3343,4 +3503,16 @@ async function start() {
   if (!made.length) createTabWindowFor({ bounds: initialBounds(), maximized: !!savedWin?.maximized });
   if (plan.missing.length) toastHome(made[0] ?? recentWindow(), missingText(plan.missing));
   made[0]?.shell.win.focus?.();
+  // 새 버전: 지난번에 받은 설치 파일을 지우고, 조금 뒤와 켜 둔 동안 하루 한 번 확인한다 (한 시간마다 때가 됐는지 본다 — 절전에서 깨어나도).
+  // 새 버전이 막 켜졌으면 설치 프로그램이 아직 제 파일을 쥐고 있어 못 지우므로 첫 확인 때 한 번 더 지운다
+  if (!SMOKE) {
+    updater.clean();
+    updateTimer = setTimeout(() => {
+      if (!updateBusy()) updater.clean();
+      void autoCheckUpdate();
+      updateTimer = setInterval(() => void autoCheckUpdate(), updateDeps.everyMs);
+      updateTimer.unref?.();
+    }, updateDeps.firstCheckMs);
+    updateTimer.unref?.();
+  }
 }

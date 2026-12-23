@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   recent: [],              // [{ path, openedAt }]
   tabSession: null,        // 지금 세션 (모양은 tab-session.mjs)
   lastTabSession: null,    // 지난 세션 (모양은 tab-session.mjs)
+  update: Object.freeze({ auto: true, lastCheck: 0, skip: '' }), // 새 버전 알림: 저절로 확인, 마지막으로 확인한 때, 건너뛴 버전
   officeEditor: { settings: {} }, // 문서·표·슬라이드 편집기가 보관하는 설정 (편집기의 state.get/set, 값마다 8KB)
 });
 
@@ -119,8 +120,19 @@ function migrate(data) {
   data.models = models;
   data.recent = Array.isArray(data.recent) ? data.recent.filter((r) => r && typeof r.path === 'string' && r.path) : [];
   if (typeof data.tabGroups !== 'boolean') data.tabGroups = false; // "false" 같은 글자가 켬으로 읽히지 않게
+  data.update = cleanUpdate(data.update);
   data.officeEditor = { settings: cleanOfficeState(data.officeEditor?.settings) };
   return data;
+}
+
+/** 새 버전 알림 설정: 모양이 틀린 값은 기본값으로 */
+function cleanUpdate(raw) {
+  const base = DEFAULT_SETTINGS.update;
+  return {
+    auto: typeof raw?.auto === 'boolean' ? raw.auto : base.auto,
+    lastCheck: Number.isFinite(raw?.lastCheck) && raw.lastCheck >= 0 ? raw.lastCheck : base.lastCheck,
+    skip: typeof raw?.skip === 'string' && /^\d+\.\d+\.\d+$/.test(raw.skip) ? raw.skip : base.skip,
+  };
 }
 
 /** 저장된 Office 편집기 설정 걸러 내기 (이름 규칙·크기에 맞는 것만, 자기 속성으로) */

@@ -82,6 +82,79 @@
     try { await call(K.session.restoreLast()); } catch (err) { showError(err); loadLastSession(); }
   }
 
+  // ── 새 버전 알림 (홈 탭 위의 띠) ─────────────────────
+  // main이 상태({ phase, version, current, notes, percent } | null)를 보낸다. 받기·설치는 여기 단추로만 시작하고, 설치 전 확인은 main이 묻는다
+
+  /** '새 버전 0.3.1이 나왔어요': 마지막 숫자를 읽는 소리에 맞춘 조사 (이·사·오·구 → 가) */
+  const updateFound = (u) => (/[2459]$/.test(u.version) ? `새 버전 ${u.version}가 나왔어요 (지금 ${u.current})` : `새 버전 ${u.version}이 나왔어요 (지금 ${u.current})`);
+  let updateSaid = '';
+
+  function renderUpdate(u) {
+    if (view !== 'home') return;
+    state.update = u ?? null;
+    const bar = $('#update-bar');
+    const focused = bar.contains(document.activeElement) ? document.activeElement : null;
+    bar.hidden = !u;
+    if (u) {
+      const loading = u.phase === 'downloading';
+      const closing = u.phase === 'installing';
+      $('#update-text').textContent = loading ? `새 버전 ${u.version} 받는 중` : closing ? '설치하려고 Office Kit를 닫는 중이에요'
+        : u.phase === 'ready' ? `새 버전 ${u.version} 설치 파일을 받아 뒀어요` : updateFound(u);
+      $('#update-progress').hidden = !loading;
+      $('#update-progress').setAttribute('aria-valuenow', String(u.percent));
+      $('#update-fill').style.width = `${u.percent}%`;
+      $('#update-percent').hidden = !loading;
+      $('#update-percent').textContent = `${u.percent}%`;
+      $('#update-notes').hidden = !u.notes || closing;
+      $('#update-get').hidden = loading || closing;
+      $('#update-get').textContent = u.phase === 'ready' ? '설치' : '받아서 설치';
+      $('#update-skip').hidden = loading || closing;
+      $('#update-cancel').hidden = !loading;
+    }
+    // 누른 단추가 숨으면 초점을 띠의 다음 단추로 (띠가 없어지면 '파일 열기'로)
+    if (focused?.closest('[hidden]')) ([$('#update-get'), $('#update-cancel')].find((b) => !b.closest('[hidden]')) ?? $('#btn-open')).focus();
+    sayUpdate(u);
+  }
+
+  /** 읽어 주기: 상태가 바뀔 때와 받는 중 25%마다 한 번 */
+  function sayUpdate(u) {
+    const step = u?.phase === 'downloading' ? Math.min(3, Math.floor(u.percent / 25)) : 0;
+    const id = u ? `${u.phase} ${u.version} ${step}` : '';
+    if (id === updateSaid) return;
+    updateSaid = id;
+    $('#update-live').textContent = !u ? '' : step ? `설치 파일을 ${step * 25}% 받았어요` : $('#update-text').textContent;
+  }
+
+  async function actUpdateGet() {
+    try {
+      const r = await call(K.update.download());
+      if (!r?.canceled) await call(K.update.install());
+    } catch (err) { showError(err); }
+  }
+
+  function showUpdateNotes() {
+    const u = state.update;
+    if (!u) return;
+    confirmDialog({
+      title: `새 버전 ${u.version}의 바뀐 내용`, ok: '닫기', cancel: null,
+      body: h('div', { class: 'update-notes', 'data-no-i18n': true, text: u.notes, tabindex: '0' }),
+    });
+  }
+
+  /** 설정의 '지금 확인' (설정 창이 알림을 가리므로 결과는 단추 옆에) */
+  async function actUpdateCheck() {
+    const btn = $('#btn-update-check');
+    const out = $('#update-check-result');
+    if (btn.getAttribute('aria-disabled') === 'true') return;
+    btn.setAttribute('aria-disabled', 'true');
+    out.textContent = '확인하는 중…';
+    try {
+      const r = await call(K.update.check());
+      out.textContent = r.status === 'available' ? `새 버전 ${r.version} 나옴 — 홈 탭 위에서 받을 수 있어요`
+        : r.status === 'latest' ? `최신 버전을 쓰고 있어요 (${r.current})` : '설치한 Office Kit에서만 확인할 수 있어요 (지금은 개발 실행)';
+    } catch (err) { out.textContent = err.message; } finally { btn.removeAttribute('aria-disabled'); }
+  }
+
   async function removeRecent(p) {
     try { renderRecent(await call(K.recent.remove(p))); } catch (err) { showError(err); }
   }
@@ -1231,6 +1304,7 @@
     $$('input[name="openAction"]', el.settings).forEach((r) => { r.checked = r.value === (s.openAction ?? 'edit'); });
     $$('#theme-seg button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.theme === (s.theme ?? 'system'))));
     $('#opt-tab-groups').checked = !!s.tabGroups;
+    $('#opt-update-auto').checked = s.update?.auto !== false;
     $$('#lang-seg button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.lang === (s.lang ?? 'system'))));
     // 언어는 다시 시작해야 바뀐다 (시작할 때의 설정과 다르면 다시 시작 단추)
     $('#lang-restart').hidden = (s.lang ?? 'system') === I18N.setting;
@@ -1672,6 +1746,12 @@
     el.settings.addEventListener('click', (e) => { if (e.target === el.settings) el.settings.close(); });
     $$('input[name="openAction"]', el.settings).forEach((r) => r.addEventListener('change', () => { if (r.checked) saveSettings({ openAction: r.value }); }));
     $('#opt-tab-groups').addEventListener('change', (e) => { saveSettings({ tabGroups: e.target.checked }); });
+    $('#opt-update-auto').addEventListener('change', (e) => { saveSettings({ update: { auto: e.target.checked } }); });
+    $('#btn-update-check').addEventListener('click', actUpdateCheck);
+    $('#update-notes').addEventListener('click', showUpdateNotes);
+    $('#update-get').addEventListener('click', actUpdateGet);
+    $('#update-skip').addEventListener('click', () => call(K.update.skip()).catch(showError));
+    $('#update-cancel').addEventListener('click', () => call(K.update.cancel()).catch(showError));
     $('#btn-assoc-settings').addEventListener('click', actAssocSettings);
     $('#diff-close').addEventListener('click', () => $('#dlg-diff').close());
     $('#btn-tools').addEventListener('click', (e) => { e.stopPropagation(); toggleTools(); });
@@ -1768,6 +1848,7 @@
       else if (cmd === 'print') actPrint();
     });
     K.on.batchProgress(onBatchProgress);
+    K.on.updateState(renderUpdate);
     K.on.toast((t) => {
       toast(String(t?.message ?? ''), { type: t?.type ?? 'info' });
       // 확인용 캡처: 인수로 받은 파일을 못 열었으면 알림이 뜬 화면을 찍고 실패로 끝낸다
@@ -1798,6 +1879,7 @@
     state.providersReady = loadProviders(false);
     renderRecent(init.recent);
     loadLastSession();
+    renderUpdate(init.update);
     if (init.doc) onDocOpened(init.doc);
     else { renderTopbar(); renderStatus(); }
     // 열 파일 없이 시작한 확인용 캡처는 빈 화면을 찍는다

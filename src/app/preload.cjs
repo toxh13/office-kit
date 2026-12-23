@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 // 허용 채널 표 (src/app/ipc-channels.mjs). 표에 없는 채널은 불러올 때 바로 던진다
 // <ipc-channels> 자동 생성: node scripts/gen-ipc-preload.mjs (손으로 고치지 않는다)
-const CHANNELS = { invoke: new Set(['ai:cancel', 'ai:materials', 'ai:providers', 'ai:reset', 'ai:send', 'ai:showEditor', 'app:init', 'app:relaunch', 'assoc:openSettings', 'assoc:status', 'batch:cancel', 'batch:pick', 'batch:pickOut', 'batch:saveReport', 'batch:scan', 'batch:start', 'doc:close', 'doc:diff', 'doc:edit', 'doc:new', 'doc:newCheck', 'doc:newInfo', 'doc:open', 'doc:openInApp', 'doc:openInWord', 'doc:pick', 'doc:pickFolder', 'doc:preview', 'doc:print', 'doc:restore', 'doc:savePdf', 'doc:showInFolder', 'doc:versions', 'hancom:remove', 'hancom:setup', 'hancom:status', 'integrations:set', 'integrations:status', 'pdftools:pick', 'pdftools:run', 'pii:mask', 'pii:scan', 'recent:clear', 'recent:list', 'recent:pin', 'recent:remove', 'session:info', 'session:restoreLast', 'settings:get', 'settings:set', 'shell:openBackups', 'shell:openExternal', 'shell:showItem', 'tabs:panelWidth']), on: new Set(['i18n:get', 'smoke:ready', 'view:call']), send: new Set(['ai:event', 'ai:target', 'batch:progress', 'doc:changed', 'doc:editor', 'doc:opened', 'menu', 'toast', 'view:called']) };
+const CHANNELS = { invoke: new Set(['ai:cancel', 'ai:materials', 'ai:providers', 'ai:reset', 'ai:send', 'ai:showEditor', 'app:init', 'app:relaunch', 'assoc:openSettings', 'assoc:status', 'batch:cancel', 'batch:pick', 'batch:pickOut', 'batch:saveReport', 'batch:scan', 'batch:start', 'doc:close', 'doc:diff', 'doc:edit', 'doc:new', 'doc:newCheck', 'doc:newInfo', 'doc:open', 'doc:openInApp', 'doc:openInWord', 'doc:pick', 'doc:pickFolder', 'doc:preview', 'doc:print', 'doc:restore', 'doc:savePdf', 'doc:showInFolder', 'doc:versions', 'hancom:remove', 'hancom:setup', 'hancom:status', 'integrations:set', 'integrations:status', 'pdftools:pick', 'pdftools:run', 'pii:mask', 'pii:scan', 'recent:clear', 'recent:list', 'recent:pin', 'recent:remove', 'session:info', 'session:restoreLast', 'settings:get', 'settings:set', 'shell:openBackups', 'shell:openExternal', 'shell:showItem', 'tabs:panelWidth', 'update:cancel', 'update:check', 'update:download', 'update:install', 'update:skip']), on: new Set(['i18n:get', 'smoke:ready', 'view:call']), send: new Set(['ai:event', 'ai:target', 'batch:progress', 'doc:changed', 'doc:editor', 'doc:opened', 'menu', 'toast', 'update:state', 'view:called']) };
 // </ipc-channels>
 const need = (call, channel) => {
   if (!CHANNELS[call].has(channel)) throw new Error('IPC 표에 없는 채널: ' + channel);
@@ -88,6 +88,15 @@ contextBridge.exposeInMainWorld('officeKit', {
     set: invoke('settings:set'),
   },
 
+  // 새 버전: 지금 확인 → { status: 'available'|'latest'|'dev', version, current } · 받기(진행은 on.updateState) · 취소 · 설치(묻고 끝낸다) · 건너뛰기
+  update: {
+    check: invoke('update:check'),
+    download: invoke('update:download'),
+    cancel: invoke('update:cancel'),
+    install: invoke('update:install'),
+    skip: invoke('update:skip'),
+  },
+
   ai: {
     providers: invoke('ai:providers'),
     send: invoke('ai:send'),
@@ -167,6 +176,8 @@ contextBridge.exposeInMainWorld('officeKit', {
     menu: subscribe('menu'),
     toast: subscribe('toast'),
     batchProgress: subscribe('batch:progress'),
+    /** 새 버전 상태 { phase, version, current, notes, percent } | null */
+    updateState: subscribe('update:state'),
     /** 다른 뷰가 보낸 다리 호출 { name, args } */
     viewCalled: subscribe('view:called'),
     /** AI 패널: 그 탭 창의 AI 대상 { doc } */
