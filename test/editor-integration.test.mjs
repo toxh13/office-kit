@@ -108,9 +108,14 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
   const drafts = join(ud, 'office-drafts');
   const oldDraft = join(drafts, `${'a'.repeat(40)}.docx`);
   const freshDraft = join(drafts, `${'b'.repeat(40)}.xlsx`);
+  // 답하지 않은 사본(<sha1>.<시각>[-n].<확장자>)도 같은 기준 (한 시간 지난 임시 파일로 보지 않는다)
+  const oldOffer = join(drafts, `${'a'.repeat(40)}.1700000000000.docx`);
+  const freshOffer = join(drafts, `${'b'.repeat(40)}.1700000000000-1.xlsx`);
   const oldTmp = join(drafts, `.${'c'.repeat(40)}.docx.1234.abcd.tmp`);
   const freshTmp = join(drafts, `.${'d'.repeat(40)}.pptx.1234.abcd.tmp`);
-  for (const f of [oldDraft, freshDraft, oldTmp, freshTmp]) put(f, 'PK');
+  for (const f of [oldDraft, freshDraft, oldOffer, freshOffer, oldTmp, freshTmp]) put(f, 'PK');
+  utimesSync(oldOffer, new Date(Date.now() - 40 * DAY), new Date(Date.now() - 40 * DAY));
+  utimesSync(freshOffer, new Date(Date.now() - DAY), new Date(Date.now() - DAY));
   utimesSync(oldDraft, new Date(Date.now() - 40 * DAY), new Date(Date.now() - 40 * DAY));
   utimesSync(oldTmp, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000));
 
@@ -214,6 +219,8 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
 
   await t.test('시작: 오래된 자동 저장 사본과 쓰다 남은 임시 파일을 지운다 (최근 것은 둔다)', () => {
     assert.equal(existsSync(oldDraft), false, '30일 넘은 사본');
+    assert.equal(existsSync(oldOffer), false);
+    assert.equal(existsSync(freshOffer), true, '답하지 않은 사본');
     assert.equal(existsSync(oldTmp), false, '한 시간 넘은 임시 파일');
     assert.equal(existsSync(freshDraft), true);
     assert.equal(existsSync(freshTmp), true, '쓰는 중일 수 있는 임시 파일은 남긴다');
@@ -457,6 +464,10 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     await createBlankDocument(x, { title: 'AI 대화 전 내용' });
     await createBlankDocument(y, { title: 'AI가 고친 내용' });
     writeFileSync(docPath, readFileSync(w));
+    // 바깥에서 바뀐 뒤 첫 저장은 덮어쓰지 않고 알린다 → 다시 저장하면 덮어쓴다
+    const told = await hostCall('editor:save', new Uint8Array(readFileSync(x)));
+    assert.deepEqual(told.value, { canceled: true, conflict: true });
+    assert.equal(sha(docPath), sha(w));
     // 편집 창 저장 = 덮어쓰기 전 상태를 버전으로
     const saved = await hostCall('editor:save', new Uint8Array(readFileSync(x)));
     assert.equal(saved.ok, true, saved.error);
@@ -514,6 +525,22 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
       writeFileSync(docPath, original);
     }
     assert.equal(sha(docPath), before);
+  });
+
+  await t.test('설정 파일을 쓰지 못해도 문서는 열린다 (최근 목록만 못 남긴다)', async () => {
+    const block = join(ud, `settings.json.${process.pid}.tmp`);
+    mkdirSync(block);
+    try {
+      const r = await call('doc:open', docPath);
+      assert.equal(r.ok, true, r.error);
+      const other = join(base, '설정 잠김.hwpx');
+      await createBlankDocument(other, { title: '설정 잠김' });
+      const r2 = await call('doc:open', other);
+      assert.equal(r2.ok, true, r2.error);
+      assert.ok(await until(() => tabList().tabs.some((x) => x.path === other)));
+      for (const x of tabList().tabs.filter((y) => y.path === other)) await callAs('tabstrip', 'tabs:close', x.id);
+    } finally { rmSync(block, { recursive: true, force: true }); }
+    assert.equal((await call('doc:open', docPath)).ok, true);
   });
 
   await t.test('원래대로: 문서가 다른 프로그램에 잠겨 버전을 남기지 못하면 "열려 있어" 안내 (BACKUP_FAILED 아님)', { skip: process.platform !== 'win32' && 'Windows 전용 (파일 잠금)' }, async () => {
@@ -1419,8 +1446,15 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     await sleep(200);
     assert.equal(editorViews().length, nViews);
     assert.equal(tabList().tabs.length, nTabs);
-    const temp = (await import('node:path')).dirname(join(ud, 'converted'));
-    void temp;
+    // AI에게는 임시 사본을 고치게 하되, 새로 만드는 파일은 원본 폴더에 두게 한다 (임시 폴더는 곧 지워진다)
+    const sent = await call('ai:send', { prompt: '고쳐줘', editorOk: true });
+    assert.equal(sent.ok, true, sent.error);
+    assert.ok(await until(() => lastSent('ai:event', (e) => e.type === 'end')));
+    const tg = globalThis.__okTargets.at(-1);
+    assert.ok(tg.edit.startsWith(join(ud, 'converted')), tg.edit);
+    assert.equal(tg.outDir, docs);
+    assert.equal(tg.zone3, false);
+    assert.equal(globalThis.__okChats.at(-1).outDir, docs);
     // 첫 저장: 원본 옆 '명단.xlsx'를 고르게 하고, 그 파일을 편집하는 창이 된다
     const target = join(docs, '명단.xlsx');
     fake.saveDialogAnswers.push({ canceled: false, filePath: target });
@@ -2211,7 +2245,7 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     for (const v of editorsOpen) assert.equal(v.webContents.isDestroyed(), true, v.opts.webPreferences.partition);
     assert.equal(fake.dialogs.length, closeAsked + 2, '깨끗한 편집 창은 묻지 않는다');
     assert.equal(sha(docPath), hash);
-    assert.deepEqual(readdirSync(join(ud, 'office-drafts')).filter((n) => /^[0-9a-f]{40}\./.test(n) && n !== basename(freshDraft)), [], '정상 닫기 → 복구 사본 없음');
+    assert.deepEqual(readdirSync(join(ud, 'office-drafts')).filter((n) => /^[0-9a-f]{40}\./.test(n) && n !== basename(freshDraft) && n !== basename(freshOffer)), [], '정상 닫기 → 복구 사본 없음');
   });
 
   await t.test('마지막 탭 창을 닫은 뒤 끝내기(window-all-closed)는 막지 않고, 세션도 다시 확정하지 않는다', () => {

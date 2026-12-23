@@ -20,7 +20,7 @@ const ALLOWED = new Set([
   'URL', 'JSON', 'RegExp', 'Symbol', 'Infinity', 'NaN', 'undefined', 'globalThis', 'console',
   'window', 'document', 'ResizeObserver', 'requestAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
   'location', 'URLSearchParams', 'CustomEvent',
-  'OKCore', 'OKBridge', 'OKTargetChips', 'OKMarkdown', 'OKDialogQueue', 'OKDocActions', 'OfficeKitI18n',
+  'OKCore', 'OKBridge', 'OKTargetChips', 'OKMergeView', 'OKMarkdown', 'OKDialogQueue', 'OKDocActions', 'OfficeKitI18n',
 ]);
 
 // ── 작은 범위 분석: 자유 변수 찾기 ──
@@ -154,7 +154,7 @@ test('index.html: 스크립트 차례와 defer, app.js 없음', () => {
   const html = read('index.html');
   const scripts = [...html.matchAll(/<script\b([^>]*)>/g)].map((m) => m[1]);
   const srcs = scripts.map((a) => /\bsrc="([^"]+)"/.exec(a)?.[1]);
-  assert.deepEqual(srcs, ['../i18n/translate.js', 'md.js', 'dialog-queue.js', 'target-chips.js', 'bridge.js', 'core.js', 'doc-actions.js', 'home.js', 'panel.js']);
+  assert.deepEqual(srcs, ['../i18n/translate.js', 'md.js', 'dialog-queue.js', 'target-chips.js', 'merge-view.js', 'bridge.js', 'core.js', 'doc-actions.js', 'home.js', 'panel.js']);
   for (const a of scripts) assert.match(a, /\bdefer\b/, a);
   assert.equal(existsSync(join(RENDERER, 'app.js')), false);
 });

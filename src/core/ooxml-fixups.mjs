@@ -1119,6 +1119,9 @@ function followLabels(cells, ref, d, labels) {
   if (labels.length !== b - a + 1) return null;
   const at = (k) => cells.get(cellAt(ref, d, k)) ?? '';
   if (labels.every((l, i) => at(a + i) === l)) return null;
+  // 같은 항목이 그 범위 안에서 차례만 바뀌었으면(정렬·행 옮기기) 범위는 그대로다
+  const now = labels.map((_l, i) => at(a + i)).sort();
+  if ([...labels].sort().every((l, i) => l === now[i])) return null;
   const first = labels.findIndex((l) => l !== '');
   const last = labels.findLastIndex((l) => l !== '');
   if (first < 0 || first === last) return { uncertain: '항목 글이 하나뿐' };

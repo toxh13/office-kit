@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { myers, diffUnits, diffSheets, charSegments, diffDocuments } from '../src/core/diff.mjs';
 import { createDocument, replaceText, setCells } from '../src/core/index.mjs';
+import { writeFileSync } from 'node:fs';
+import { excelEdit } from '../src/core/excel.mjs';
+import { makeDocx, para, run } from './helpers/ooxml.mjs';
+import { makeXlsx, num, fml, row, str } from './helpers/xlsx-raw.mjs';
 
 // 편집 순서를 따라가면 a가 b가 되는지
 function apply(a, b, ops) {
@@ -54,6 +58,39 @@ test('diffSheets: 칸 주소와 시트 추가·삭제', () => {
   assert.deepEqual(d.sheetsRemoved, ['옛 시트']);
 });
 
+const inDir = async (fn) => {
+  const dir = mkdtempSync(join(tmpdir(), 'officekit-diff-'));
+  try { await fn((n) => join(dir, n)); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+};
+const cellsOf = (d) => d.cells.map((c) => `${c.type} ${c.sheet}!${c.cell} ${c.old}→${c.new}`);
+
+test('diffDocuments: csv는 파일 이름이 달라도 칸을 비교한다 (버전은 이름이 다른 사본)', () => inDir(async (p) => {
+  writeFileSync(p('명단.csv'), '이름,점수\n가,1\n'); writeFileSync(p('now.csv'), '이름,점수\n가,2\n');
+  const d = await diffDocuments(p('명단.csv'), p('now.csv'));
+  assert.deepEqual([cellsOf(d), d.sheetsAdded, d.sheetsRemoved], [['mod now!B2 1→2'], [], []]);
+}));
+
+test('diffDocuments: 수식은 수식끼리, 비운 결과는 바뀐 것이 아니다', () => inDir(async (p) => {
+  await makeXlsx(p('a.xlsx'), [{ name: '표', data: row(1, num('A1', 1), fml('B1', 'A1*2', 2), fml('C1', 'A1+1', 2), num('D1', 2)) }]);
+  await excelEdit(p('a.xlsx'), [{ op: 'set_cells', cells: { A1: 5 } }], { output: p('b.xlsx'), engine: 'file' });
+  assert.deepEqual(cellsOf(await diffDocuments(p('a.xlsx'), p('b.xlsx'))), ['mod 표!A1 1→5']);
+  // 수식이 바뀌면 값이 같아도, 수식을 값으로 바꿔도 보인다
+  await makeXlsx(p('c.xlsx'), [{ name: '표', data: row(1, num('A1', 1), num('B1', 2), fml('C1', 'A1+A1', 2), fml('D1', 'A1*2', 2)) }]);
+  assert.deepEqual(cellsOf(await diffDocuments(p('a.xlsx'), p('c.xlsx'))), ['mod 표!B1 =A1*2 (2)→2', 'mod 표!C1 =A1+1 (2)→=A1+A1 (2)', 'mod 표!D1 2→=A1*2 (2)']);
+}));
+
+test('diffDocuments: 본문 밖의 글(머리글·각주·메모)도 따로', () => inDir(async (p) => {
+  const doc = (f, head) => makeDocx(f, para(run('본문')), { parts: { 'word/header1.xml': `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${para(run(head))}</w:hdr>` }, rels: [['header', 'header1.xml']] });
+  await doc(p('a.docx'), '2025년 보고서'); await doc(p('b.docx'), '2026년 보고서');
+  const d = await diffDocuments(p('a.docx'), p('b.docx'));
+  assert.deepEqual([d.same, d.stats.changed, d.hunks.map((h) => [h.where, h.items[0].new])], [false, 1, [['머리글', '2026년 보고서']]]);
+  const note = (t) => ({ parts: { 'xl/comments1.xml': `<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><commentList><comment ref="A1" authorId="0"><text><t>${t}</t></text></comment></commentList></comments>` } });
+  const sheets = [{ name: '표', data: row(1, str('A1', '가')), rels: [['comments', '../comments1.xml']] }];
+  await makeXlsx(p('a.xlsx'), sheets, note('옛 메모')); await makeXlsx(p('b.xlsx'), sheets, note('새 메모'));
+  const x = await diffDocuments(p('a.xlsx'), p('b.xlsx'));
+  assert.deepEqual([x.same, cellsOf(x)], [false, ['mod 표!A1 메모 옛 메모→새 메모']]);
+}));
+
 test('diffDocuments: 실제 hwpx·docx·xlsx 파일', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'officekit-diff-'));
   try {
@@ -77,4 +114,14 @@ test('diffDocuments: 실제 hwpx·docx·xlsx 파일', async () => {
     assert.deepEqual(d.cells.map((c) => `${c.cell}:${c.old}→${c.new}`), ['B2:100→150']);
     await assert.rejects(diffDocuments(a, join(dir, 'a.docx')), /같은 형식/);
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+});
+
+test('diffUnits: 바뀐 줄이 수천 개여도 빠르게', () => {
+  const line = (i, x) => `${i}번 항목은 담당 부서에서 확인한 뒤 ${x} 처리하기로 했으며 관련 자료는 별도로 붙인 문서를 참고한다 ${(i * 7919) % 100003}`.repeat(3);
+  const a = Array.from({ length: 3000 }, (_, i) => ({ text: line(i, '승인') })); const b = a.map((_, i) => ({ text: i % 2 ? line(i, '반려') : `전혀 다른 내용 ${'xyz'.repeat(60)} ${i}` }));
+  const t = performance.now();
+  const r = diffUnits(a, b);
+  assert.ok(performance.now() - t < 3000, `${Math.round(performance.now() - t)}ms`);
+  assert.equal(r.stats.changed, 1500);
+  assert.equal(r.truncated, true);
 });

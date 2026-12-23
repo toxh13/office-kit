@@ -55,7 +55,7 @@
       const remove = h('button', { class: 'icon-btn sm recent-remove', title: '목록에서 빼기', 'aria-label': `${r.name} 목록에서 빼기`, onclick: (e) => { e.stopPropagation(); removeRecent(r.path); } }, icon('x'));
       const pin = h('button', {
         class: `icon-btn sm recent-pin${r.pinned ? ' on' : ''}`, title: r.pinned ? '고정 풀기' : '목록 맨 위에 고정',
-        'aria-label': `${r.name} ${r.pinned ? '고정 풀기' : '고정'}`, 'aria-pressed': String(!!r.pinned),
+        'aria-label': r.pinned ? `‘${r.name}’ 고정 풀기` : `‘${r.name}’ 고정`, 'aria-pressed': String(!!r.pinned),
         onclick: async (e) => { e.stopPropagation(); try { renderRecent(await call(K.recent.pin(r.path, !r.pinned))); } catch (err) { showError(err); } },
       }, icon('pin'));
       return h('li', { class: `recent-item${r.exists ? '' : ' missing'}${r.pinned ? ' pinned' : ''}` }, open, pin, remove);
@@ -80,6 +80,80 @@
     $('#restore-last').hidden = true;
     if (hadFocus) $('#btn-open')?.focus();
     try { await call(K.session.restoreLast()); } catch (err) { showError(err); loadLastSession(); }
+  }
+
+  // ── 새 버전 알림 (홈 탭 위의 띠) ─────────────────────
+  // main이 상태({ phase, version, current, notes, percent } | null)를 보낸다. 받기·설치는 여기 단추로만 시작하고, 설치 전 확인은 main이 묻는다
+
+  /** '새 버전 0.3.1이 나왔어요': 마지막 숫자를 읽는 소리에 맞춘 조사 (이·사·오·구 → 가) */
+  const updateFound = (u) => (/[2459]$/.test(u.version) ? `새 버전 ${u.version}가 나왔어요 (지금 ${u.current})` : `새 버전 ${u.version}이 나왔어요 (지금 ${u.current})`);
+  let updateSaid = '';
+
+  function renderUpdate(u) {
+    if (view !== 'home') return;
+    state.update = u ?? null;
+    const bar = $('#update-bar');
+    const focused = bar.contains(document.activeElement) ? document.activeElement : null;
+    bar.hidden = !u;
+    if (u) {
+      const loading = u.phase === 'downloading';
+      const closing = u.phase === 'installing';
+      $('#update-text').textContent = loading ? `새 버전 ${u.version} 받는 중` : closing ? '설치하려고 Office Kit를 닫는 중이에요'
+        : u.phase === 'ready' ? `새 버전 ${u.version} 설치 파일을 받아 뒀어요` : updateFound(u);
+      $('#update-progress').hidden = !loading;
+      $('#update-progress').setAttribute('aria-valuenow', String(u.percent));
+      $('#update-fill').style.width = `${u.percent}%`;
+      $('#update-percent').hidden = !loading;
+      $('#update-percent').textContent = `${u.percent}%`;
+      $('#update-notes').hidden = !u.notes || closing;
+      $('#update-get').hidden = loading || closing;
+      $('#update-get').textContent = u.phase === 'ready' ? '설치' : '받아서 설치';
+      $('#update-skip').hidden = loading || closing;
+      $('#update-cancel').hidden = !loading;
+    }
+    // 누른 단추가 숨으면 초점을 띠의 다음 단추로 (띠가 없어지면 '파일 열기'로)
+    if (focused?.closest('[hidden]')) ([$('#update-get'), $('#update-cancel')].find((b) => !b.closest('[hidden]')) ?? $('#btn-open')).focus();
+    sayUpdate(u);
+  }
+
+  /** 읽어 주기: 상태가 바뀔 때와 받는 중 25%마다 한 번 */
+  function sayUpdate(u) {
+    const step = u?.phase === 'downloading' ? Math.min(3, Math.floor(u.percent / 25)) : 0;
+    const id = u ? `${u.phase} ${u.version} ${step}` : '';
+    if (id === updateSaid) return;
+    updateSaid = id;
+    $('#update-live').textContent = !u ? '' : step ? `설치 파일을 ${step * 25}% 받았어요` : $('#update-text').textContent;
+  }
+
+  async function actUpdateGet() {
+    try {
+      const r = await call(K.update.download());
+      // 버전이 없으면 취소했거나 이미 받는 중 (빠르게 두 번 누름)
+      if (r?.version) await call(K.update.install());
+    } catch (err) { showError(err); }
+  }
+
+  function showUpdateNotes() {
+    const u = state.update;
+    if (!u) return;
+    confirmDialog({
+      title: `새 버전 ${u.version}의 바뀐 내용`, ok: '닫기', cancel: null,
+      body: h('div', { class: 'update-notes', 'data-no-i18n': true, text: u.notes, tabindex: '0' }),
+    });
+  }
+
+  /** 설정의 '지금 확인' (설정 창이 알림을 가리므로 결과는 단추 옆에) */
+  async function actUpdateCheck() {
+    const btn = $('#btn-update-check');
+    const out = $('#update-check-result');
+    if (btn.getAttribute('aria-disabled') === 'true') return;
+    btn.setAttribute('aria-disabled', 'true');
+    out.textContent = '확인하는 중…';
+    try {
+      const r = await call(K.update.check());
+      out.textContent = r.status === 'available' ? `새 버전 ${r.version} 나옴 — 홈 탭 위에서 받을 수 있어요`
+        : r.status === 'latest' ? `최신 버전을 쓰고 있어요 (${r.current})` : '설치한 Office Kit에서만 확인할 수 있어요 (지금은 개발 실행)';
+    } catch (err) { out.textContent = err.message; } finally { btn.removeAttribute('aria-disabled'); }
   }
 
   async function removeRecent(p) {
@@ -527,7 +601,7 @@
     el.preview.replaceChildren(wrap);
   }
 
-  function paperView(text, tables) {
+  function paperView(text, tables, { note = true } = {}) {
     const paper = h('article', { class: 'paper' });
     const lines = String(text).split('\n');
     let tableRows = [];
@@ -547,7 +621,7 @@
     flushTable();
     if (!text.trim()) for (const t of tables) paper.append(tableNode(t));
     if (!text.trim() && !tables.length) paper.append(h('p', { class: 'note', text: '문서에 글자가 없어요.' }));
-    paper.append(h('p', { class: 'note', text: state.settings.previewMode === 'text'
+    if (note) paper.append(h('p', { class: 'note', text: state.settings.previewMode === 'text'
       ? '서식 없이 글자만 보여 주는 미리보기예요. 설정에서 미리보기를 “빠르게”로 바꾸면 원본 모양으로 볼 수 있어요.'
       : '서식 없이 글자만 보여 주는 미리보기예요. 문서 프로그램이 설치돼 있으면 원본 모양으로 보여 드려요.' }));
     return paper;
@@ -661,8 +735,10 @@
     if (!dlg.open || !state.doc || pathKey(state.doc.path) !== pathKey(d0.path)) return;
     pii.path = r.path; // 찾은 문서 — 가리기 요청에 함께 보내 같은 문서에만 적용
     pii.items = r.items.map((it) => ({ ...it, on: true }));
+    const unseen = r.body ? [h('div', { class: 'warn-note' }, icon('alert'), h('div', {}, h('p', { text: r.body })))] : []; // 본문을 열지 못했으면 이것부터
+    if (!pii.items.length && r.body) { body.replaceChildren(...unseen, h('p', { class: 'help', text: r.note })); return; }
     if (!pii.items.length) {
-      body.replaceChildren(h('div', { class: 'diff-msg', text: `개인정보를 찾지 못했어요 (글자 ${r.chars.toLocaleString()}자 확인). 그림 속 글자나 띄어 쓴 번호는 찾지 못하니 직접 확인해 주세요.` }));
+      body.replaceChildren(h('div', { class: 'diff-msg', text: `개인정보를 찾지 못했어요 (글자 ${r.chars.toLocaleString()}자 확인). 그림 속 글자나 띄어 쓴 번호는 찾지 못하니 직접 확인해 주세요.` }), ...(r.note ? [h('p', { class: 'help', text: r.note })] : []));
       return;
     }
     const counts = {};
@@ -685,14 +761,14 @@
       btn.lastChild.textContent = n && !pdfOnly ? `가린 사본 만들기 (${n}가지)` : '가린 사본 만들기';
     };
     all.addEventListener('change', () => { pii.items.forEach((it, i) => { it.on = all.checked; boxes[i].checked = all.checked; }); sync(); });
-    body.replaceChildren(h('table', { class: 'diff-table' },
+    body.replaceChildren(...unseen, h('table', { class: 'diff-table' },
       h('thead', {}, h('tr', {}, h('th', {}, all), h('th', { text: '종류' }), h('th', { text: '찾은 값' }), h('th', { text: '가린 모양' }), h('th', { text: '앞뒤 글' }))),
       h('tbody', {}, ...pii.items.map((it, i) => h('tr', { class: 'pii-row' },
         h('td', {}, boxes[i]),
         h('td', { text: it.count > 1 ? `${it.label} ×${it.count}` : it.label }),
         h('td', { class: 'val', text: it.value }),
         h('td', { class: 'masked', text: it.masked }),
-        h('td', { class: 'ctx', text: it.context }))))));
+        h('td', { class: 'ctx', text: it.context }))))), ...(r.note ? [h('p', { class: 'help', text: r.note })] : []));
     sync();
   }
 
@@ -711,11 +787,14 @@
     }
     btn.hidden = true;
     const left = r.remaining.length;
-    $('#pii-stats').replaceChildren(h('span', { class: `pill ${left ? 'warn' : 'on'}`, text: left ? `남은 것 ${left}가지` : '모두 가림' }));
+    $('#pii-stats').replaceChildren(h('span', { class: `pill ${left || r.unchecked ? 'warn' : 'on'}`, text: left ? `남은 것 ${left}가지` : r.unchecked ? '확인 필요' : '모두 가림' }));
     $('#pii-body').replaceChildren(h('div', { class: 'pii-result' },
       h('p', { text: `가린 사본을 만들었어요: ${baseName(r.output)}` }),
       h('p', { class: 'help', text: `${r.items.reduce((n, it) => n + it.count, 0)}곳을 가렸어요. 원본은 그대로예요.` }),
-      left ? h('div', { class: 'warn-note' }, icon('alert'), h('span', { text: `가리지 못하고 남은 것: ${r.remaining.map((x) => x.value).join(', ')} — 글자가 여러 조각으로 나뉘어 저장된 경우예요. 사본을 열어 직접 고쳐 주세요.` })) : null,
+      ...(r.notes ?? []).map((n) => h('p', { class: 'help', text: n })),
+      left ? h('div', { class: 'warn-note' }, icon('alert'), h('div', {},
+        h('p', { text: '가리지 못하고 남은 것이 있어요. 시트 이름이나 안에 든 개체처럼 가릴 수 없는 곳이에요. 사본을 열어 직접 고쳐 주세요.' }),
+        ...r.remaining.map((x) => h('p', { class: 'help' }, h('span', { 'data-no-i18n': '', text: `${x.value} — ` }), ...x.where.split(', ').flatMap((w, i) => [i ? ', ' : null, h('span', { text: w })]))))) : null,
       h('div', { class: 'btn-row' },
         h('button', { class: 'btn primary', text: '사본 열기', onclick: () => { $('#dlg-pii').close(); openPath(r.output); } }),
         h('button', { class: 'btn', text: '폴더에서 보기', onclick: () => call(K.shell.showItem(r.output)).catch(showError) }))));
@@ -771,7 +850,7 @@
     try {
       const r = await call(K.pdftools.run({ action: pdft.action, inputs: pdft.action === 'merge' ? files : files.slice(0, 1), pages: $('#pdf-pages').value, degrees: $('#pdf-degrees').value }));
       if (r?.canceled) return;
-      $('#pdf-note').textContent = `저장했어요: ${baseName(r.output)} (${r.pages}쪽)`;
+      $('#pdf-note').replaceChildren(...[`저장했어요: ${baseName(r.output)} (${r.pages}쪽)`, ...(r.notes ?? [])].map((t) => Object.assign(document.createElement('div'), { textContent: t })));
       toast(`PDF를 저장했어요: ${baseName(r.output)} (${r.pages}쪽)`, { type: 'success', action: { label: '열기', run: () => { $('#dlg-pdf').close(); openPath(r.output); } } });
     } catch (err) { showError(err); } finally {
       pdft.busy = false;
@@ -782,7 +861,7 @@
 
   // ── 한글 → HWPX 일괄 변환 ────────────────────────────
 
-  const batch = { sources: [], outDir: '', running: false, done: false, scanSeq: 0, count: 0 };
+  const batch = { sources: [], outDir: '', running: false, stopping: false, done: false, scanSeq: 0, count: 0 };
   const BATCH_PILL = { ok: ['같음', 'on'], check: ['확인 필요', 'warn'], skipped: ['건너뜀', 'off'], fail: ['실패', 'err'] };
 
   function openBatch() {
@@ -818,13 +897,15 @@
     const outDir = $('input[name="batch-out"][value="dir"]').checked;
     $('#batch-outdir-desc').textContent = batch.outDir ? batch.outDir : '폴더 구조는 그대로 두고 한곳에 모아요.';
     const start = $('#batch-start');
-    if (!batch.sources.length) { start.disabled = true; start.lastChild.textContent = '변환 시작'; $('#batch-note').textContent = ''; return; }
     const seq = ++batch.scanSeq;
+    if (!batch.sources.length) { start.disabled = true; start.lastChild.textContent = '변환 시작'; $('#batch-note').textContent = ''; $('#batch-lost').textContent = ''; return; }
+    start.disabled = true; // 덮어쓰기 알림이 나오기 전에 시작하지 않게
     $('#batch-note').textContent = '파일 세는 중…';
     let r;
-    try { r = await call(K.batch.scan({ inputs: batch.sources, recursive: $('#batch-recursive').checked })); } catch (err) { $('#batch-note').textContent = err.message; return; }
+    try { r = await call(K.batch.scan({ inputs: batch.sources, recursive: $('#batch-recursive').checked, overwrite: $('#batch-overwrite').checked, outDir: outDir ? batch.outDir : '' })); } catch (err) { if (seq === batch.scanSeq) $('#batch-note').textContent = err.message; return; }
     if (seq !== batch.scanSeq) return;
     batch.count = r.count;
+    $('#batch-lost').textContent = r.lost ? `덮어쓰기 전 버전은 500개(모두 합쳐 1GB)까지만 남아요. 먼저 바꾸는 ${r.lost.toLocaleString()}개는 예전 내용으로 되돌릴 수 없어요.` : '';
     $('#batch-note').textContent = r.count ? `HWP 파일 ${r.count.toLocaleString()}개${r.truncated ? ' (너무 많아 앞부분만)' : ''}` : 'HWP 파일이 없어요';
     start.disabled = !r.count || (outDir && !batch.outDir);
     start.lastChild.textContent = r.count ? `변환 시작 (${r.count.toLocaleString()}개)` : '변환 시작';
@@ -847,7 +928,10 @@
       r = await call(K.batch.start({ inputs: batch.sources, recursive: $('#batch-recursive').checked, overwrite: $('#batch-overwrite').checked, outDir }));
     } catch (err) { showError(err); } finally {
       batch.running = false;
+      batch.stopping = false;
       batch.done = true;
+      $('#batch-live').textContent = '';
+      $('#batch-cancel').removeAttribute('aria-disabled');
       clearBusy('batch');
       $('#batch-cancel').textContent = '닫기';
     }
@@ -860,6 +944,7 @@
   }
 
   function onBatchProgress(ev) {
+    if (batch.running && ev?.stopping) { batchStopping('지금 파일까지 하고 닫아요…'); return; }
     if (!ev?.result) return;
     const x = ev.result;
     const [txt, cls] = BATCH_PILL[x.status] ?? [x.status, 'off'];
@@ -873,14 +958,399 @@
       h('td', { class: 'memo', text: (x.notes ?? []).join(', ') || (x.pages ? `${x.pages[1]}쪽 · 표 ${x.tables?.[1] ?? 0}개` : '') })));
     $('#batch-bar').style.width = `${Math.round(((ev.index + 1) / ev.total) * 100)}%`;
     // 끝난 뒤 늦게 온 진행 알림이 결과 문구를 덮지 않게
-    if (batch.running) $('#batch-note').textContent = `${ev.index + 1} / ${ev.total}`;
+    if (batch.running && !batch.stopping) $('#batch-note').textContent = `${ev.index + 1} / ${ev.total}`;
     const rows = $('#batch-rows').parentElement.parentElement;
     rows.scrollTop = rows.scrollHeight;
   }
 
+  /** 멈추는 중 (멈추기를 눌렀거나, 창·탭을 닫는 중이라 main이 알렸다) */
+  function batchStopping(text) {
+    batch.stopping = true;
+    $('#batch-note').textContent = text;
+    // 파일마다 바뀌는 수까지 읽지 않게 이 글만 따로 읽어 준다
+    $('#batch-live').textContent = '';
+    requestAnimationFrame(() => { $('#batch-live').textContent = text; });
+    $('#batch-cancel').setAttribute('aria-disabled', 'true'); // disabled로 하면 초점을 잃는다
+  }
+
   async function actBatchCancel() {
-    if (batch.running) { await call(K.batch.cancel()).catch(() => {}); $('#batch-note').textContent = '지금 파일까지 하고 멈춰요…'; return; }
+    if (batch.running) {
+      if (batch.stopping) return;
+      batchStopping('지금 파일까지 하고 멈춰요…');
+      await call(K.batch.cancel()).catch(() => {});
+      return;
+    }
     $('#dlg-batch').close();
+  }
+
+  // ── 명단으로 여러 장 만들기 ──────────────────────────
+  // 고른 파일·폴더는 main이 기억한다. 여기서는 고른 것(시트·짝·이름 틀·PDF)만 두고 보낸다. 그림 조각은 merge-view.js
+
+  const MV = OKMergeView;
+  const mg = {
+    info: null, sheet: undefined, picked: new Map(), seen: null, sig: '', seq: 0, nameTimer: null,
+    view: 'setup',          // 'setup' | 'preview' | 'run'(만드는 중과 결과)
+    loading: false, previewing: false, running: false, stopping: false, failed: 0, results: null, asking: false,
+  };
+  const mergeUI = { h, icon };
+
+  function openMerge() {
+    // 닫으면 초점이 돌아갈 곳: 숨는 도구 메뉴 대신 도구 단추
+    if (!$('#tools-pop').hidden) { closeTools(); $('#btn-tools').focus(); }
+    const dlg = $('#dlg-merge');
+    if (dlg.open) return;
+    dlg.showModal();
+    if (mg.view !== 'setup') setMergeView('setup'); // 지난 결과는 닫으면서 다 본 것이다 (만드는 중에는 닫히지 않는다)
+    $('#merge-form-pick').focus();
+    mergeRefresh({ open: true }).then((ok) => {
+      // 양식이 이미 골라져 있으면(열린 문서) 다음에 고를 것으로
+      if (ok && dlg.open && document.activeElement === $('#merge-form-pick') && mg.info.form && !mg.info.form.error) $(mg.info.list ? '#merge-out-pick' : '#merge-list-pick').focus();
+    });
+  }
+
+  /** 오류·알림 한 줄. 이름 틀 오류의 열 이름은 사용자의 것이라 번역하지 않는다 */
+  function mergeText(text) {
+    const { nameError, nameColumn } = mg.info ?? {};
+    return nameColumn && text === nameError ? MV.named('파일 이름 틀에 적은 열이 명단에 없어요:', nameColumn, mergeUI) : h('span', { text });
+  }
+  /** 화면 읽기 프로그램에 한 번 알린다 (글마다 따로 넣어야 번역된다) */
+  function mergeSay(...texts) {
+    const live = $('#merge-live');
+    live.replaceChildren();
+    requestAnimationFrame(() => live.replaceChildren(...texts.filter(Boolean).flatMap((text) => [mergeText(text), ' '])));
+  }
+  function mergeNote(text, error = false) {
+    const note = $('#merge-note');
+    note.replaceChildren(...[].concat(text).flatMap((t, i) => [...(i ? [' · '] : []), h('span', { text: t })]));
+    note.classList.toggle('error', error);
+  }
+  function mergeFail(err) { const text = String(err?.message ?? err); mergeNote(text, true); mergeSay(text); }
+
+  const mergeFields = () => {
+    const { form, list, map } = mg.info ?? {};
+    return form?.fields.length && list?.columns.length
+      ? MV.chosenMap({ fields: form.fields, columns: list.columns, auto: map, picked: mg.picked }) : new Map();
+  };
+  const mergeChoices = () => ({
+    sheet: mg.sheet, name: $('#merge-name').value, pdf: $('#merge-pdf').checked && !$('#merge-pdf').disabled,
+    map: Object.fromEntries([...mergeFields()].filter(([, c]) => c !== null)),
+    stamps: { form: mg.info?.form?.stamp, list: mg.info?.list?.stamp }, // 이 화면이 본 뒤에 바뀌었으면 main이 거절한다
+  });
+
+  /** main에게 지금 고른 것을 다시 읽게 한다. quiet: 이름 틀을 적을 때·창에 돌아왔을 때 (단추를 잠그거나 읽어 주지 않는다) */
+  async function mergeRefresh({ open = false, quiet = false } = {}) {
+    const seq = ++mg.seq;
+    if (!quiet) { mg.loading = true; renderMergeFoot(); }
+    let info = null;
+    try { info = await call(K.merge.info({ sheet: mg.sheet, name: $('#merge-name').value, open })); } catch (err) { if (seq === mg.seq) { mg.loading = false; renderMergeFoot(); mergeFail(err); } }
+    if (!info || seq !== mg.seq) return false;
+    mg.info = info;
+    const picked = MV.keepPicks(mg.picked, mg.seen, info);
+    if (picked.size !== mg.picked.size) mg.sig = ''; // 버린 것이 있으면 다시 그린다
+    mg.picked = picked;
+    mg.seen = MV.seenOf(mg.seen, info);
+    mg.sheet = info.list?.sheet ?? undefined;
+    mg.loading = false;
+    renderMergeSetup();
+    if (!quiet) mergeSay(...(mergeProblems().length ? mergeProblems() : [$('#merge-note').textContent]));
+    return true;
+  }
+  const mergeProblems = () => { const i = mg.info; return [i?.form?.error, i?.list?.error, i?.nameError, i?.out?.error].filter(Boolean); };
+
+  async function mergePick(kind) {
+    try {
+      const r = await call({ form: () => K.merge.pickForm(), list: () => K.merge.pickList(), out: () => K.merge.pickOut() }[kind]());
+      if (r.canceled) return;
+      if (kind === 'list') mg.sheet = undefined;
+      await mergeRefresh();
+    } catch (err) { mergeFail(err); }
+  }
+
+  const mergeError = (text) => text && h('div', { class: 'nd-msg error' }, icon('alert'), mergeText(text));
+  function mergeBox(sel, text, title) {
+    // 사용자 파일·폴더 이름은 번역하지 않는다
+    $(sel).replaceChildren(text ? h('bdi', { text, title, 'data-no-i18n': true }) : h('span', { class: 'merge-empty', text: '아직 고르지 않았어요' }));
+  }
+
+  function renderMergeSetup() {
+    const { form, list, out, example, nameError } = mg.info;
+    mergeBox('#merge-form-name', form?.name, form?.path);
+    $('#merge-form-msg').replaceChildren(...[
+      mergeError(form?.error),
+      mergeError(form?.dirty && '양식에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요'),
+      MV.unreachableNote(form?.error ? [] : form?.unreachable ?? [], mergeUI),
+    ].filter(Boolean));
+
+    mergeBox('#merge-list-name', list?.name, list?.path);
+    const sheets = list?.sheets ?? [];
+    $('#merge-sheet-row').hidden = sheets.length < 2;
+    $('#merge-sheet').replaceChildren(...sheets.map((s) => h('option', { value: s, text: s, selected: s === list.sheet, 'data-no-i18n': true })));
+    $('#merge-list-msg').replaceChildren(...[
+      mergeError(list?.error),
+      mergeError(list?.dirty && '명단에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요'),
+      list && !list.error && h('div', { class: 'nd-msg' }, h('span', { text: `명단에 ${list.count.toLocaleString()}줄이 있어요` }), list.hidden > 0 && h('span', { text: `숨긴 줄 ${list.hidden.toLocaleString()}개는 뺐어요` })),
+      list?.error && list.hidden > 0 && h('div', { class: 'nd-msg', text: `숨긴 줄 ${list.hidden.toLocaleString()}개는 뺐어요` }),
+    ].filter(Boolean));
+
+    // 칸이나 열이 바뀌었을 때만 다시 그린다 (고르는 중에 초점과 펼친 목록을 잃지 않게)
+    const fields = mergeFields();
+    const sig = JSON.stringify([form?.path, [...fields.keys()], list?.columns]);
+    $('#merge-map-step').hidden = !fields.size;
+    if (sig !== mg.sig) {
+      mg.sig = sig;
+      $('#merge-map').replaceChildren(...[...fields].map(([field, value], index) => MV.mapRow({
+        field, index, columns: list.columns, value, onpick: (f, c) => { mg.picked.set(f, c); renderMergeFoot(); },
+      }, mergeUI)));
+    }
+
+    $('#merge-ext').textContent = form ? `.${form.ext}` : '';
+    $('#merge-name').placeholder = form ? `${form.name.replace(/\.[^.]+$/, '')}_{{번호}}` : '';
+    $('#merge-name-box').classList.toggle('invalid', !!nameError);
+    $('#merge-name').setAttribute('aria-invalid', String(!!nameError));
+    $('#merge-name-msg').replaceChildren(...[
+      mergeError(nameError),
+      example && h('div', { class: 'nd-msg' }, h('span', { text: '첫 장 이름:' }), h('bdi', { class: 'merge-example', text: example, 'data-no-i18n': true })),
+    ].filter(Boolean));
+
+    mergeBox('#merge-out-name', out?.path);
+    $('#merge-out-msg').replaceChildren(...[mergeError(out?.error)].filter(Boolean));
+
+    const pdf = form?.pdf !== false;
+    $('#merge-pdf').disabled = !pdf;
+    $('#merge-pdf-row').classList.toggle('disabled', !pdf);
+    $('#merge-pdf-desc').textContent = pdf ? '한글은 바로 만들고, Word·Excel·PowerPoint는 설치된 프로그램으로 만들어 오래 걸릴 수 있어요.'
+      : '인터넷에서 받은 양식이라 안전을 위해 PDF는 만들지 않아요.';
+    renderMergeFoot();
+  }
+
+  /** 아직 못 만드는 까닭 → 글 | '' */
+  function mergeBlocked({ needOut }) {
+    const { form, list, out, nameError } = mg.info ?? {};
+    if (!form) return '양식을 골라 주세요';
+    if (form.error || form.dirty) return '양식을 확인해 주세요';
+    if (!list) return '명단을 골라 주세요';
+    if (list.error || list.dirty) return '명단을 확인해 주세요';
+    const left = [...mergeFields().values()].filter((c) => c === null).length;
+    if (left) return `열을 골라야 할 칸이 ${left}개 남았어요`;
+    if (nameError) return '파일 이름을 확인해 주세요';
+    if (needOut && !out) return '저장 폴더를 골라 주세요';
+    if (needOut && out.error) return '저장 폴더를 확인해 주세요';
+    return '';
+  }
+
+  /** 아래 단추와 안내 (화면마다) */
+  function renderMergeFoot() {
+    const setup = mg.view === 'setup';
+    // 첫 장을 만드는 동안 파일·시트를 바꾸면 그 첫 장은 이미 옛것이다
+    for (const id of ['form-pick', 'list-pick', 'out-pick', 'sheet']) $(`#merge-${id}`).disabled = mg.previewing;
+    const made = mg.view === 'run' && !mg.running;
+    $('#merge-first').hidden = !setup;
+    $('#merge-start').hidden = !setup;
+    $('#merge-back').hidden = setup || mg.running;
+    $('#merge-stop').hidden = !mg.running;
+    $('#merge-done').hidden = !made;
+    $('#merge-folder').hidden = !made || !mg.results?.some((r) => r.status === 'ok');
+    $('#merge-report').hidden = !made || !mg.results;
+    if (!setup) return;
+    const why = mergeBlocked({ needOut: true });
+    const count = mg.info?.list && !mg.info.list.error ? mg.info.list.count : 0;
+    $('#merge-start-text').textContent = count ? `${count.toLocaleString()}장 만들기` : '만들기';
+    $('#merge-start').disabled = mg.loading || !!why;
+    $('#merge-first').disabled = mg.loading || !!mergeBlocked({ needOut: false });
+    mergeNote(mg.loading ? '읽는 중…' : why);
+  }
+
+  function setMergeView(name) {
+    mg.view = name;
+    $('#merge-setup').hidden = name !== 'setup';
+    $('#merge-preview').hidden = name !== 'preview';
+    $('#merge-run').hidden = name !== 'run';
+    if (name !== 'preview') $('#merge-stage').replaceChildren();
+    if (name !== 'run') { mg.results = null; $('#merge-rows').replaceChildren(); $('#merge-stats').replaceChildren(); }
+    $('#merge-body').scrollTop = 0;
+    renderMergeFoot();
+  }
+
+  async function mergeBack() {
+    const from = mg.view;
+    setMergeView('setup');
+    if (from === 'preview') $('#merge-first').focus(); else mergeFocusSetup();
+    await mergeRefresh({ quiet: true });
+  }
+
+  /** 만들기·미리보기가 거절됐을 때: 단계의 상태를 다시 읽어 그 자리에 보이고, 거기 없는 까닭은 아래에 */
+  async function mergeRefused(err) {
+    await mergeRefresh({ quiet: true });
+    if (mergeProblems().includes(err.message)) mergeSay(err.message); else mergeFail(err);
+  }
+
+  async function actMergeFirst() {
+    if (mg.loading) return;
+    clearTimeout(mg.nameTimer);
+    const seq = ++mg.seq;
+    mg.loading = mg.previewing = true;
+    renderMergeFoot();
+    mergeNote('첫 장을 만드는 중…');
+    let r = null; let failed = null; let sent = '';
+    // 만드는 사이 열이나 이름을 바꿨으면 바꾼 것으로 다시 만든다
+    const same = () => sent === JSON.stringify(mergeChoices());
+    do {
+      sent = JSON.stringify(mergeChoices());
+      r = null; failed = null;
+      try { r = await call(K.merge.preview(JSON.parse(sent))); } catch (err) { failed = err; }
+    } while (seq === mg.seq && $('#dlg-merge').open && !same());
+    mg.previewing = false;
+    clearTimeout(mg.nameTimer);
+    if (seq !== mg.seq) { renderMergeFoot(); return; } // 닫았다 다시 열었다
+    mg.loading = false;
+    if (!$('#dlg-merge').open) { renderMergeFoot(); return; }
+    if (failed) { await mergeRefused(failed); if ($('#merge-first').disabled) mergeFocusSetup(); else $('#merge-first').focus(); return; }
+    setMergeView('preview');
+    $('#merge-preview-head').replaceChildren(...[
+      h('div', { class: 'nd-msg' }, h('span', { text: `명단 ${r.line}번째 줄로 만든 첫 장이에요. 아직 저장하지 않았어요.` }), h('bdi', { class: 'merge-example', text: r.name, 'data-no-i18n': true })),
+      ...MV.memos(r, mergeUI).map((n) => h('div', { class: 'nd-msg warn' }, icon('alert'), n)),
+      r.kind === 'text' && h('div', { class: 'nd-msg', text: '글자만 보여 주는 미리보기예요. 만든 문서는 양식의 모양 그대로예요.' }),
+    ].filter(Boolean));
+    $('#merge-stage').replaceChildren(r.kind === 'svg'
+      ? h('div', { class: 'merge-pages' }, ...r.pages.map((b64, i) => h('figure', { class: 'page' },
+        h('div', { class: 'page-sheet' }, h('img', { alt: `${i + 1}쪽`, src: `data:image/svg+xml;base64,${b64}`, draggable: 'false' })))),
+      r.total > r.pages.length && h('p', { class: 'help', text: `앞 ${r.pages.length}쪽만 보여요 (전체 ${r.total}쪽)` }))
+      : r.sheets?.length ? sheetView(r.sheets) : r.slides?.length ? slideView(r.slides) : paperView(r.text ?? '', r.tables ?? [], { note: false }));
+    mergeNote('');
+    mergeSay('첫 장 미리보기를 열었어요');
+    $('#merge-back').focus();
+  }
+
+  async function actMergeStart() {
+    if (mg.running || mg.loading) return;
+    const choices = mergeChoices();
+    const count = mg.info.list.count;
+    clearTimeout(mg.nameTimer);
+    mg.seq++; // 늦게 온 읽기 결과가 진행 화면을 건드리지 않게
+    Object.assign(mg, { running: true, stopping: false, failed: 0, results: null });
+    setMergeView('run');
+    $('#merge-table').hidden = true;
+    $('#merge-common').replaceChildren();
+    $('#merge-progress').hidden = false;
+    $('#merge-progress').setAttribute('aria-valuenow', '0');
+    $('#merge-bar').style.width = '0';
+    mergeNote('만들 준비를 하는 중…');
+    mergeSay(`${count.toLocaleString()}장을 만들기 시작했어요`);
+    $('#merge-stop').removeAttribute('aria-disabled');
+    $('#merge-stop').focus();
+    setBusy('merge', '명단으로 문서 만드는 중…');
+    let r = null; let failed = null;
+    try { r = await call(K.merge.start(choices)); } catch (err) { failed = err; }
+    mg.running = false;
+    clearBusy('merge');
+    if (failed) {
+      setMergeView('setup');
+      await mergeRefused(failed);
+      if (!mg.asking) mergeFocusSetup();
+      return;
+    }
+    mg.results = r.results;
+    const n = MV.counts(r.results);
+    $('#merge-progress').hidden = true;
+    $('#merge-table').hidden = false;
+    $('#merge-stats').replaceChildren(...MV.resultPills(n, r, mergeUI));
+    $('#merge-common').replaceChildren(...MV.sharedNotes(r, mergeUI));
+    $('#merge-rows').replaceChildren(...MV.inOrder(r.results).map((x) => MV.resultRow(x, { ...mergeUI, onopen: mergeOpen })));
+    $('#merge-body').scrollTop = 0;
+    renderMergeFoot();
+    const done = MV.doneTexts(r);
+    mergeNote(done);
+    mergeSay(...done, n.fail && `실패 ${n.fail.toLocaleString()}장`, n.check && `확인할 것 ${n.check.toLocaleString()}장`);
+    if (!mg.asking) mergeFocusResult();
+  }
+  // 멈추기 단추는 끝나면 숨는다. 막 누르려던 사람이 창을 닫지 않게 닫기가 아닌 단추로 보낸다
+  function mergeFocusResult() { $($('#merge-folder').hidden ? '#merge-report' : '#merge-folder').focus(); }
+
+  /** 만들기 단추로, 아직 못 만들면 고쳐야 할 첫 단계로 */
+  function mergeFocusSetup() {
+    const { form, list, out, nameError } = mg.info ?? {};
+    const need = [...mergeFields().values()].indexOf(null);
+    const at = !form || form.error || form.dirty ? '#merge-form-pick' : !list || list.error || list.dirty ? '#merge-list-pick'
+      : need >= 0 ? `#merge-map-${need}` : nameError ? '#merge-name' : !out || out.error ? '#merge-out-pick' : '#merge-start';
+    $(at).focus();
+  }
+
+  function onMergeProgress(ev) {
+    if (mg.running && ev?.stopping) { mergeStopping('지금 문서까지 하고 닫아요…'); return; }
+    if (!mg.running || !ev?.result) return;
+    if (ev.result.status === 'fail') mg.failed++;
+    const percent = Math.round(((ev.index + 1) / ev.total) * 100);
+    $('#merge-bar').style.width = `${percent}%`;
+    $('#merge-progress').setAttribute('aria-valuenow', String(Math.floor(percent / 25) * 25)); // 줄마다 읽지 않게 25%마다
+    if (mg.stopping) return;
+    mergeNote(mg.failed ? `${(ev.index + 1).toLocaleString()} / ${ev.total.toLocaleString()} · 실패 ${mg.failed.toLocaleString()}` : `${(ev.index + 1).toLocaleString()} / ${ev.total.toLocaleString()}`);
+  }
+
+  function mergeStop() {
+    if (!mg.running || mg.stopping) return;
+    call(K.merge.cancel()).catch(mergeFail);
+    mergeStopping('지금 문서까지 하고 멈춰요…');
+  }
+  /** 멈추는 중 (멈추기를 눌렀거나, 창·탭을 닫는 중이라 main이 알렸다) */
+  function mergeStopping(text) {
+    mg.stopping = true;
+    mergeNote(text);
+    mergeSay(text);
+    // disabled로 하면 초점을 잃으므로 aria로만
+    $('#merge-stop').setAttribute('aria-disabled', 'true');
+  }
+
+  /** 닫기·Esc: 만드는 중이면 먼저 묻고, 미리보기면 돌아간다 */
+  async function mergeClose() {
+    if (mg.view === 'preview') { mergeBack(); return; }
+    if (!mg.running) { $('#dlg-merge').close(); return; }
+    if (mg.asking) return;
+    mg.asking = true;
+    const yes = await confirmDialog({ title: '아직 만드는 중이에요', body: '멈추면 이미 만든 문서는 남고, 나머지는 만들지 않아요.', ok: '멈추기', cancel: '계속 만들기', tone: 'warn' });
+    mg.asking = false;
+    if (yes) mergeStop();
+    if (!mg.running) { if (mg.view === 'run') mergeFocusResult(); else mergeFocusSetup(); } // 묻는 사이에 끝났다
+  }
+
+  async function mergeOpen(path) {
+    // 새 탭으로 열린다. 이 창은 그대로 두어 홈으로 돌아와 다음 것을 볼 수 있다
+    try { await call(K.doc.open(path)); } catch (err) { mergeFail(err); }
+  }
+
+  async function actMergeReport() {
+    try {
+      const r = await call(K.merge.report());
+      if (r.canceled) return;
+      $('#merge-note').replaceChildren(h('span', { text: '보고서를 저장했어요:' }), ' ', h('bdi', { text: baseName(r.output), 'data-no-i18n': true }));
+      $('#merge-note').classList.remove('error');
+      mergeSay('보고서를 저장했어요');
+    } catch (err) { mergeFail(err); }
+  }
+
+  function bindMerge() {
+    const dlg = $('#dlg-merge');
+    // 그대로 적어야 하는 {{ }}는 자리로 떼어 둔다 (사전은 중괄호가 든 글을 옮기지 않는다)
+    $('#merge-name-help').textContent = `열 이름을 ${'{{ }}'} 안에 적으면 줄마다 그 값이 들어가요. ${'{{번호}}'}는 차례 번호예요. 비워 두면 양식 이름과 번호로 지어요.`;
+    $('#tool-merge').addEventListener('click', openMerge);
+    for (const kind of ['form', 'list', 'out']) $(`#merge-${kind}-pick`).addEventListener('click', () => mergePick(kind));
+    $('#merge-sheet').addEventListener('change', (e) => { mg.sheet = e.target.value; mergeRefresh(); });
+    $('#merge-name').addEventListener('input', () => { clearTimeout(mg.nameTimer); mg.nameTimer = setTimeout(() => { if (mg.view === 'setup' && !mg.previewing) mergeRefresh({ quiet: true }); }, 200); });
+    $('#merge-first').addEventListener('click', actMergeFirst);
+    $('#merge-start').addEventListener('click', actMergeStart);
+    $('#merge-stop').addEventListener('click', mergeStop);
+    $('#merge-back').addEventListener('click', mergeBack);
+    $('#merge-report').addEventListener('click', actMergeReport);
+    $('#merge-folder').addEventListener('click', () => { call(K.shell.showItem(mg.results.find((r) => r.status === 'ok').out)).catch(mergeFail); });
+    $('#merge-done').addEventListener('click', () => dlg.close());
+    $('#merge-close').addEventListener('click', () => { if (mg.view === 'preview') { setMergeView('setup'); dlg.close(); } else mergeClose(); });
+    // Esc: keydown에서 막아야 한다 (cancel 이벤트는 두 번째 Esc부터 막지 못한다)
+    dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape' && mg.view !== 'setup') { e.preventDefault(); mergeClose(); } });
+    // Esc로 연 확인 창은 Chromium이 이 창과 한 묶음으로 보아 Esc 한 번에 둘 다 닫는다 → '계속 만들기'로 바꿔 받는다
+    $('#dlg-confirm').addEventListener('keydown', (e) => { if (e.key === 'Escape' && mg.asking) { e.preventDefault(); $('#confirm-cancel').click(); } });
+    // 그래도 만드는 중에 닫혔으면 다시 연다 (진행과 결과를 잃지 않게)
+    dlg.addEventListener('close', () => { if (mg.running && !dlg.open) { dlg.showModal(); $('#merge-stop').focus(); } });
+    // 다른 탭에서 양식을 저장하거나 Excel에서 명단을 고치고 돌아왔을 때
+    window.addEventListener('focus', () => { if (dlg.open && mg.view === 'setup' && !mg.loading) mergeRefresh({ quiet: true }); });
   }
 
   // ── 버전 목록 (원래대로 ▾, doc-actions.js) ───────────
@@ -1230,6 +1700,8 @@
     $$('input[name="previewMode"]', el.settings).forEach((r) => { r.checked = r.value === (s.previewMode ?? 'auto'); });
     $$('input[name="openAction"]', el.settings).forEach((r) => { r.checked = r.value === (s.openAction ?? 'edit'); });
     $$('#theme-seg button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.theme === (s.theme ?? 'system'))));
+    $('#opt-tab-groups').checked = !!s.tabGroups;
+    $('#opt-update-auto').checked = s.update?.auto !== false;
     $$('#lang-seg button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.lang === (s.lang ?? 'system'))));
     // 언어는 다시 시작해야 바뀐다 (시작할 때의 설정과 다르면 다시 시작 단추)
     $('#lang-restart').hidden = (s.lang ?? 'system') === I18N.setting;
@@ -1311,7 +1783,7 @@
       const id = `model-${p.id}`;
       const input = h('input', {
         class: 'input', id, type: 'text', maxlength: '100', spellcheck: 'false', autocomplete: 'off',
-        placeholder: `기본 모델${MODEL_EXAMPLE[p.id] ? ` (${MODEL_EXAMPLE[p.id]})` : ''}`, dataset: { provider: p.id },
+        placeholder: MODEL_EXAMPLE[p.id] ? `기본 모델 (${MODEL_EXAMPLE[p.id]})` : '기본 모델', dataset: { provider: p.id },
       });
       input.value = models[p.id] ?? '';
       input.addEventListener('change', () => saveSettings({ models: { [p.id]: input.value.trim() } }));
@@ -1550,6 +2022,7 @@
       if (!files.length) return;
       const paths = files.map((f) => K.pathForFile(f)).filter(Boolean);
       // 일괄 변환 창이 열려 있으면 파일·폴더를 변환 목록에 넣는다
+      if ($('#dlg-merge').open) { mergeFail('양식과 명단은 ‘고르기’ 단추로 골라 주세요'); return; }
       if ($('#dlg-batch').open) { if (!batch.running) batchAdd(paths); return; }
       if ($('#dlg-pdf').open) {
         const have = new Set(pdft.files.map((f) => pathKey(f.path)));
@@ -1670,11 +2143,19 @@
     $('#settings-close').addEventListener('click', () => el.settings.close());
     el.settings.addEventListener('click', (e) => { if (e.target === el.settings) el.settings.close(); });
     $$('input[name="openAction"]', el.settings).forEach((r) => r.addEventListener('change', () => { if (r.checked) saveSettings({ openAction: r.value }); }));
+    $('#opt-tab-groups').addEventListener('change', (e) => { saveSettings({ tabGroups: e.target.checked }); });
+    $('#opt-update-auto').addEventListener('change', (e) => { saveSettings({ update: { auto: e.target.checked } }); });
+    $('#btn-update-check').addEventListener('click', actUpdateCheck);
+    $('#update-notes').addEventListener('click', showUpdateNotes);
+    $('#update-get').addEventListener('click', actUpdateGet);
+    $('#update-skip').addEventListener('click', () => call(K.update.skip()).catch(showError));
+    $('#update-cancel').addEventListener('click', () => call(K.update.cancel()).catch(showError));
     $('#btn-assoc-settings').addEventListener('click', actAssocSettings);
     $('#diff-close').addEventListener('click', () => $('#dlg-diff').close());
     $('#btn-tools').addEventListener('click', (e) => { e.stopPropagation(); toggleTools(); });
     $('#tool-pii').addEventListener('click', openPii);
     $('#tool-batch').addEventListener('click', openBatch);
+    bindMerge();
     $('#tool-pdf').addEventListener('click', openPdfTools);
     $$('#pdf-action button').forEach((b) => b.addEventListener('click', () => { pdft.action = b.dataset.action; renderPdfTools(); }));
     $('#pdf-add').addEventListener('click', async () => {
@@ -1703,6 +2184,7 @@
     $('#batch-add-files').addEventListener('click', async () => { try { batchAdd(await call(K.batch.pick({ kind: 'files' }))); } catch (err) { showError(err); } });
     $('#batch-add-folder').addEventListener('click', async () => { try { batchAdd(await call(K.batch.pick({ kind: 'folder' }))); } catch (err) { showError(err); } });
     $('#batch-recursive').addEventListener('change', () => renderBatchSetup());
+    $('#batch-overwrite').addEventListener('change', () => renderBatchSetup());
     $$('input[name="batch-out"]').forEach((r) => r.addEventListener('change', async () => {
       if (r.value === 'dir' && r.checked && !batch.outDir) {
         try { batch.outDir = (await call(K.batch.pickOut())) ?? ''; } catch (err) { showError(err); }
@@ -1757,15 +2239,18 @@
     K.on.menu((cmd) => {
       if (cmd === 'open') pickFile();
       else if (cmd === 'new') openNewDoc();
-      else if (cmd === 'edit') { if (state.doc) actEdit(); }
+      else if (cmd === 'edit') { if (state.doc && !$('#dlg-merge').open) actEdit(); } // 편집 탭으로 바뀌면 만들기 창도 함께 없어진다
       else if (cmd === 'refresh') { if (state.doc) refreshPreview({ reason: 'manual' }); }
       else if (cmd === 'settings') openSettings('ai');
       else if (cmd === 'pii') openPii();
       else if (cmd === 'batch') openBatch();
+      else if (cmd === 'merge') openMerge();
       else if (cmd === 'pdftools') openPdfTools();
       else if (cmd === 'print') actPrint();
     });
     K.on.batchProgress(onBatchProgress);
+    K.on.mergeProgress(onMergeProgress);
+    K.on.updateState(renderUpdate);
     K.on.toast((t) => {
       toast(String(t?.message ?? ''), { type: t?.type ?? 'info' });
       // 확인용 캡처: 인수로 받은 파일을 못 열었으면 알림이 뜬 화면을 찍고 실패로 끝낸다
@@ -1796,6 +2281,7 @@
     state.providersReady = loadProviders(false);
     renderRecent(init.recent);
     loadLastSession();
+    renderUpdate(init.update);
     if (init.doc) onDocOpened(init.doc);
     else { renderTopbar(); renderStatus(); }
     // 열 파일 없이 시작한 확인용 캡처는 빈 화면을 찍는다

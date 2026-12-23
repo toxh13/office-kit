@@ -108,15 +108,17 @@ export function verifyConversion(src, out) {
 /**
  * 한꺼번에 바꾸기. items: collectHwpFiles().items
  * opts: outDir(없으면 원본 옆), overwrite(같은 이름 .hwpx가 있으면 덮어쓰기), onProgress({ index, total, result }), isCancelled(),
+ *   onReplace(out): 있던 .hwpx를 바꾸기 바로 전 (앱이 버전으로 남긴다. 던지면 그 파일은 바꾸지 않는다),
  *   plan(planBatchOutputs 결과: 저장 경로를 미리 확인한 경우 그 경로를 그대로 쓴다)
  * → { results: [{ src, out, status, engine?, notes, pages?, tables?, error? }], summary: { ok, check, skipped, fail, total, cancelled } }
  */
-export async function convertHwpBatch(items, { outDir, overwrite = false, onProgress, isCancelled, convert = convertDocument, plan } = {}) {
+export async function convertHwpBatch(items, { outDir, overwrite = false, onProgress, onReplace, signal, isCancelled = () => !!signal?.aborted, convert = convertDocument, plan } = {}) {
   const results = [];
   let cancelled = false;
   // 같은 이름이 겹치면 뒤에 오는 쪽에 (2), (3)을 붙여 앞의 결과나 이미 있는 다른 파일을 덮어쓰지 않는다
   const outputs = Array.isArray(plan) && plan.length === items.length ? plan : planBatchOutputs(items, outDir);
   for (let i = 0; i < items.length; i++) {
+    await new Promise((done) => setImmediate(done)); // 앱이 진행 상황과 멈추기를 받을 틈
     if (isCancelled?.()) { cancelled = true; break; }
     const { src } = items[i];
     const { out, renamed } = outputs[i];
@@ -129,13 +131,15 @@ export async function convertHwpBatch(items, { outDir, overwrite = false, onProg
       const tmp = join(dirname(out), `~officekit-${randomBytes(4).toString('hex')}.hwpx`);
       try {
         mkdirSync(dirname(out), { recursive: true });
-        const c = await convert(src, tmp);
+        const c = await convert(src, tmp, { signal });
         const v = verifyConversion(src, tmp);
         if (!v.reopen) throw new Error(v.notes[0]);
+        if (onReplace && existsSync(out)) onReplace(out);
         renameSync(tmp, out);
         r = { src, out, status: v.same ? 'ok' : 'check', engine: c?.engine ?? null, pages: v.pages, tables: v.tables, notes: v.notes };
       } catch (err) {
         try { rmSync(tmp, { force: true }); } catch {}
+        if (err?.code === 'STOPPED') { cancelled = true; break; } // 차례를 기다리다 멈췄다: 시작하지 않은 파일이다
         const msg = String(err?.message ?? err);
         const note = /EBUSY|EPERM|EACCES/.test(err?.code ?? msg) ? '저장하지 못했어요 — 같은 이름의 파일이 열려 있거나 쓰기 권한이 없어요'
           : /UNSUPPORTED_FILE_FORMAT|유효하지 않은 파일|지원하지 않는 포맷/i.test(msg) ? '한글 문서가 아니거나 손상된 파일이에요 (또는 지원하지 않는 옛 한글 형식)'

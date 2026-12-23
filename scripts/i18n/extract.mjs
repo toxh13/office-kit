@@ -15,14 +15,14 @@ const OUT = join(ROOT, 'src', 'app', 'i18n', 'strings.json');
 /** 번역할 파일 (앱 화면에 글이 나오는 곳) */
 export const SOURCES = [
   'src/app/renderer/index.html', 'src/app/renderer/core.js', 'src/app/renderer/doc-actions.js', 'src/app/renderer/home.js', 'src/app/renderer/panel.js',
-  'src/app/renderer/target-chips.js', 'src/app/renderer/tabstrip.html', 'src/app/renderer/tabstrip.js',
-  'src/app/main.mjs', 'src/app/editor-window.mjs', 'src/app/store.mjs',
+  'src/app/renderer/target-chips.js', 'src/app/renderer/merge-view.js', 'src/app/renderer/tabstrip.html', 'src/app/renderer/tabstrip.js',
+  'src/app/main.mjs', 'src/app/updater.mjs', 'src/app/editor-window.mjs', 'src/app/store.mjs',
   'src/app/editor/host.html', 'src/app/editor/host.js',
   'src/app/office-editor/host.html', 'src/app/office-editor/host.js',
   'src/setup/fileassoc.mjs', 'src/setup/integrations.mjs', 'src/setup/hancom.mjs',
-  'src/core/index.mjs', 'src/core/create.mjs', 'src/core/templates.mjs', 'src/core/pii.mjs', 'src/core/batch.mjs',
+  'src/core/index.mjs', 'src/core/create.mjs', 'src/core/templates.mjs', 'src/core/pii.mjs', 'src/core/batch.mjs', 'src/core/merge.mjs',
   'src/core/diff.mjs', 'src/core/pdffile.mjs', 'src/core/pdftools.mjs', 'src/core/hwppdf.mjs', 'src/core/com.mjs',
-  'src/core/officefile.mjs', 'src/core/hwp.mjs', 'src/core/render.mjs',
+  'src/core/officefile.mjs', 'src/core/atomic.mjs', 'src/core/hwp.mjs', 'src/core/hwpxsection.mjs', 'src/core/render.mjs',
   'src/app/ai.mjs',
 ];
 

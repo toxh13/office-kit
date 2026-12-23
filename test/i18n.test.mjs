@@ -43,6 +43,20 @@ test('번역기: 그대로 맞추기, 앞뒤 빈칸·줄바꿈, 자리 틀 (자�
   assert.equal(compile({ '{0} {1}': '{1} {0}' }, 'en').t('가 나'), '가 나');
 });
 
+test('번역기: 따옴표 안에 든 글(파일·시트 이름)은 번역하지 않는다', () => {
+  const tr = compile({
+    '시트 {0}': 'Sheet {0}', '저장': 'Save', '저장하지 못했습니다: {0}': "Couldn't save: {0}", '{0} 열기': 'Open {0}',
+    '‘{0}’ 파일이 이미 있습니다. 바꿀까요?': '‘{0}’ already exists. Replace it?', "필드 '{0}' 채우기": "Fill in field '{0}'",
+    '‘{0}’ 파일을 읽지 못했습니다: {1}': "Couldn't read ‘{0}’: {1}", '쪽 번호를 알아볼 수 없습니다: "{0}" (예: {1})': 'Bad page number: "{0}" (e.g. {1})',
+  }, 'en');
+  assert.equal(tr.t('‘시트 2.xlsx’ 파일이 이미 있습니다. 바꿀까요?'), '‘시트 2.xlsx’ already exists. Replace it?');
+  assert.equal(tr.t("필드 '시트 2' 채우기"), "Fill in field '시트 2'");
+  assert.equal(tr.t('쪽 번호를 알아볼 수 없습니다: "저장" (예: 저장)'), 'Bad page number: "저장" (e.g. Save)');
+  assert.equal(tr.t('저장하지 못했습니다: ‘시트 2.xlsx’ 파일을 읽지 못했습니다: 저장'), "Couldn't save: Couldn't read ‘시트 2.xlsx’: Save", '속에 든 문장은 번역한다');
+  assert.equal(tr.t('‘시트 {1}.xlsx’ 파일을 읽지 못했습니다: 저장'), "Couldn't read ‘시트 {1}.xlsx’: Save", '이름에 든 {1}은 자리가 아니다');
+  assert.equal(tr.t('저장하지 못했습니다: ‘시트 2 열기’'), "Couldn't save: ‘시트 2 열기’", '자리 글 전체가 따옴표 안');
+});
+
 test('main 번역: 알림 창 옵션·메뉴·언어 고르기', () => {
   const t = (s) => ({ '확인': 'OK', '취소': 'Cancel', '파일': 'File', '끝내기': 'Quit', 'PDF 문서': 'PDF document', '저장할까요?': 'Save?' }[s] ?? s);
   const o = localizeDialogOptions({ title: '저장할까요?', buttons: ['확인', '취소'], filters: [{ name: 'PDF 문서', extensions: ['pdf'] }], defaultPath: 'C:\\문서.pdf' }, t);
@@ -82,4 +96,26 @@ test('일본어 사전에 한국어가 남지 않는다 (지침처럼 번역하�
   const rich = [...html.matchAll(/data-i18n-rich[^>]*>([\s\S]*?)<\/p>/g)].map((m) => m[1].replace(/\s+/g, ' ').trim());
   assert.ok(rich.length >= 4);
   for (const k of rich) assert.ok(Object.hasOwn(ja, k) && Object.hasOwn(loadDictionary('en'), k), k.slice(0, 30));
+});
+
+test('탭 줄의 홈, 최근 문서 고정 단추, 모델 칸 안내가 끝까지 번역된다', () => {
+  const root = new URL('../src/app/', import.meta.url);
+  for (const lang of ['en', 'ja']) {
+    const tr = compile(JSON.parse(readFileSync(new URL(`i18n/${lang}.json`, root), 'utf8')), lang);
+    // 화면 코드가 만드는 글 그대로
+    for (const s of ['홈', '‘a.docx’ 고정', '‘a.docx’ 고정 풀기', '기본 모델', '기본 모델 (예: gpt-5)', '기본 모델 (예: sonnet, opus)']) {
+      const out = tr.t(s);
+      assert.ok(!HAN.test(out), `${lang}: ${s} → ${out}`);
+    }
+  }
+  const home = readFileSync(new URL('renderer/home.js', root), 'utf8');
+  for (const s of ['`‘${r.name}’ 고정 풀기`', '`‘${r.name}’ 고정`', '`기본 모델 (${MODEL_EXAMPLE[p.id]})`']) assert.ok(home.includes(s), s);
+});
+
+
+// Regression: 설정 제목 '탭'이 한 글자라 조사로 보고 사전에서 빠져 en/ja 화면에 한국어로 남음 (ship review 2026-12-06)
+test('사전: 한 글자 화면 글 \'탭\'(설정 제목)은 조사로 건너뛰지 않고 영어·일본어로 바뀐다', () => {
+  assert.equal(skipKey('탭'), false);
+  assert.equal(loadDictionary('en')['탭'], 'Tabs');
+  assert.equal(loadDictionary('ja')['탭'], 'タブ');
 });

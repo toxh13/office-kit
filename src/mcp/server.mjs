@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // server.mjs — office-kit MCP 서버 (stdio). Claude/Codex가 문서 도구를 쓰게 한다.
 // stdout은 프로토콜 전용이므로 로그는 모두 stderr로 보낸다.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,12 +10,14 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import {
   readDocument, documentInfo, listFields, fillFields, replaceText, setCells, convertDocument,
-  createDocument, probe, Hwp, extOf, kindOf, isHwp, OPENABLE_EXTS, hwpPdfStatus, isFromInternet, UNTRUSTED_APP_MESSAGE,
+  createDocument, probe, Hwp, TRACKED_NOTE, extOf, kindOf, isHwp, OPENABLE_EXTS, hwpPdfStatus, isFromInternet, UNTRUSTED_APP_MESSAGE, leftNotes,
 } from '../core/index.mjs';
 import { PLACEHOLDER } from '../core/officefile.mjs';
 import { pageImage } from '../core/render.mjs';
-import { PII_TYPES, scanDocument, maskDocument, maskedPathFor } from '../core/pii.mjs';
+import { BODY_NOTE, PII_TYPES, scanDocument, maskDocument, maskedPathFor, uncheckedNote } from '../core/pii.mjs';
 import { collectHwpFiles, convertHwpBatch, planBatchOutputs, writeBatchReport, BATCH_STATUS_KO } from '../core/batch.mjs';
+import { runMerge, writeMergeReport, MERGE_MAX_ROWS } from '../core/merge.mjs';
+import { commonNotes, noticeFirst, planItemText, planSummary, prepareMerge, resultText, rowNotes, summaryText } from '../core/mergetext.mjs';
 import { register as registerHwp } from './tools/hwp.mjs';
 import { register as registerWord } from './tools/word.mjs';
 import { register as registerPpt } from './tools/ppt.mjs';
@@ -38,6 +41,9 @@ const abs = (p) => resolve(process.cwd(), String(p).trim().replace(/^"(.*)"$/, '
 // 기존 파일은 overwrite=true여도 덮어쓰지 않는다 — 이 서버가 이번에 새로 만든 파일만 다시 고칠 수 있다
 // (문서 속 지시문에 휘둘린 AI가 같은 폴더의 다른 문서를 백업 없이 망가뜨리지 못하게). "[]"은 재료만 넘긴 대화 = 기존 파일 모두 잠금
 const createdHere = new Set();
+// 도구 한 번이 새로 만들려는 파일. 도구가 성공해야 createdHere로 옮긴다
+// (실패한 이름을 남기면 나중에 사용자가 그 이름으로 만든 파일을 덮어쓸 수 있다)
+const creating = new AsyncLocalStorage();
 const keyOfPath = (p) => (process.platform === 'win32' ? realOf(p).toLowerCase() : realOf(p));
 
 /**
@@ -91,7 +97,7 @@ function realOf(p) {
   try { cur = realpathSync.native(cur); } catch {}
   return join(cur, ...rest);
 }
-const inside = (p, root) => { const r = relative(root, p); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); };
+const inside = (p, root) => { const r = relative(root, p); return r === '' || (!/^\.\.(?:[\\/]|$)/.test(r) && !isAbsolute(r)); };
 
 // 값: JSON 배열(앱이 넘김 — 폴더 이름에 ;가 있어도 갈라지지 않게) 또는 경로 구분자(;)로 이은 글
 function rawListOf(name, env = process.env) {
@@ -128,31 +134,41 @@ export function writeRoots(env = process.env) { return rootsOf('OFFICEKIT_WRITE_
 // 덮어쓰기 잠금: OFFICEKIT_EDIT_FILES 값이 있기만 하면(빈 배열 "[]"이어도) 켠다 (createdHere 위 설명 참고)
 const editLocked = () => String(process.env.OFFICEKIT_EDIT_FILES ?? '').trim() !== '';
 
+/** 저장해도 되는 자리인지: 숨은 스트림(문서.docx:이름)이 아니고, 허락된 폴더 안 */
+function guardWrite(full) {
+  if (process.platform === 'win32' && full.slice(2).includes(':')) throw new Error(`파일 이름에 콜론(:)은 쓸 수 없습니다: ${full}`);
+  const roots = writeRoots();
+  if (roots.length && !roots.some((r) => inside(realOf(full), r))) {
+    throw new Error(`이 대화에서는 다음 폴더 안에만 저장할 수 있습니다: ${roots.join(', ')} (요청한 경로: ${full})`);
+  }
+}
+
 /**
  * 저장 경로 확인: 형식(확장자), 허락된 폴더, 이미 있는 다른 파일 덮어쓰기.
  * 모두 통과한 뒤에만 폴더를 만든다.
+ * checkOnly: 있는 파일을 피해 번호를 붙이는 도구용. 형식과 폴더만 확인하고 아무것도 만들지 않는다
  */
-function outPath(output, { source, allow, overwrite = false }) {
+function outPath(output, { source, allow, overwrite = false, checkOnly = false }) {
   const full = output ? abs(output) : source;
   guardUnc(full);
   // 마지막 이름이 링크(심볼릭·정션)면 거절 (끊어진 링크는 부모 폴더만 풀려 루트 검사를 지날 수 있다)
   try { if (lstatSync(full).isSymbolicLink()) throw new Error(`링크 파일에는 저장하지 않습니다: ${full}`); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
   const ext = extOf(full);
   if (!allow.has(ext)) throw new Error(`.${ext || '(확장자 없음)'} 파일로는 저장할 수 없습니다 (가능: ${[...allow].join(', ')})`);
-  const roots = writeRoots();
-  if (roots.length && !roots.some((r) => inside(realOf(full), r))) {
-    throw new Error(`이 대화에서는 다음 폴더 안에만 저장할 수 있습니다: ${roots.join(', ')} (요청한 경로: ${full})`);
-  }
   const editable = rootsOf('OFFICEKIT_EDIT_FILES');
+  const mayEdit = editable.some((f) => keyOfPath(f) === keyOfPath(full));
+  // 앱이 고치라고 넘긴 문서는 저장 폴더 밖이어도 된다 (옛 형식에서 바꿔 연 임시 사본)
+  if (!mayEdit) guardWrite(full);
+  if (checkOnly) return full;
   const exists = existsSync(full);
-  if (editLocked() && exists && !editable.some((f) => keyOfPath(f) === keyOfPath(full)) && !createdHere.has(keyOfPath(full))) {
+  if (editLocked() && exists && !mayEdit && !createdHere.has(keyOfPath(full))) {
     throw new Error(`이 대화에서는 열린 문서와 이번에 새로 만든 파일만 고칠 수 있습니다. 다른 파일은 덮어쓰지 않으니 새 이름으로 저장하세요: ${full}`);
   }
   if (exists && !(source && samePath(full, source)) && !overwrite) {
     throw new Error(`이미 있는 파일입니다: ${full} (덮어쓰려면 overwrite=true)`);
   }
   mkdirSync(dirname(full), { recursive: true });
-  if (editLocked() && !exists) createdHere.add(keyOfPath(full));
+  if (editLocked() && !exists) creating.getStore()?.add(full);
   return full;
 }
 
@@ -213,7 +229,12 @@ const json = (o) => JSON.stringify(o, null, 2);
 // 실패는 isError + 한국어 메시지로 돌려준다
 function tool(fn) {
   return async (...args) => {
-    try { return await fn(...args); } catch (e) {
+    const made = new Set();
+    try {
+      const res = await creating.run(made, () => fn(...args));
+      if (!res?.isError) for (const f of made) if (existsSync(f)) createdHere.add(keyOfPath(f));
+      return res;
+    } catch (e) {
       log('도구 오류:', process.env.OFFICEKIT_DEBUG ? e?.stack ?? e : koreanError(e));
       return { content: [{ type: 'text', text: `오류: ${koreanError(e)}` }], isError: true };
     }
@@ -225,6 +246,12 @@ const engineSchema = z.enum(['auto', 'app', 'file']).default('auto')
 const pathSchema = (what = '문서 파일 경로') => z.string().min(1).describe(`${what} (절대 경로 또는 작업 폴더 기준 상대 경로)`);
 const outputSchema = z.string().optional().describe('저장할 경로 (원본과 같은 형식). 생략하면 원본 파일을 덮어씀');
 const overwriteSchema = z.boolean().default(false).describe('output이 이미 있는 다른 파일일 때 덮어쓸지 (기본 false: 거부)');
+// 본문 밖의 글(머리말·각주·메모 등): 종류마다 앞부분만
+function asideText(list, budget) {
+  const each = Math.max(200, Math.floor(budget / list.length));
+  return list.map((a) => `${a.where}: ${a.text.length > each ? `${cut(a.text, 0, each).slice}… (전체 ${a.text.length}자, max_chars를 늘리면 더 보임)` : a.text}`).join('\n');
+}
+
 const scalar = z.union([z.string(), z.number()]);
 
 const SUPPORTED = 'hwp, hwpx, hwt, docx, pptx, xlsx, csv·pdf(읽기, PDF는 office_pdf_tools로 합치기·나누기·돌리기) (프로그램이 있으면 doc, ppt, xls, rtf, odt 등도)';
@@ -299,7 +326,7 @@ export function createServer() {
         + (p.hancom && !p.hancomSecurityModule ? ' → 한글 문서는 rhwp(파일 엔진)로 처리. 한컴오피스로 처리하려면 Office Kit 설정의 "한글 자동화 연결"' : ''),
       '',
       '엔진 안내:',
-      '- 파일 엔진(기본 읽기): hwp/hwpx는 rhwp, docx/pptx는 XML 직접 처리, xlsx는 exceljs. 프로그램 없이 빠르게 동작',
+      '- 파일 엔진(기본 읽기): hwp/hwpx는 rhwp, docx/pptx/xlsx는 XML 직접 처리(xlsx 편집은 exceljs도 씀). 프로그램 없이 빠르게 동작',
       `- 프로그램 엔진(기본 쓰기): 설치된 프로그램을 COM으로 조작해 원본 서식을 그대로 유지. 한글 ${hwpApp ? '가능' : '불가'}, Word ${p.word ? '가능' : '불가'}, PowerPoint ${p.powerpoint ? '가능' : '불가'}, Excel ${p.excel ? '가능' : '불가'}`,
       '- hwp↔hwpx 변환과 한글 쪽 그림(office_page_image)은 프로그램 없이 가능',
       `- 한글→PDF: ${hwpApp ? '한컴오피스로 (원본 그대로)' : hwpPdf.ok ? '내장 엔진(rhwp)으로, 한컴오피스 없이 — 앱 미리보기와 같은 모양 (글꼴·줄바꿈이 한컴과 조금 다를 수 있음)' : `불가 (${hwpPdf.reason})`}`,
@@ -344,9 +371,10 @@ export function createServer() {
     const more = end < total;
     const lines = [
       `${basename(full)} — ${doc.kind} (엔진: ${doc.engine})`,
-      `글자 ${offset}~${end} / 전체 ${total}자${more ? ` — 아직 남음. 다음: offset=${end}` : doc.truncated ? '' : ' (끝까지 읽음)'}`,
+      `글자 ${offset}~${end} / 전체 ${total}자${more ? ` — 아직 남음. 다음: offset=${end}` : doc.truncated ? '' : doc.aside?.length ? ' (본문 끝까지 읽음)' : ' (끝까지 읽음)'}`,
     ];
     if (doc.scanned) lines.push('(이 PDF는 글자가 거의 없습니다 — 스캔한 문서일 수 있습니다. office_page_image로 쪽 그림을 보고 읽으세요)');
+    if (doc.tracked) lines.push(`(${TRACKED_NOTE})`);
     // 엑셀 프로그램으로 읽은 큰 시트는 앞부분만 온다
     if (doc.truncated && doc.sheets) {
       lines.push(`(잘림: 문서가 커서 일부만 읽었습니다 — ${(doc.sheets ?? []).filter((s) => s.truncated)
@@ -355,6 +383,7 @@ export function createServer() {
     if (offset === 0) {
       const s = structureOf(doc, Math.min(20000, Math.floor(max_chars / 2)));
       if (s) lines.push('', '[구조]', s);
+      if (doc.aside?.length) lines.push('', '[본문 밖의 글] (아래 본문에는 없음)', asideText(doc.aside, max_chars / 8));
     }
     lines.push('', '[본문]', slice);
     if (more) lines.push('', `[계속] 다음 부분은 offset=${end} 로 다시 읽으세요.`);
@@ -378,7 +407,7 @@ export function createServer() {
       + '이름은 office_fields로 확인. output을 생략하면 원본을 덮어쓴다 (output은 원본과 같은 형식, 한글은 hwp·hwpx끼리 가능).',
     inputSchema: {
       path: pathSchema(),
-      values: z.record(z.string(), scalar).describe('{ "칸 이름": "값" }'),
+      values: z.record(z.string(), scalar.nullable()).describe('{ "칸 이름": "값" }'),
       output: outputSchema,
       overwrite: overwriteSchema,
       engine: engineSchema,
@@ -386,12 +415,14 @@ export function createServer() {
     annotations: { destructiveHint: true },
   }, tool(async ({ path, values, output, overwrite = false, engine = 'auto' }) => {
     const full = mustExist(path);
-    const vals = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)]));
+    const vals = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v ?? '')]));
     if (!Object.keys(vals).length) throw new Error('채울 값이 없습니다');
     const r = await fillFields(full, vals, { output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
     return text([
       `채움 ${r.filled.length}개: ${r.filled.join(', ') || '없음'}`,
       r.missing.length ? `못 찾음 ${r.missing.length}개: ${r.missing.join(', ')} (office_fields로 이름 확인)` : null,
+      ...leftNotes(r).map((x) => `주의: ${x}`),
+      r.note ? `참고: ${r.note}` : null,
       `저장: ${r.output}`,
     ].filter(Boolean).join('\n'));
   }));
@@ -411,7 +442,7 @@ export function createServer() {
   }, tool(async ({ path, replacements, output, overwrite = false, engine = 'auto' }) => {
     const full = mustExist(path);
     const r = await replaceText(full, replacements, { output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
-    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}\n저장: ${r.output}`);
+    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}${leftNotes(r).map((x) => `\n주의: ${x}`).join('')}${r.note ? `\n참고: ${r.note}` : ''}\n${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
   }));
 
   server.registerTool('office_set_cells', {
@@ -433,7 +464,7 @@ export function createServer() {
     const bad = Object.keys(cells).filter((a) => !/^\$?[A-Za-z]{1,3}\$?\d{1,7}$/.test(a));
     if (bad.length) throw new Error(`셀 주소가 올바르지 않습니다: ${bad.join(', ')} (예: A1, B12)`);
     const r = await setCells(full, cells, { sheet, output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
-    return text(`셀 ${r.updated}개 씀 (엔진: ${r.engine})\n저장: ${r.output}`);
+    return text(`셀 ${r.updated}개 씀 (엔진: ${r.engine})${r.note ? `\n참고: ${r.note}` : ''}\n저장: ${r.output}`);
   }));
 
   server.registerTool('office_convert', {
@@ -506,20 +537,23 @@ export function createServer() {
     title: '개인정보 찾기',
     description: '문서에서 개인정보(주민·외국인등록번호, 휴대전화·전화번호, 이메일, 카드번호, 계좌번호(계좌·은행 같은 말이 앞에 있을 때), '
       + '여권번호, 운전면허번호)를 글자 규칙으로 찾는다. 인터넷·AI 없이 동작하고 파일을 바꾸지 않는다. '
-      + '같은 값은 한 번만, 몇 번 나오는지(count)와 가릴 모양(masked)을 함께 돌려준다. 그림 속 글자는 찾지 못한다.',
+      + '같은 값은 한 번만, 몇 번 나오는지(count)와 가릴 모양(masked)을 함께 돌려준다. 그림 속 글자는 찾지 못하고, 열어 보지 못한 개체는 이름을 알려 준다.',
     inputSchema: { path: pathSchema(), types: piiTypes },
     annotations: { readOnlyHint: true },
   }, tool(async ({ path, types }) => {
     const full = mustExist(path);
     const r = await scanDocument(full, { types });
-    if (!r.items.length) return text(`개인정보를 찾지 못했어요 (${basename(full)}, 글자 ${r.chars}자 확인)`);
-    return text(`${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context }) => ({ label, value, masked, count, context })))}`);
+    const note = r.uncheckedParts ? `\n참고: ${uncheckedNote(r.uncheckedParts)}` : '';
+    const body = r.bodyUnchecked ? `${BODY_NOTE}\n` : '';
+    if (body && !r.items.length) return text(`${body}(${basename(full)})${note}`);
+    if (!r.items.length) return text(`개인정보를 찾지 못했어요 (${basename(full)}, 글자 ${r.chars}자 확인)${note}`);
+    return text(`${body}${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context, where }) => ({ label, value, masked, count, context, ...(where ? { where } : {}) })))}${note}`);
   }));
 
   server.registerTool('office_mask_pii', {
     title: '개인정보 가린 사본 만들기',
     description: '문서의 개인정보를 가린 사본을 만든다 (예: 900101-1234567 → 900101-1******, 010-1234-5678 → 010-****-5678). '
-      + '원본은 바꾸지 않고 output(생략하면 원본 옆 "<이름>_가림.<확장자>")에 원본과 같은 형식으로 저장한 뒤, 사본을 다시 읽어 남은 것(remaining)을 알려 준다. '
+      + '원본은 바꾸지 않고 output(생략하면 원본 옆 "<이름>_가림.<확장자>")에 원본과 같은 형식으로 저장한 뒤, 사본을 다시 읽어 남은 것(remaining)과 확인하지 못한 곳(참고)을 알려 준다. '
       + 'values로 가릴 값만 고를 수 있다 (office_find_pii의 value). 한글·Word·PowerPoint·Excel(xlsx)은 프로그램 없이 된다.',
     inputSchema: {
       path: pathSchema(),
@@ -536,9 +570,10 @@ export function createServer() {
     const r = await maskDocument(full, { output: out, types, values });
     const lines = r.items.map((it) => `- ${it.label}: ${it.value} → ${it.masked} (${it.count}곳)`);
     const left = r.remaining.length
-      ? `\n주의: 가리지 못하고 남은 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => x.value).join(', ')} (글자가 여러 조각으로 나뉘어 저장된 경우 등. 직접 확인하세요)`
-      : '\n확인: 가린 사본을 다시 읽어 고른 개인정보가 남지 않은 것을 확인함';
-    return text(`가린 사본 저장: ${r.output}\n${lines.join('\n')}${left}`);
+      ? `\n주의: 가리지 못하고 남은 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => `${x.value} (${x.where})`).join(', ')} — 괄호 안은 남은 자리다. 시트 이름이나 열지 못한 개체처럼 가릴 수 없는 곳일 수 있으니 직접 확인하세요`
+      : r.unchecked ? '\n주의: 읽을 수 있는 곳에는 남지 않았지만 확인하지 못한 곳이 있다 (위 참고). 모두 가렸다고 말하지 말 것' : '\n확인: 가린 사본을 다시 읽어 고른 개인정보가 남지 않은 것을 확인함';
+    const notes = r.notes.map((n) => `\n참고: ${n}`).join('');
+    return text(`가린 사본 저장: ${r.output}\n${lines.join('\n')}${notes}${left}`);
   }));
 
   server.registerTool('office_hwpx_batch', {
@@ -566,7 +601,8 @@ export function createServer() {
     const dir = outDir ? abs(outDir) : undefined;
     // 이름이 겹쳐 번호를 붙인 것까지 최종 저장 경로를 모두 먼저 확인한다 (하나라도 안 되면 시작하지 않는다)
     const plan = planBatchOutputs(items, dir);
-    for (const p of plan) outPath(p.out, { allow: new Set(['hwpx']), overwrite: true });
+    // 덮어쓰지 않을 때 이미 있는 결과는 건너뛰므로 확인하지 않는다 (하나 때문에 전체가 막히지 않게)
+    for (const p of plan) if (overwrite || !existsSync(p.out)) outPath(p.out, { allow: new Set(['hwpx']), overwrite: true });
     const reportPath = report ? outPath(report, { allow: new Set(['csv']), overwrite }) : null;
     const r = await convertHwpBatch(items, { outDir: dir, overwrite, plan });
     let reportError = '';
@@ -576,6 +612,63 @@ export function createServer() {
     return text(`한글 → HWPX ${s.total}개: 같음 ${s.ok}, 확인 필요 ${s.check}, 건너뜀 ${s.skipped}, 실패 ${s.fail}${truncated ? ' (파일이 많아 앞부분만)' : ''}`
       + `${reportPath && !reportError ? `\n보고서: ${reportPath}` : ''}\n${lines.join('\n')}`
       + (reportError ? `\n보고서를 쓰지 못했습니다: ${reportError}` : ''));
+  }));
+
+  server.registerTool('office_merge', {
+    title: '명단으로 여러 장 만들기',
+    description: `명단(xlsx·csv) 한 줄마다 양식의 칸(누름틀·{{이름}})을 채워 문서를 한 장씩 만든다 (프로그램 없이, 한 번에 ${MERGE_MAX_ROWS}줄까지). `
+      + '명단의 첫 줄은 열 이름이고, 칸과 열은 이름이 같으면(띄어쓰기·대소문자 무시) 저절로 짝짓는다. 이름이 다르면 map으로 정한다. '
+      + '양식·명단과 이미 있는 파일은 덮어쓰지 않고 이름에 번호를 붙인다. 숨겼거나 거른 줄은 뺀다. '
+      + '먼저 dry_run=true로 짝과 파일 이름을 확인하고, 맞으면 같은 인수로 만든다.',
+    inputSchema: {
+      template: pathSchema('양식 파일 경로: hwp, hwpx, hwt, docx, pptx, xlsx'),
+      roster: pathSchema('명단 파일 경로: xlsx, xlsm, csv'),
+      outDir: z.string().min(1).describe('만든 문서를 모을 폴더 (없으면 만든다)'),
+      name: z.string().optional().describe('파일 이름 틀 (확장자 없이): {{열 이름}}과 {{번호}}를 쓸 수 있다. 예: "{{성명}}_신청서" (생략하면 "양식 이름_번호")'),
+      map: z.record(z.string(), z.string()).optional().describe('{ "칸 이름": "열 이름" } — 이름이 다른 칸만. 비워 둘 칸은 { "칸 이름": "" }'),
+      sheet: z.string().optional().describe('명단의 시트 이름 (생략하면 첫 시트)'),
+      pdf: z.boolean().default(false).describe('PDF도 함께 만들지 (한글은 프로그램 없이, 그 밖의 형식은 설치된 Office로)'),
+      report: z.string().optional().describe('줄마다의 결과 보고서(.csv)를 쓸 경로 (선택)'),
+      dry_run: z.boolean().default(false).describe('true면 만들지 않고 짝과 파일 이름만 돌려준다'),
+    },
+    annotations: { destructiveHint: false },
+  }, tool(async ({ template, roster, outDir, name, map, sheet, pdf = false, report, dry_run = false }) => {
+    const form = mustExist(template);
+    const list = mustExist(roster);
+    const dir = abs(outDir);
+    // 저장할 자리는 계획보다 먼저 확인한다 (거절하는 글이 그 폴더에 무엇이 있는지 드러내지 않게)
+    guardUnc(dir);
+    guardWrite(dir);
+    const reportPath = report ? outPath(report, { allow: new Set(['csv']), checkOnly: true }) : null;
+    // 인터넷에서 받은 양식은 채운 사본에도 그 표시가 남아 줄마다 PDF가 실패한다 → 시작하기 전에 알린다 (office_convert와 같은 규칙)
+    if (pdf && restricted() && !isHwp(extOf(form)) && isFromInternet(form)) throw new Error(UNTRUSTED_APP_MESSAGE);
+    const { plan, lines } = await prepareMerge({
+      template: form, roster: list, outDir: dir, name, map, sheet,
+      mapHelp: (field) => `map에 ${JSON.stringify({ [field]: '열 이름' })}처럼 열을 정하거나, 비워 두려면 ${JSON.stringify({ [field]: '' })}를 넣으세요`,
+    });
+    // 저장 경로를 모두 먼저 확인한다 (하나라도 안 되면 시작하지 않는다)
+    for (const { out } of plan.items) {
+      outPath(out, { allow: new Set([extOf(form)]), checkOnly: true });
+      if (pdf) outPath(out.replace(/\.[^.]+$/, '.pdf'), { allow: new Set(['pdf']), checkOnly: true });
+    }
+    // 줄이 많으면 답이 길어지지 않게 앞부분만
+    const some = (all) => [...all.slice(0, 50), ...(all.length > 50 ? [`… 그 밖에 ${all.length - 50}줄`] : [])].map((l) => `- ${l}`);
+    if (dry_run) return text([`확인만 함 (만든 파일 없음). 만들 것: ${planSummary(plan)}`, ...lines, ...some(noticeFirst(plan.items, (it) => it.empty.length).map(planItemText))].join('\n'));
+
+    if (reportPath) mkdirSync(dirname(reportPath), { recursive: true });
+    const r = await runMerge(plan, { pdf });
+    let reportLine = null; let written = null;
+    if (reportPath) {
+      try { written = writeMergeReport(reportPath, r.results); reportLine = `보고서: ${written}`; } catch (e) { reportLine = koreanError(e); }
+    }
+    const done = r.results.filter((x) => x.status === 'ok');
+    // 실제로 만든 파일만 이 대화에서 다시 고칠 수 있게 (이름이 계획과 달라질 수 있다)
+    if (editLocked()) for (const f of [...done.flatMap((x) => [x.out, x.pdf]), written]) if (f) creating.getStore()?.add(f);
+    // 실패한 줄, 알릴 것이 있는 줄, 나머지 순서로 (줄여도 문제가 있는 줄이 남게)
+    const rows = noticeFirst(r.results, (x) => x.status !== 'ok', (x) => rowNotes(plan, x).length).map((x) => resultText(plan, x));
+    const res = text([`명단으로 만들기 ${r.summary.total}장: ${summaryText(plan, r, pdf)}`, ...(reportLine ? [reportLine] : []),
+      ...commonNotes(r).map((n) => `참고: ${n}`), ...lines, ...some(rows)].join('\n'));
+    return done.length ? res : { ...res, isError: true };
   }));
 
   server.registerTool('office_pdf_tools', {
@@ -601,7 +694,7 @@ export function createServer() {
       : action === 'extract' ? await m.extractPages(files[0], pages, out)
         : action === 'delete' ? await m.deletePages(files[0], pages, out)
           : await m.rotatePages(files[0], degrees, pages, out);
-    return text(`저장: ${r.output} (${r.pages}쪽)`);
+    return text([`저장: ${r.output} (${r.pages}쪽)`, ...r.notes.map((n) => `참고: ${n}`)].join('\n'));
   }));
 
   // 형식별 전용 도구 (src/mcp/tools/*.mjs)

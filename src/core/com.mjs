@@ -221,7 +221,10 @@ export function killRegisteredOffice(pidDir, processNames = OFFICE_PROCESS_NAMES
   return killed;
 }
 
-function runPs(request, timeoutMs, lockTimeoutMs) {
+// 멈추기(signal)로 시작하지 않은 요청
+const stoppedError = () => Object.assign(new Error('멈춰서 하지 않았습니다'), { code: 'STOPPED' });
+
+function runPs(request, timeoutMs, lockTimeoutMs, signal) {
   const dir = mkdtempSync(join(tmpdir(), 'officekit-'));
   const reqPath = join(dir, 'req.json');
   const resPath = join(dir, 'res.json');
@@ -234,7 +237,7 @@ function runPs(request, timeoutMs, lockTimeoutMs) {
   const pidDir = process.env.OFFICEKIT_COM_PIDDIR || '';
   let registered = null;
   return new Promise((done, fail) => {
-    let stopped = null; // 'timeout' | 'lock'
+    let stopped = null; // 'timeout' | 'lock' | 'signal'
     let timer = null;
     let poll = null;
     let pidPoll = null;
@@ -257,6 +260,7 @@ function runPs(request, timeoutMs, lockTimeoutMs) {
       { windowsHide: true },
       (err, _stdout, stderr) => {
         clearTimeout(timer); clearInterval(poll); clearInterval(pidPoll);
+        signal?.removeEventListener('abort', onAbort);
         try {
           let res = null;
           if (existsSync(resPath)) {
@@ -272,6 +276,7 @@ function runPs(request, timeoutMs, lockTimeoutMs) {
           if (stopped) {
             // 일하다 끊긴 경우만 Office가 떠 있다 (잠금을 기다리는 동안에는 아무것도 띄우지 않음)
             if (killOrphan(pidPath)) removeOwnerFiles(request, since);
+            if (stopped === 'signal') return fail(stoppedError());
             return fail(new Error(stopped === 'lock' ? lockWaitMessage(lockTimeoutMs) : timeoutMessage(request.app, timeoutMs)));
           }
           if (err?.code === 'ENOENT') return fail(new Error('PowerShell을 찾을 수 없어 설치된 프로그램을 쓸 수 없습니다'));
@@ -299,6 +304,9 @@ function runPs(request, timeoutMs, lockTimeoutMs) {
       clearInterval(poll); clearTimeout(timer);
       timer = setTimeout(() => stop('timeout'), timeoutMs);
     };
+    // 멈추기: 잠금을 기다리는 동안만 끊는다. 잠금을 잡고 일하는 중이면 그 문서는 마친다
+    function onAbort() { if (LOCKED_APPS.has(request.app) && !existsSync(startedPath)) stop('signal'); }
+    signal?.addEventListener('abort', onAbort);
     if (LOCKED_APPS.has(request.app)) {
       timer = setTimeout(() => stop('lock'), lockTimeoutMs);
       poll = setInterval(() => { if (!stopped && existsSync(startedPath)) startWork(); }, POLL_MS);
@@ -312,11 +320,22 @@ function runPs(request, timeoutMs, lockTimeoutMs) {
  * office.ps1 요청 하나를 실행한다 (프로세스 안에서는 차례로).
  * timeoutMs: 일하는 시간 제한 — 다른 프로세스의 Office 작업이 끝나기를 기다린 시간은 넣지 않는다.
  * lockTimeoutMs: 그 기다림의 상한 (기본 15분).
+ * signal: 멈추기. 아직 시작하지 않은 요청(앞의 일이나 잠금을 기다리는 중)만 바로 code 'STOPPED'로 끝난다.
  */
-export function comCall(request, { timeoutMs = 120_000, lockTimeoutMs = LOCK_WAIT_MS } = {}) {
-  const job = queue.then(() => runPs(request, timeoutMs, lockTimeoutMs));
+export function comCall(request, { timeoutMs = 120_000, lockTimeoutMs = LOCK_WAIT_MS, signal } = {}) {
+  let begun = false;
+  const job = queue.then(() => {
+    if (signal?.aborted) throw stoppedError();
+    begun = true;
+    return runPs(request, timeoutMs, lockTimeoutMs, signal);
+  });
   queue = job.catch(() => {});
-  return job;
+  if (!signal) return job;
+  return new Promise((done, fail) => {
+    const onAbort = () => { if (!begun) fail(stoppedError()); };
+    if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
+    job.then(done, fail).finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 const NONE = { hancom: false, word: false, powerpoint: false, excel: false, hancomSecurityModule: false };

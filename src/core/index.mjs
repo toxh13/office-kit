@@ -1,17 +1,22 @@
 // index.mjs — 형식과 설치된 프로그램을 보고 엔진을 골라 문서 작업을 한다.
 //   app  엔진: 설치된 한컴/Word/PowerPoint/Excel (원본 그대로, PDF 가능, 느림)
 //   file 엔진: rhwp·ZIP/XML·exceljs (프로그램 불필요, 빠름). 한글→PDF는 rhwp 명령줄 프로그램(hwppdf.mjs)
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, basename, join, resolve } from 'node:path';
-import { Hwp } from './hwp.mjs';
-import { readDocx, readPptx, readXlsx, readCsv, replaceInFile, placeholders, setXlsxCells, PLACEHOLDER } from './officefile.mjs';
+import JSZip from 'jszip';
+import { carryZone, sameFile } from './atomic.mjs';
+import { Hwp, isRefusal, leftNotes } from './hwp.mjs';
+import { TRACKED_NOTE } from './hwpxsection.mjs';
+import { CLEARED_NOTE } from './excel-keep.mjs';
+import { coveredCells, readDocx, readPptx, readXlsx, readCsv, replaceInFile, placeholders, setXlsxCells, writeDocument, PLACEHOLDER } from './officefile.mjs';
+import { leftToken, planPairs } from './pairs.mjs';
 import { comCall, comAppFor, comAvailableFor, probe } from './com.mjs';
 import { createDocument, parseMarkdown } from './create.mjs';
 import { hwpToPdf, hwpPdfStatus, HWP_PDF_NOTE } from './hwppdf.mjs';
 import { readPdf } from './pdffile.mjs';
 
-export { createDocument, parseMarkdown, probe, Hwp, hwpPdfStatus, HWP_PDF_NOTE };
+export { createDocument, parseMarkdown, probe, Hwp, TRACKED_NOTE, isRefusal, leftNotes, hwpPdfStatus, HWP_PDF_NOTE };
 
 // 한글 계열 (hwt는 한글 서식 파일, rhwp로 열린다)
 const HWP_EXTS = new Set(['hwp', 'hwpx', 'hwt']);
@@ -143,8 +148,10 @@ export async function readDocument(path, opts = {}) {
   }
   if (HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
-    try { return { engine: 'rhwp', kind: '한글', text: h.text(), tables: h.tables().map((t) => h.readTable(t)), pages: h.pageCount }; }
-    finally { h.close(); }
+    try {
+      const aside = h.asideTexts();
+      return { engine: 'rhwp', kind: '한글', text: h.text(), tables: h.tables().map((t) => h.readTable(t)), pages: h.pageCount, ...(aside.length ? { aside } : {}), ...(h.tracked ? { tracked: true } : {}) };
+    } finally { h.close(); }
   }
   if (ext === 'pdf') {
     const r = await readPdf(path);
@@ -163,7 +170,7 @@ export async function documentInfo(path) {
     appAvailable: await comAvailableFor(ext), fileEngine: READ_EXTS.has(ext), installed: apps };
   if (HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
-    try { Object.assign(info, { pages: h.pageCount, tables: h.tables().length, fields: h.fields().map((f) => f.name) }); }
+    try { Object.assign(info, { pages: h.pageCount, tables: h.tables().length, fields: h.fields().map((f) => f.name).filter(Boolean) }); }
     finally { h.close(); }
   }
   if (ext === 'pdf') {
@@ -180,9 +187,39 @@ function normalizePairs(pairs) {
     .filter(([f]) => f).map(([f, r]) => [String(f), String(r ?? '')]);
 }
 
+// 이름은 다르지만 원본과 같은 파일(링크)인지. office.ps1은 경로 글자가 같을 때만 제자리 저장으로 보고 쓰기 암호를 확인한다
+const viaLink = (path, output) => !samePath(path, output) && sameFile(path, output);
+
+/**
+ * 임시 폴더에서 한 걸음 이상 고친 뒤 결과 자리에 한 번만 놓는다 — 어느 걸음이 실패해도 원본과 output은 그대로다.
+ * 결과 자리가 원본이면 원본의 사본에 '제자리 저장'을 시킨다 (from = to): 그래야 프로그램이 쓰기 암호를 확인한다.
+ */
+function workspace(path, output) {
+  const dir = mkdtempSync(join(tmpdir(), 'officekit-work-'));
+  const inPlace = sameFile(path, output);
+  let from = path; let n = 0;
+  if (inPlace) {
+    // 오류 글에 원래 이름이 나오게 이름을 살린다 (아주 길면 짧은 이름으로)
+    from = join(dir, basename(path).length > 80 ? `doc.${extOf(path)}` : basename(path));
+    writeFileSync(from, readFileSync(path));
+  }
+  return {
+    /** step(from, to)을 한 뒤 그 결과가 다음 걸음의 from이 된다 */
+    async step(fn) {
+      const to = inPlace ? from : join(dir, `${++n}.${extOf(output)}`);
+      const r = await fn(from, to);
+      from = to;
+      return r;
+    },
+    read: () => readFileSync(from),
+    put() { writeDocument(readFileSync(from), output); carryZone(path, output); },
+    close() { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); },
+  };
+}
+
 /**
  * 찾아 바꾸기. pairs: [[찾을말, 바꿀말], ...] 또는 [{find, replace}]
- * 영문 대소문자를 구분한다 (모든 형식·엔진 같음). → { engine, count, counts: [쌍마다 바꾼 수], output }
+ * 영문 대소문자를 구분하고, 앞 쌍이 넣은 글은 뒤 쌍이 다시 바꾸지 않는다 (모든 형식·엔진 같음). → { engine, count, counts: [쌍마다 바꾼 수], output }
  */
 export async function replaceText(path, pairs, { output, engine } = {}) {
   path = mustExist(path);
@@ -191,28 +228,54 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
   const ext = extOf(path);
   const eng = await pickEngine(path, { engine, write: true });
   checkOutput(path, output, eng);
-  if (eng === 'app') {
-    const res = await comCall({ app: comAppFor(ext), op: 'replace', path, pairs, save: output, saveFormat: extOf(output) });
-    const counts = list(res.counts).map(Number);
-    return { engine: res.engine, count: res.count ?? sum(counts), counts, output };
-  }
-  if (HWP_EXTS.has(ext)) {
+  if (eng !== 'app' && HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
     try {
-      const counts = pairs.map(([f, r]) => h.replace(f, r, { caseSensitive: true }));
-      h.save(output);
-      return { engine: 'rhwp', count: sum(counts), counts, output };
+      const counts = h.replaceAll(pairs);
+      const finds = pairs.map(([f]) => f); const refused = h.refused(finds); const unreached = h.unreached(finds);
+      const note = h.lossNote(output);
+      const how = h.saveChanges(path, output);
+      return { engine: 'rhwp', count: sum(counts), counts, output, ...(how === 'same' ? { unchanged: true } : {}), ...(refused.length ? { refused } : {}), ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) };
     } finally { h.close(); }
   }
-  const counts = await replaceInFile(path, ext, pairs, output);
-  return { engine: 'file', count: sum(counts), counts, output };
+  const info = {};
+  const noted = () => (info.cleared ? { note: CLEARED_NOTE } : {});
+  const run = async (list_, save, from = path) => {
+    if (eng !== 'app') return { engine: 'file', counts: await replaceInFile(from, ext, list_, save, info) };
+    const res = await comCall({ app: comAppFor(ext), op: 'replace', path: from, pairs: list_, save, saveFormat: extOf(save) });
+    return { engine: res.engine, counts: list(res.counts).map(Number), count: res.count };
+  };
+  const plan = planPairs(pairs);
+  if (!plan.tokens.length && !viaLink(path, output)) {
+    const r = await run(pairs, output);
+    if (eng !== 'app') carryZone(path, output);
+    const count = r.count ?? sum(r.counts);
+    return { engine: r.engine, count, counts: r.counts, output, ...(eng !== 'app' && !count && samePath(path, output) ? { unchanged: true } : {}), ...noted() };
+  }
+  // 임시 표를 쓰는 경우: 표가 남지 않았는지 확인한 뒤에만 결과 자리에 놓는다
+  const work = workspace(path, output);
+  try {
+    const r = await work.step((from, to) => run(plan.pairs, to, from));
+    const counts = plan.counts(r.counts);
+    if (plan.tokens.length && await hasText(work.read(), plan.tokens)) throw leftToken();
+    const unchanged = !sum(counts) && sameFile(path, output);
+    if (!unchanged) work.put();
+    return { engine: r.engine, count: sum(counts), counts, output, ...(unchanged ? { unchanged } : {}), ...noted() };
+  } finally { work.close(); }
+}
+
+// 파일 어디에든(ZIP이면 모든 부품) texts 가운데 하나가 들어 있는지
+async function hasText(data, texts) {
+  const zip = data[0] === 0x50 && data[1] === 0x4b ? await JSZip.loadAsync(data) : null;
+  const parts = zip ? await Promise.all(Object.values(zip.files).filter((f) => !f.dir).map((f) => f.async('nodebuffer'))) : [data];
+  return parts.some((b) => texts.some((t) => b.includes(t, 0, 'utf8') || b.includes(t, 0, 'utf16le')));
 }
 
 // {{이름}} 자리표시자 → [{ name, value, kind, raw: [문서에 실제로 쓰인 표기...] }]
 async function placeholderList(path, ext, opts = {}) {
   if (['docx', 'pptx', 'xlsx', 'csv'].includes(ext)) return placeholders(path, ext);
   let text = '';
-  if (HWP_EXTS.has(ext)) { const h = Hwp.open(path); try { text = h.text(); } finally { h.close(); } }
+  if (HWP_EXTS.has(ext)) { const h = Hwp.open(path); try { text = h.searchText(); } finally { h.close(); } }
   else text = (await readDocument(path, opts).catch(() => null))?.text ?? '';
   const found = new Map();
   for (const m of text.matchAll(PLACEHOLDER)) {
@@ -229,7 +292,7 @@ export async function listFields(path, opts = {}) {
   let fields = [];
   if (HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
-    try { fields = h.fields().map((f) => ({ name: f.name, value: f.value, kind: '누름틀' })); } finally { h.close(); }
+    try { fields = [...h.fields().filter((f) => f.name), ...h.unlisted().map((name) => ({ name, value: '' }))].map((f) => ({ name: f.name, value: f.value, kind: '누름틀' })); } finally { h.close(); }
   } else if (comAppFor(ext) === 'word' && opts.engine !== 'file' && wordAppAllowed(path, opts.engine) && (await comAvailableFor(ext))) {
     fields = list((await comCall({ app: 'word', op: 'fields', path })).fields);
   }
@@ -245,7 +308,7 @@ function wordAppAllowed(path, engine) {
   return !isFromInternet(path);
 }
 
-/** 칸 채우기: values = { 이름: 값 } → { filled, missing, output } */
+/** 칸 채우기: values = { 이름: 값 } → { filled, missing(문서에 없음), output, refused?: [{ name, label, count }] (있지만 채우지 않음), unreached? } */
 export async function fillFields(path, values, { output, engine } = {}) {
   path = mustExist(path);
   output = resolve(output ?? path);
@@ -253,47 +316,64 @@ export async function fillFields(path, values, { output, engine } = {}) {
   // 채우기 결과는 원본과 같은 형식으로만 (한글은 hwp·hwpx·hwt끼리)
   checkOutput(path, output, 'file', { sameKindOnly: true });
   const names = Object.keys(values);
+  const value = (n) => String(values[n] ?? '');
   const filled = new Set();
-  let current = path;
+  const result = (more = {}) => ({ filled: names.filter((n) => filled.has(n)), missing: names.filter((n) => !filled.has(n)), output, ...more });
 
+  // {{이름}} 자리표시자는 문서에 실제로 쓰인 표기({{ 이름 }} 등)를 찾아 그대로 바꾸고, 바뀐 수가 있는 이름만 채움으로 센다.
+  // 누름틀·콘텐츠 컨트롤보다 먼저 해야 거기 넣은 값 속 {{…}}를 다시 채우지 않고, 같은 이름이 둘 다 있어도 모두 채운다
+  const spell = READ_EXTS.has(ext) ? new Map((await placeholderList(path, ext)).map((f) => [f.name, f.raw]))
+    : new Map(names.map((n) => [n, [`{{${n}}}`, `{{ ${n} }}`]])); // 프로그램으로만 열리는 형식: 흔한 두 표기
+  const pairs = []; const owner = [];
+  for (const n of names) for (const raw of spell.get(n) ?? []) { pairs.push([raw, value(n)]); owner.push(n); }
+  const count = (counts, total) => {
+    if (counts.length === pairs.length) counts.forEach((c, i) => { if (c > 0) filled.add(owner[i]); });
+    else if (total > 0) owner.forEach((n) => filled.add(n));
+  };
+
+  // 둘째 걸음: 누름틀 / Word 콘텐츠 컨트롤·책갈피
+  let note; let fill = null; // 프로그램으로 채울 때의 comCall 요청
   if (HWP_EXTS.has(ext)) {
     const own = new Set((await listFields(path)).filter((f) => f.kind === '누름틀').map((f) => f.name));
-    const mine = Object.fromEntries(names.filter((n) => own.has(n)).map((n) => [n, String(values[n])]));
-    if (Object.keys(mine).length) {
-      const eng = await pickEngine(path, { engine, write: true });
-      if (eng === 'app') await comCall({ app: 'hwp', op: 'fill', path, values: mine, save: output, saveFormat: extOf(output) });
-      else { const h = Hwp.open(path); try { h.fill(mine); h.save(output); } finally { h.close(); } }
-      Object.keys(mine).forEach((n) => filled.add(n));
-      current = output;
+    const mine = Object.fromEntries(names.filter((n) => own.has(n)).map((n) => [n, value(n)]));
+    const some = Object.keys(mine).length > 0;
+    if (!(pairs.length || some) || (await pickEngine(path, { engine, write: true })) === 'file') {
+      const h = Hwp.open(path);
+      try {
+        const done = h.fillAll(pairs, Object.fromEntries(names.map((n) => [n, value(n)])));
+        count(done.counts);
+        for (const n of done.filled) filled.add(n);
+        const refused = h.refused([], names); const unreached = h.unreached([], names);
+        const note = h.lossNote(output);
+        h.saveChanges(path, output);
+        const r = result({ ...(refused.length ? { refused } : {}), ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) });
+        r.missing = r.missing.filter((n) => !refused.some((x) => x.name === n)); // 못 찾은 것이 아니다
+        return r;
+      } finally { h.close(); }
     }
+    if (some) fill = { app: 'hwp', op: 'fill', values: mine };
   } else if (comAppFor(ext) === 'word' && engine !== 'file' && wordAppAllowed(path, engine) && (await comAvailableFor(ext))) {
-    const res = await comCall({ app: 'word', op: 'fill', path, values, save: output, saveFormat: extOf(output) });
-    list(res.filled).forEach((n) => filled.add(n));
-    current = output;
+    fill = { app: 'word', op: 'fill', values: Object.fromEntries(names.map((n) => [n, value(n)])) };
   }
 
-  // 남은 이름은 {{이름}} 자리표시자. 문서에 실제로 쓰인 표기({{ 이름 }} 등)를 찾아 그대로 바꾸고,
-  // 바뀐 수가 있는 이름만 채움으로 센다
-  const rest = names.filter((n) => !filled.has(n));
-  if (rest.length) {
-    let spell;
-    if (READ_EXTS.has(ext)) spell = new Map((await placeholderList(current, ext)).map((f) => [f.name, f.raw]));
-    else spell = new Map(rest.map((n) => [n, [`{{${n}}}`, `{{ ${n} }}`]])); // 프로그램으로만 열리는 형식: 흔한 두 표기
-    const pairs = []; const owner = [];
-    for (const n of rest) for (const raw of spell.get(n) ?? []) { pairs.push([raw, String(values[n])]); owner.push(n); }
-    if (pairs.length) {
-      const r = await replaceText(current, pairs, { output, engine });
-      current = output;
-      if (r.counts.length === pairs.length) r.counts.forEach((c, i) => { if (c > 0) filled.add(owner[i]); });
-      else if (r.count > 0) owner.forEach((n) => filled.add(n));
-    }
+  if (fill) {
+    const work = workspace(path, output);
+    try {
+      if (pairs.length) await work.step(async (from, to) => { const r = await replaceText(from, pairs, { output: to, engine: 'app' }); count(r.counts, r.count); });
+      const res = await work.step((from, to) => comCall({ ...fill, path: from, save: to, saveFormat: extOf(to) }));
+      for (const n of fill.app === 'hwp' ? Object.keys(fill.values) : list(res.filled)) filled.add(n);
+      if (filled.size || !sameFile(path, output)) work.put();
+    } finally { work.close(); }
+  } else if (pairs.length) {
+    const r = await replaceText(path, pairs, { output, engine });
+    count(r.counts, r.count); note = r.note;
+  } else if (!samePath(path, output)) {
+    copyFileSync(path, output); // 아무것도 쓰지 않았어도 output을 지정했으면 그 자리에 결과 파일이 있어야 한다
+    carryZone(path, output);
   }
-  // 아무것도 쓰지 않았어도 output을 지정했으면 그 자리에 결과 파일이 있어야 한다
-  if (!samePath(current, output)) {
-    if (extOf(current) === extOf(output)) copyFileSync(current, output);
-    else await convertDocument(current, output); // hwp ↔ hwpx
-  }
-  return { filled: names.filter((n) => filled.has(n)), missing: names.filter((n) => !filled.has(n)), output };
+  let unreached = 0;
+  if (HWP_EXTS.has(ext)) { const h = Hwp.open(output); try { unreached = h.unreached([], names); } finally { h.close(); } }
+  return result({ ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) });
 }
 
 /** 엑셀 셀 쓰기: cells = { A1: 값, B2: '=SUM(A1:A3)' } */
@@ -304,11 +384,23 @@ export async function setCells(path, cells, { sheet, output, engine } = {}) {
   if (comAppFor(ext) !== 'excel') throw new Error('셀 쓰기는 엑셀 파일에서만 됩니다');
   const eng = await pickEngine(path, { engine, write: true });
   checkOutput(path, output, eng);
+  if (['xlsx', 'xlsm'].includes(ext)) {
+    const hidden = await coveredCells(path, Object.keys(cells).filter((a) => String(cells[a] ?? '') !== ''), sheet);
+    if (hidden.length) throw new Error(`병합돼 보이지 않는 셀이라 쓰지 않았습니다: ${hidden.map((h) => `${h.addr}(보이는 셀 ${h.top})`).join(', ')} — 보이는 셀 주소로 쓰세요`);
+  }
   if (eng === 'app') {
-    const res = await comCall({ app: 'excel', op: 'setCells', path, sheet, cells, save: output, saveFormat: extOf(output) });
+    const res = await comCall({ app: 'excel', op: 'setCells', path, sheet, cells, save: viaLink(path, output) ? path : output, saveFormat: extOf(output) });
     return { engine: 'excel', updated: res.updated, output };
   }
-  return { engine: 'file', updated: await setXlsxCells(path, cells, { sheet, output }), output };
+  const { updated, cleared } = await setXlsxCells(path, cells, { sheet, output });
+  carryZone(path, output);
+  return { engine: 'file', updated, output, ...(cleared ? { note: CLEARED_NOTE } : {}) };
+}
+
+/** 한글 → PDF, 늘 내장 엔진(rhwp)으로 → { engine, output, pages, note(안내) } */
+export async function convertHwpBuiltIn(path, output) {
+  const r = await hwpToPdf(path, output);
+  return { engine: 'rhwp', output: r.output, pages: r.pages, note: r.tracked ? `${HWP_PDF_NOTE} ${TRACKED_NOTE}.` : HWP_PDF_NOTE };
 }
 
 /**
@@ -316,7 +408,8 @@ export async function setCells(path, cells, { sheet, output, engine } = {}) {
  * 한글 → pdf: 한컴오피스 + 자동화 보안 모듈이 있으면 한컴으로(원본 그대로), 없으면 내장 엔진(rhwp, note에 안내)
  * → { engine, output, pages?, note? }
  */
-export async function convertDocument(path, output) {
+/** signal: 멈추기 — 설치된 프로그램의 차례를 기다리는 중이면 바로 code 'STOPPED'로 끝난다 (com.mjs comCall) */
+export async function convertDocument(path, output, { signal } = {}) {
   path = mustExist(path);
   output = resolve(output);
   const from = extOf(path);
@@ -325,6 +418,7 @@ export async function convertDocument(path, output) {
   const appTargets = SAVE_TARGETS[app] ?? [];
   const rhwpOk = HWP_EXTS.has(from) && RHWP_TARGETS.includes(to);
   const rhwpPdf = HWP_EXTS.has(from) && to === 'pdf';
+  if (from !== to && sameFile(path, output)) throw new Error('출력이 원본과 같은 파일입니다. 다른 이름으로 저장하세요');
   // 프로그램을 띄우기 전에 형식부터 확인한다
   if (!rhwpOk && !rhwpPdf && !appTargets.includes(to)) {
     const can = [...new Set([...appTargets, ...(HWP_EXTS.has(from) ? RHWP_TARGETS : [])])].filter((t) => t !== from);
@@ -333,17 +427,16 @@ export async function convertDocument(path, output) {
   // 인터넷에서 받은 Word·PowerPoint·Excel 문서는 프로그램(COM)으로 변환하지 않는다 (한글·PDF는 해당 없음)
   if (appTargets.includes(to)) assertTrustedForApp(path);
   if (appTargets.includes(to) && (await comAvailableFor(from))) {
-    await comCall({ app, op: 'convert', path, save: output, saveFormat: to }, { timeoutMs: 180_000 });
+    await comCall({ app, op: 'convert', path, save: output, saveFormat: to }, { timeoutMs: 180_000, signal });
     return { engine: app, output };
   }
   if (rhwpOk) {
-    const h = Hwp.open(path); try { h.save(output); } finally { h.close(); }
-    return { engine: 'rhwp', output };
+    const h = Hwp.open(path); let note;
+    try { note = h.lossNote(output); h.save(output); } finally { h.close(); }
+    carryZone(path, output);
+    return { engine: 'rhwp', output, ...(note ? { note } : {}) };
   }
-  if (rhwpPdf) {
-    const r = await hwpToPdf(path, output);
-    return { engine: 'rhwp', output: r.output, pages: r.pages, note: HWP_PDF_NOTE };
-  }
+  if (rhwpPdf) return convertHwpBuiltIn(path, output);
   const apps = await probe();
   if (apps.error) throw new Error(`설치된 프로그램을 확인하지 못해 .${to}로 변환할 수 없습니다: ${apps.error}`);
   if (app === 'hwp' && apps.hancom && !apps.hancomSecurityModule) {

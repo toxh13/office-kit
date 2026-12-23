@@ -1,10 +1,13 @@
 // translate.js — Office Kit 화면 번역기 (한국어 원문 → 영어·일본어). 의존성 없음.
 //   사전: { "한국어 원문": "번역" }. 원문에 {0} {1} … 자리가 있으면 틀(패턴)로 맞춘다 — 자리에 든 글도 다시 번역한다.
+//   단 따옴표 안의 자리(‘{0}’ — 파일·시트·필드 이름)는 사용자 글이므로 그대로 둔다.
 //   화면(DOM)은 바뀌는 대로 번역하고 (MutationObserver), data-no-i18n 아래(문서 내용·AI 답·파일 이름)는 건드리지 않는다.
 //   data-i18n-rich 요소는 <b>가 섞인 문장을 통째로 (키: 안쪽 HTML, 공백 하나로) — 조각으로 옮기면 어순이 깨진다.
 //   일반 <script>로도, ES 모듈 import로도 쓴다 (globalThis.OfficeKitI18n).
 (function (g) {
   const HAN = /[가-힣]/;
+  const QUOTES = { '‘': '’', '“': '”', '「': '」', '『': '』', "'": "'", '"': '"' };
+  const quoted = (before, after) => !!before && !!after && QUOTES[before] === after;
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   /** 사전 → { t(글), lang } */
@@ -17,9 +20,14 @@
         const parts = k.split(/\{(\d+)\}/);
         const lit = parts.filter((_, i) => i % 2 === 0).join('');
         if (!HAN.test(lit)) continue; // 한국어 고정 글이 없는 틀은 무엇이든 맞으므로 쓰지 않는다
-        let re = '^'; const order = [];
-        parts.forEach((p, i) => { if (i % 2 === 0) re += esc(p); else { re += '([\\s\\S]+?)'; order.push(Number(p)); } });
-        try { pats.push({ re: new RegExp(`${re}$`), order, out: v, lit: lit.length }); } catch {}
+        let re = '^'; const order = []; const raw = new Set();
+        parts.forEach((p, i) => {
+          if (i % 2 === 0) { re += esc(p); return; }
+          re += '([\\s\\S]+?)';
+          order.push(Number(p));
+          if (quoted(parts[i - 1].at(-1), parts[i + 1][0])) raw.add(Number(p));
+        });
+        try { pats.push({ re: new RegExp(`${re}$`), order, raw, out: v, lit: lit.length }); } catch {}
       } else exact.set(k, v);
     }
     pats.sort((a, b) => b.lit - a.lit); // 고정 글이 긴(더 구체적인) 틀 먼저
@@ -29,6 +37,7 @@
       if (lang === 'ko' || typeof s !== 'string' || !s || depth > 5 || !HAN.test(s)) return s;
       if (exact.has(s)) return exact.get(s);
       if (!depth && cache.has(s)) return cache.get(s);
+      if (depth && s.length > 2 && s.indexOf(QUOTES[s[0]], 1) === s.length - 1) return s; // 자리 글 전체가 따옴표 안
       const lead = /^\s*/.exec(s)[0]; const tail = /\s*$/.exec(s)[0];
       const core = s.slice(lead.length, s.length - tail.length);
       let out = s;
@@ -39,9 +48,8 @@
         for (const p of pats) {
           const m = p.re.exec(core);
           if (!m) continue;
-          let r = p.out;
-          p.order.forEach((n, i) => { r = r.split(`{${n}}`).join(t(m[i + 1], depth + 1)); });
-          out = lead + r + tail;
+          const slot = new Map(p.order.map((n, i) => [n, p.raw.has(n) ? m[i + 1] : t(m[i + 1], depth + 1)]));
+          out = lead + p.out.replace(/\{(\d+)\}/g, (all, n) => slot.get(Number(n)) ?? all) + tail;
           break;
         }
       }

@@ -1,5 +1,6 @@
 // main.mjs — Office Kit 창, 단일 인스턴스, IPC, 원본 백업, 파일 감시, AI 대화 중계.
 import { app, BaseWindow, BrowserWindow, Menu, WebContentsView, dialog as electronDialog, ipcMain, nativeTheme, screen, session, shell } from 'electron';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,8 @@ import { createI18n, LANG_SETTINGS, localizeDialogOptions, localizedDialog, loca
 import { createBackups, createPreviewCache, createPreviewFiles, createSettings, hashFile, samePath } from './store.mjs';
 import { createSessionKeeper, promoteCrashed, restorePlan } from './tab-session.mjs';
 import { createTabWindow, PANEL_MAX, PANEL_MIN, reloadBudget, TABSTRIP_H } from './tab-window.mjs';
-import { createTabList, docKey, tabCommandOf } from './tabs.mjs';
+import { createTabList, docKey, formatOfTab, tabCommandOf } from './tabs.mjs';
+import { createUpdater, newerThan, runInstaller } from './updater.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(here, '../..');
@@ -42,10 +44,14 @@ if (process.env.OFFICEKIT_USER_DATA) app.setPath('userData', resolve(process.env
 if (SMOKE) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 // 이 PC 밖 이름은 풀지 않는다 (ready 전에): 편집기 틀의 스크립트가 <link rel=dns-prefetch>로 문서 내용을 DNS 이름에 실어
 // 내보내지 못하게. 세션 요청 막기·죽은 프록시·CSP는 DNS를 막지 못한다 (보안 검증: 시스템 DNS로 실제 조회가 나감).
-// 앱은 인터넷에 Chromium 네트워크를 쓰지 않는다 (AI·MCP는 자식 프로세스, 주 창 CSP connect-src 'none', 링크는 기본 브라우저로).
+// 앱은 인터넷에 Chromium 네트워크를 쓰지 않는다 (AI·MCP는 자식 프로세스, 새 버전 확인은 Node의 fetch, 주 창 CSP connect-src 'none', 링크는 기본 브라우저로).
 // 편집기 서버 주소(127.0.0.1~3)는 빼야 한다 — 빼지 않으면 편집 창이 뜨지 않는다
 // 세션 연결(Task 11)이 채울 자리: 마지막 탭 창 닫기·끝내기 전 확정, 끝내기 취소 뒤 다시 이어 적기, 탭 창 하나 빼기
-export const sessionHooks = { finalize() {}, resume() {}, removeWindow(_id) {}, asNormal() {} };
+export const sessionHooks = { finalize() {}, resume() {}, removeWindow(_id) {}, asNormal() {}, moved(_id, _from, _to) {} };
+// 새 버전 알림이 쓰는 바깥 것 (시험에서 바꿔 끼운다): 인터넷·설치 프로그램 띄우기·시계, 첫 확인까지와 그 뒤 살펴보는 간격
+export const updateDeps = {
+  fetch: (...args) => globalThis.fetch(...args), spawn, now: () => Date.now(), firstCheckMs: 10_000, everyMs: 60 * 60 * 1000,
+};
 export const HOST_RESOLVER_RULES = 'MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE 127.0.0.2, EXCLUDE 127.0.0.3';
 app.commandLine.appendSwitch('host-resolver-rules', HOST_RESOLVER_RULES);
 
@@ -168,6 +174,14 @@ async function start() {
     }
     return paths.at(-1) ?? null;
   }
+  const isOpenableFile = (p) => { try { return OPENABLE_EXTS.includes(extOf(p)) && statSync(p).isFile(); } catch { return false; } };
+  /** 시작 명령줄의 열 파일 모두 (여러 개를 끌어다 놓음, 끝내는 동안 연 파일로 다시 시작). 없으면 fileFromArgv처럼 마지막 인수 */
+  function filesFromArgv(argv) {
+    const files = argv.slice(1).filter((a) => a && !a.startsWith('-')).map((a) => resolve(a)).filter(isOpenableFile);
+    return files.length ? files : [fileFromArgv(argv)].filter(Boolean);
+  }
+  /** 다시 시작할 때 넘길 인수: 열고 시작한 파일은 뺀다 */
+  const argsWithoutFiles = () => process.argv.slice(1).filter((a) => { try { return !(isAbsolute(a) && statSync(a).isFile()); } catch { return true; } });
 
   /** 살아 있는 화면(wc)에만 보낸다. 채널은 IPC 표로 먼저 검사한다 */
   function sendTo(wc, channel, data) {
@@ -237,7 +251,7 @@ async function start() {
     // 이미 열린 문서를 다시 열면 백업 기준과 감시는 그대로 둔다
     if (hub.current && samePath(hub.current.path, p)) {
       if (!hub.watcher) startWatch(hub, hub.current.path);
-      if (!SMOKE) settings.addRecent(hub.current.path);
+      if (!SMOKE) { try { settings.addRecent(hub.current.path); } catch {} }
       const doc = docInfo(hub);
       sendTo(hub.wc, 'doc:opened', doc);
       return doc;
@@ -259,7 +273,7 @@ async function start() {
     // 확인용 캡처(SMOKE)는 최근 파일 목록과 Windows 최근 항목을 건드리지 않는다
     // (Windows 최근 항목에 넣으면 탐색기가 그 형식의 '연결 프로그램' 목록에도 Office Kit를 적어 둔다)
     if (!SMOKE) {
-      settings.addRecent(p);
+      try { settings.addRecent(p); } catch (err) { console.error('[recent]', err?.message ?? err); } // 목록을 못 써도 문서는 연다
       try { app.addRecentDocument(p); } catch {}
     }
     startWatch(hub, p);
@@ -377,13 +391,18 @@ async function start() {
       if (!pdf) return { ...base, kind: 'stale' };
       return { ...base, kind: 'pdf', engine: res.engine, cached: !!res.cached, url: `${pathToFileURL(pdf.file).href}#view=FitH&navpanes=0`, pages: res.pages };
     }
+    return { ...base, ...drawnView(res) };
+  }
+
+  /** 엔진이 그린 쪽(svg)이나 읽은 글(readDocument 결과) → 화면에 보낼 모양 */
+  function drawnView(res) {
     if (res.kind === 'svg') {
-      return { ...base, kind: 'svg', engine: res.engine, total: res.total,
+      return { kind: 'svg', engine: res.engine, total: res.total,
         pages: res.pages.map((svg) => Buffer.from(String(svg), 'utf8').toString('base64')) };
     }
     // 그 외는 글자 미리보기 (readDocument 결과)
     return {
-      ...base, kind: 'text', engine: res.engine,
+      kind: 'text', engine: res.engine,
       text: String(res.text ?? '').slice(0, 300_000),
       tables: (res.tables ?? []).slice(0, 50).map((t) => clip(t, 200, 30)),
       slides: (res.slides ?? []).slice(0, 200).map((s) => String(s ?? '')),
@@ -554,11 +573,11 @@ async function start() {
     const m = await loadPii();
     try {
       const r = await m.scanDocument(doc.path);
-      return { path: doc.path, items: r.items, total: r.total, chars: r.chars, types: m.PII_TYPES, output: m.maskedPathFor(doc.path) };
+      return { path: doc.path, items: r.items, total: r.total, chars: r.chars, types: m.PII_TYPES, output: m.maskedPathFor(doc.path), note: r.uncheckedParts ? m.uncheckedNote(r.uncheckedParts) : '', body: r.bodyUnchecked ? m.BODY_NOTE : '' };
     } catch (err) { throw Object.assign(fail(`개인정보를 찾지 못했어요: ${err?.message ?? err}`, 'PII_FAILED'), { detail: err?.stack ?? '' }); }
   }
 
-  /** 가린 사본 만들기 (원본은 그대로, 원본 옆 '<이름>_가림.<확장자>') → { output, items, remaining } */
+  /** 가린 사본 만들기 (원본은 그대로, 원본 옆 '<이름>_가림.<확장자>') → { output, items, remaining, notes, unchecked: 확인하지 못한 곳의 수 } */
   async function piiMask(hub, args) {
     const doc = needDoc(hub);
     const m = await loadPii();
@@ -572,13 +591,51 @@ async function start() {
       throw Object.assign(fail(`가린 사본을 만들지 못했어요: ${err?.message ?? err}`, 'PII_FAILED'), { detail: err?.stack ?? '' });
     }
     if (!SMOKE) { try { settings.addRecent(r.output); } catch {} }
-    return { output: r.output, items: r.items, remaining: r.remaining, engine: r.engine };
+    return { output: r.output, items: r.items, remaining: r.remaining, engine: r.engine, notes: r.notes, unchecked: r.unchecked ?? 0 };
+  }
+
+  // ── 오래 걸리는 만들기 (명단으로 여러 장·일괄 변환) ────
+  // 창·탭을 닫거나 앱을 끝낼 때 먼저 묻고(confirmStopRuns), 하던 문서까지 마친 뒤 닫는다(stopRuns). 도중에 끝나면 임시 파일이 남는다
+  const runs = new Set(); // { kind: 'merge' | 'preview' | 'batch', wc, tw: 시작한 탭 창, stop(): 멈추기(AbortController), done: 끝나면 풀리는 약속 }
+  const runOf = (...kinds) => [...runs].find((r) => kinds.includes(r.kind));
+  function startRun(kind, wc, fn) {
+    const ctl = new AbortController();
+    const run = { kind, wc, tw: viewRecs.get(wc)?.tw ?? null, signal: ctl.signal, stop: () => ctl.abort() };
+    runs.add(run);
+    run.done = (async () => fn(run))().finally(() => runs.delete(run));
+    return run.done;
+  }
+  /** 그 문서 탭에서 시작한 것 (탭의 뷰가 없어지면 결과를 볼 곳도 없다) */
+  const runsIn = (tw, id) => [...runs].filter((r) => r.wc === tw?.docViews.get(id)?.webContents);
+  // 미리보기는 금방 끝나고 앱 폴더에만 만들므로 묻지 않고 기다리기만 한다
+  const RUN_ASK = {
+    merge: { message: '명단으로 만드는 중이에요.', detail: '멈추면 지금 만드는 문서까지만 만들고 닫아요. 만든 문서는 남아요.' },
+    batch: { message: '한글 문서를 HWPX로 바꾸는 중이에요.', detail: '멈추면 지금 바꾸는 문서까지만 바꾸고 닫아요. 바꾼 문서는 남아요.' },
+  };
+  /** 만드는 중 확인: '취소'면 false. 멈추는 것은 닫기가 정해진 뒤(stopRuns) — 뒤의 저장 확인에서 취소하면 끝까지 만든다 */
+  async function confirmStopRuns(parent, list) {
+    for (const run of list) {
+      // 이미 멈추는 중이거나 앞에서 묻는 사이에 끝났으면 묻지 않는다
+      if (!RUN_ASK[run.kind] || run.signal.aborted || !runs.has(run)) continue;
+      const { response } = await dialog.showMessageBox(parent ?? undefined, {
+        type: 'warning', ...RUN_ASK[run.kind], buttons: ['멈추고 닫기', '취소'], defaultId: 1, cancelId: 1, noLink: true,
+      });
+      if (response !== 0) return false;
+    }
+    return true;
+  }
+  /** 하던 문서까지 마치고 멈추게 한 뒤 기다린다. 오래 걸릴 수 있어 화면에 닫기를 기다린다고 알린다 (Office PDF 한 장에 3분까지) */
+  async function stopRuns(list) {
+    for (const run of list) {
+      if (RUN_ASK[run.kind]) sendTo(run.wc, `${run.kind}:progress`, { stopping: true });
+      run.stop();
+    }
+    await Promise.allSettled(list.map((run) => run.done));
   }
 
   // ── 한글 → HWPX 일괄 변환 (core/batch.mjs) ────────────
   let loadedBatch = null;
   const loadBatch = async () => (loadedBatch ??= await import('../core/batch.mjs'));
-  let batchRun = null; // { cancelled, results }
   let batchLast = null;
 
   const pathList = (v) => (Array.isArray(v) ? v : []).filter((p) => typeof p === 'string' && isAbsolute(p) && p.length <= 4096).slice(0, 500);
@@ -591,29 +648,34 @@ async function start() {
     return r.canceled ? [] : r.filePaths;
   }
 
-  async function batchScan({ inputs, recursive } = {}) {
+  const batchOutDir = (outDir) => (typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined);
+  /** 바꿀 파일 세기. lost: 덮어쓸 .hwpx 가운데 버전이 남지 않을 수 (너무 많이 덮어쓸 때 시작 전에 알린다) */
+  async function batchScan({ inputs, recursive, overwrite, outDir } = {}) {
     const m = await loadBatch();
     const { items, truncated } = m.collectHwpFiles(pathList(inputs), { recursive: recursive !== false });
-    return { count: items.length, truncated, files: items.slice(0, 200).map((it) => it.src) };
+    const sizes = overwrite === true ? m.planBatchOutputs(items, batchOutDir(outDir)).map((x) => statOf(x.out)?.size).filter((n) => n != null) : [];
+    return { count: items.length, truncated, files: items.slice(0, 200).map((it) => it.src), lost: backups.batchOverflow(sizes) };
   }
 
-  async function batchStart(wc, { inputs, recursive, overwrite, outDir } = {}) {
-    if (batchRun) throw fail('이미 변환하는 중이에요');
+  async function batchStart(wc, args) {
+    if (runOf('batch')) throw fail('이미 변환하는 중이에요');
+    return startRun('batch', wc, (run) => batchConvert(run, args));
+  }
+  async function batchConvert(run, { inputs, recursive, overwrite, outDir } = {}) {
     const m = await loadBatch();
     const { items } = m.collectHwpFiles(pathList(inputs), { recursive: recursive !== false });
     if (!items.length) throw fail('바꿀 한글(.hwp) 파일이 없어요');
-    const out = typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined;
-    const run = { cancelled: false };
-    batchRun = run;
-    try {
-      const r = await m.convertHwpBatch(items, {
-        outDir: out, overwrite: overwrite === true,
-        isCancelled: () => run.cancelled,
-        onProgress: ({ index, total, result }) => sendTo(wc, 'batch:progress', { index, total, result }),
-      });
-      batchLast = r.results;
-      return r;
-    } finally { batchRun = null; }
+    // 디스크의 파일을 바꾸므로 편집 탭의 저장 안 한 내용은 빠진다 → 명단 창처럼 먼저 저장하게 한다
+    const dirty = items.filter((it) => unsaved(it.src)).map((it) => basename(it.src));
+    if (dirty.length) throw fail(`‘${dirty.slice(0, 5).join('’, ‘')}’에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요`, 'EDITOR_DIRTY');
+    const r = await m.convertHwpBatch(items, {
+      outDir: batchOutDir(outDir), overwrite: overwrite === true,
+      signal: run.signal,
+      onReplace: (p) => keepVersion(p, 'batch'), // 덮어쓰기 전의 .hwpx를 버전으로 남긴다
+      onProgress: ({ index, total, result }) => sendTo(run.wc, 'batch:progress', { index, total, result }),
+    });
+    batchLast = r.results;
+    return r;
   }
 
   async function batchSaveReport() {
@@ -625,6 +687,207 @@ async function start() {
     const file = r.filePath.toLowerCase().endsWith('.csv') ? r.filePath : `${r.filePath}.csv`;
     m.writeBatchReport(file, batchLast);
     return { output: file };
+  }
+
+  // ── 명단으로 여러 장 만들기 (core/merge.mjs) ──────────
+  // 고른 양식·명단·폴더는 화면(뷰)마다 여기에 둔다. 화면이 보낸 경로는 쓰지 않는다 (시트·짝·이름 틀·PDF만 받는다)
+  let loadedMerge = null;
+  const loadMerge = async () => (loadedMerge ??= { ...(await import('../core/merge.mjs')), ...(await import('../core/mergetext.mjs')) });
+  const mergeDesks = new WeakMap(); // wc → { form: { path, stamp, value }, list: { path, sheet, stamp, value }, out, results, madeIn }
+
+  function mergeDesk(wc) {
+    if (!mergeDesks.has(wc)) mergeDesks.set(wc, { form: null, list: null, out: '', results: null, madeIn: '' });
+    return mergeDesks.get(wc);
+  }
+  const mergeChoices = (args) => {
+    const a = args && typeof args === 'object' ? args : {};
+    return {
+      sheet: typeof a.sheet === 'string' && a.sheet ? a.sheet : undefined,
+      map: Object.fromEntries(Object.entries(a.map && typeof a.map === 'object' ? a.map : {}).filter(([, v]) => typeof v === 'string')),
+      name: typeof a.name === 'string' ? a.name.slice(0, 1000) : '',
+      pdf: a.pdf === true,
+      stamps: a.stamps && typeof a.stamps === 'object' ? a.stamps : {}, // 화면이 마지막으로 보여 준 양식·명단 (mergeInfo의 stamp)
+    };
+  };
+  const stampOf = (p) => { const st = statOf(p); return st ? `${st.mtimeMs}:${st.size}` : ''; };
+  /** 고른 파일의 전체 경로 → 파일 이름 (예상한 오류라 로그는 남기지 않는다) */
+  function mergeError(desk, err) {
+    let message = String(err?.message ?? err);
+    for (const p of [desk.form?.path, desk.list?.path]) if (p) message = message.split(p).join(basename(p));
+    return fail(message, err?.code);
+  }
+
+  // 파일이 그대로면 다시 읽지 않는다. 양식은 빈 명단 한 줄로 계획해 보면 칸·못 채우는 자리나 까닭이 나온다 (명단을 고르기 전에도)
+  async function mergeForm(desk) {
+    const f = desk.form;
+    const stamp = stampOf(f.path);
+    if (!f.value || f.stamp !== stamp) {
+      const { fields, unreachable } = await (await loadMerge()).planMerge({ template: f.path, roster: { columns: [], rows: [{ line: 1, values: [] }] }, outDir: previewDir });
+      Object.assign(f, { stamp, value: { fields, unreachable } });
+    }
+    return f.value;
+  }
+  async function mergeList(desk, sheet) {
+    const l = desk.list;
+    const stamp = stampOf(l.path);
+    if (l.value && l.stamp === stamp && (l.sheet === sheet || l.value.sheet === sheet)) return l.value;
+    // 읽는 사이 다른 시트를 고를 수 있으므로 값과 시트는 다 읽은 뒤 함께 바꾼다
+    const value = await (await loadMerge()).readRoster(l.path, { sheet });
+    Object.assign(l, { stamp, sheet, value });
+    return value;
+  }
+
+  async function mergePick(hub, wc, kind) {
+    const m = await loadMerge();
+    const desk = mergeDesk(wc);
+    const near = desk[kind]?.path ?? desk.form?.path ?? desk.list?.path ?? hub?.current?.path;
+    const defaultPath = kind === 'out' && desk.out ? desk.out : near ? dirname(near) : app.getPath('documents');
+    const opts = {
+      form: { title: '양식 고르기', properties: ['openFile'], filters: [{ name: '양식 (한글·Word·PowerPoint·Excel)', extensions: m.MERGE_TEMPLATE_EXTS }] },
+      list: { title: '명단 고르기', properties: ['openFile'], filters: [{ name: '명단 (Excel·CSV)', extensions: m.MERGE_ROSTER_EXTS }] },
+      out: { title: '만든 문서를 저장할 폴더', properties: ['openDirectory', 'createDirectory'] },
+    }[kind];
+    const r = await dialog.showOpenDialog(winOf(hub), { ...opts, defaultPath });
+    if (r.canceled || !r.filePaths[0]) return { canceled: true };
+    if (kind === 'out') desk.out = r.filePaths[0];
+    else desk[kind] = { path: r.filePaths[0], picked: true };
+    return { canceled: false };
+  }
+
+  /** 열린 문서(문서 탭이면 그 문서, 홈이면 그 탭 창에서 마지막에 본 문서)에 채울 칸이 있으면 양식으로. 손으로 고른 양식은 그대로 */
+  async function mergeSeed(desk, hub, tw) {
+    const p = hub?.current?.path ?? tw?.tabs.get(tw.lastDocTab)?.path;
+    // 만든 문서를 열어 보고 돌아왔다: 양식은 그대로 둔다
+    const made = (desk.results ?? []).filter((r) => r.status === 'ok').flatMap((r) => [r.out, r.pdf]).filter(Boolean);
+    if (p && made.some((x) => key(x) === key(p))) return;
+    let form = null;
+    if (p && (await loadMerge()).MERGE_TEMPLATE_EXTS.includes(extOf(p))) {
+      const it = desk.form?.path === p ? desk.form : { path: p };
+      try { await mergeForm({ form: it }); form = it; } catch {} // 채울 칸이 없으면 고르게 둔다
+    }
+    if (!desk.form?.picked) desk.form = form;
+  }
+
+  /** 지금 고른 것의 상태. 오류는 단계(양식·명단·이름 틀·폴더)마다 따로 담아, 한 단계가 틀려도 나머지는 그대로 보인다 */
+  async function mergeInfo({ hub, tw, wc }, args) {
+    const m = await loadMerge();
+    const desk = mergeDesk(wc);
+    const { sheet, name } = mergeChoices(args);
+    if (args?.open === true && !desk.form?.picked) await mergeSeed(desk, hub, tw);
+    const why = (err) => mergeError(desk, err).message;
+    const r = { form: null, list: null, out: desk.out ? { path: desk.out, error: null } : null, map: {}, example: '', nameError: null, nameColumn: '' };
+    const file = (p) => ({ path: p, name: basename(p), dir: dirname(p), error: null });
+    let form = null; let list = null;
+    if (desk.form) {
+      const p = desk.form.path;
+      r.form = { ...file(p), ext: extOf(p), fields: [], unreachable: [], dirty: unsaved(p), pdf: core.isHwp(extOf(p)) || !core.isFromInternet(p) };
+      try { form = await mergeForm(desk); Object.assign(r.form, form, { stamp: desk.form.stamp }); } catch (err) { r.form.error = why(err); }
+    }
+    if (desk.list) {
+      r.list = { ...file(desk.list.path), sheet: null, sheets: [], columns: [], count: 0, hidden: 0, dirty: unsaved(desk.list.path) };
+      try {
+        // 고른 시트가 그 사이 없어졌으면 첫 시트로 (화면이 돌려받은 시트를 보인다)
+        const got = await mergeList(desk, sheet).catch((err) => { if (err?.code === 'NO_SHEET' && sheet) return mergeList(desk); throw err; });
+        Object.assign(r.list, { stamp: desk.list.stamp, sheet: got.sheet, sheets: got.sheets, columns: got.columns, count: got.rows.length, hidden: got.hidden });
+        list = got;
+      } catch (err) { r.list.error = why(err); }
+    }
+    if (form && list) {
+      // 읽어 둔 칸과 첫 줄로만 짓는다 (이름 틀을 적을 때마다 부르므로 양식을 다시 읽지 않는다)
+      const planOf = (roster, more) => m.planMerge({ template: desk.form.path, form, first: 1, roster, ...more });
+      const mapOf = (plan) => { r.map = Object.fromEntries(plan.pairs); };
+      try {
+        const plan = await planOf(list, desk.out ? { name, outDir: desk.out } : { name, outDir: dirname(desk.form.path), exists: () => false });
+        mapOf(plan);
+        r.example = basename(plan.items[0].out);
+      } catch (err) {
+        // 까닭을 그 단계에 보인다
+        if (['NO_ROWS', 'TOO_MANY', 'NOT_CALCULATED'].includes(err?.code)) r.list.error = why(err);
+        else if (err?.code === 'PATH_TOO_LONG' && r.out) r.out.error = why(err);
+        else if (['BAD_NAME', 'PATH_TOO_LONG'].includes(err?.code)) Object.assign(r, { nameError: why(err), nameColumn: err.column ?? '' });
+        else r.form.error = why(err);
+        // 이름 틀·줄 수가 틀려도 짝은 보인다
+        try { mapOf(await planOf({ columns: list.columns, rows: [{ line: 1, values: [] }] }, { outDir: previewDir })); } catch {}
+      }
+    }
+    return r;
+  }
+
+  /** 미리보기·만들기 앞의 확인과 계획. 화면이 본 뒤에 파일이 바뀌었으면 만들지 않고 다시 확인하게 한다 */
+  async function mergePlanOf(desk, args, { fallbackOut = '' } = {}) {
+    const { sheet, map, name, stamps } = mergeChoices(args);
+    if (!desk.form) throw fail('양식을 골라 주세요', 'NO_TEMPLATE');
+    if (!desk.list) throw fail('명단을 골라 주세요', 'NO_ROSTER');
+    if (unsaved(desk.form.path)) throw fail('양식에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요', 'EDITOR_DIRTY');
+    if (unsaved(desk.list.path)) throw fail('명단에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요', 'EDITOR_DIRTY');
+    // 화면이 보여 준 것과 견준다: 그 사이 조용히 다시 읽었어도(창으로 돌아올 때) 화면이 아직 못 봤으면 바뀐 것이다
+    const changed = (x, seen) => { const now = stampOf(x.path); return !!now && (seen ? seen !== now : !!x.value && x.stamp !== now); };
+    if (changed(desk.form, stamps.form)) throw fail('확인한 뒤에 양식이 바뀌었어요. 칸을 다시 확인해 주세요', 'TEMPLATE_CHANGED');
+    if (changed(desk.list, stamps.list)) throw fail('확인한 뒤에 명단이 바뀌었어요. 줄 수와 칸을 다시 확인해 주세요', 'LIST_CHANGED');
+    await mergeForm(desk);
+    const roster = await mergeList(desk, sheet);
+    return (await loadMerge()).planMerge({ template: desk.form.path, roster, map, name, outDir: desk.out || fallbackOut });
+  }
+
+  /** 줄의 메모 → 빈 칸 이름(번역하지 않게 따로)과 나머지 메모 */
+  function ownNotes(m, item, notes) {
+    const blank = item.empty.length ? m.emptyNote(item.empty) : null;
+    return { notes: notes.filter((n) => n !== blank), empty: notes.includes(blank) ? item.empty : [] };
+  }
+
+  /** 한 번에 하나만: 다른 화면·창에서 만드는 중이면 거절 */
+  async function mergeAlone(kind, wc, fn) {
+    if (runOf('merge', 'preview')) throw fail('이미 만드는 중이에요. 끝난 뒤에 다시 해 주세요', 'BUSY');
+    const desk = mergeDesk(wc);
+    try { return await startRun(kind, wc, (run) => fn(desk, run)); } catch (err) { throw mergeError(desk, err); }
+  }
+
+  /** 첫 장: 앱의 미리보기 폴더에 만들어 읽고 바로 지운다. 프로그램(COM)은 띄우지 않는다 */
+  const mergePreview = (wc, args) => mergeAlone('preview', wc, async (desk) => {
+    // 저장 폴더를 고르기 전에도 볼 수 있다 (이름을 지을 때만 쓰고 여기에 만들지 않는다)
+    const plan = await mergePlanOf(desk, args, { fallbackOut: desk.form ? dirname(desk.form.path) : '' });
+    const [item] = plan.items;
+    const ext = extOf(plan.template);
+    const work = join(previewDir, `merge-${randomUUID().slice(0, 12)}`);
+    mkdirSync(work, { recursive: true });
+    try {
+      const m = await loadMerge();
+      const [made] = (await m.runMerge({ ...plan, outDir: work, items: [{ ...item, out: join(work, `preview.${ext}`) }] })).results;
+      if (made.status !== 'ok') throw fail(made.notes.join(', '));
+      const res = core.isHwp(ext) ? await core.renderPreview(made.out, work) : { ...(await core.readDocument(made.out, { engine: 'file' })), kind: 'text' };
+      return { ...drawnView(res), name: basename(item.out), line: item.line, ...ownNotes(m, item, made.notes) };
+    } finally { try { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); } catch {} } // 남으면 앱이 끝날 때·켜질 때 지운다
+  });
+
+  const mergeStart = (wc, args) => mergeAlone('merge', wc, async (desk, run) => {
+    const plan = await mergePlanOf(desk, args);
+    const m = await loadMerge();
+    const { pdf } = mergeChoices(args);
+    const r = await m.runMerge(plan, {
+      pdf,
+      // 탭·창을 닫아 결과를 볼 화면이 없어지면 거기서 멈춘다 (만든 파일은 남는다)
+      signal: run.signal,
+      isCancelled: () => run.signal.aborted || wc.isDestroyed(),
+      onProgress: ({ index, total, result }) => sendTo(wc, 'merge:progress', { index, total, result }),
+    });
+    desk.results = r.results;
+    desk.madeIn = plan.outDir;
+    // 모든 줄에 똑같이 붙는 것(내장 엔진 PDF 안내, 못 채우는 자리)은 한 번만 보인다 (줄마다 '확인하세요'가 되지 않게. 보고서에는 그대로)
+    return {
+      summary: r.summary, common: m.commonNotes(r), unreachable: plan.unreachable,
+      blank: plan.pairs.filter(([, c]) => c === '').map(([f]) => f), // 비워 두기로 고른 칸
+      pdfFail: pdf ? r.results.filter((x) => x.status === 'ok' && !x.pdf).length : 0,
+      results: r.results.map((x, i) => ({ ...x, ...ownNotes(m, plan.items[i], m.rowNotes(plan, x)) })),
+    };
+  });
+
+  async function mergeReport(hub, wc) {
+    const desk = mergeDesk(wc);
+    if (!desk.results?.length) throw fail('저장할 결과가 없어요');
+    const r = await dialog.showSaveDialog(winOf(hub), { title: '만든 결과 보고서 저장', defaultPath: join(desk.madeIn, '만든 결과.csv'), filters: [{ name: 'CSV (엑셀에서 열기)', extensions: ['csv'] }] });
+    if (r.canceled || !r.filePath) return { canceled: true };
+    const file = r.filePath.toLowerCase().endsWith('.csv') ? r.filePath : `${r.filePath}.csv`;
+    return { output: (await loadMerge()).writeMergeReport(file, desk.results) };
   }
 
   // ── PDF 도구 (core/pdftools.mjs) ──────────────────────
@@ -661,7 +924,8 @@ async function start() {
     if (action !== 'merge') {
       let total;
       try { total = await m.pdfPageCount(first); } catch (err) { throw fail(err.message); }
-      if (action !== 'rotate' || spec.trim()) { try { m.parsePages(spec, total); } catch (err) { throw fail(err.message, 'BAD_PAGES'); } }
+      if (action !== 'rotate' && !spec.trim()) throw fail('쪽을 하나 이상 골라 주세요', 'BAD_PAGES');
+      if (spec.trim()) { try { m.parsePages(spec, total); } catch (err) { throw fail(err.message, 'BAD_PAGES'); } }
     }
     const r = SMOKE && process.env.OFFICEKIT_SMOKE_PDFTOOLS_OUT ? { canceled: false, filePath: resolve(process.env.OFFICEKIT_SMOKE_PDFTOOLS_OUT) }
       : await dialog.showSaveDialog(winOf(hub), { title: '결과 PDF 저장', defaultPath: suggest, filters: [{ name: 'PDF 문서', extensions: ['pdf'] }] });
@@ -897,7 +1161,7 @@ async function start() {
     const tw = ctx.tw && tabWindows.has(ctx.tw.shell.id) ? ctx.tw : recentWindow() ?? createTabWindowFor({ bounds: initialBounds() });
     // 지워진 그 문서의 문서 탭이 남아 있으면 닫고 새로 연다
     const old = findTab(plan.path);
-    if (old?.tab.type === 'doc') closeDocTab(old.tw, old.tab.id);
+    if (old?.tab.type === 'doc' && !runsIn(old.tw, old.tab.id).length) closeDocTab(old.tw, old.tab.id);
     // 편집 탭으로 열 수 있는 형식(한글·docx·xlsx·pptx)은 만든 뒤 바로 편집 탭으로 (못 열어도 문서는 만들었으므로 실패로 돌려주지 않고 문서 탭으로)
     let editor = null; let editorError = null;
     if (args.edit === true && editorKind(plan.path)) {
@@ -932,8 +1196,8 @@ async function start() {
   let OFFICE_DRAFTS = 'office-drafts';
   /** 시작할 때 바꿔 연 임시 사본 정리 (editor-window.mjs) */
   let cleanConvertedCopies = null;
-  /** 자동 저장 사본 경로 (editor-window.mjs의 draftPathFor: 아직 불러오지 않은 탭의 저장 안 한 내용 판정, OV6) */
-  let draftPathFor = null;
+  /** 자동 저장 사본 경로 (editor-window.mjs의 draftFilesFor: 아직 불러오지 않은 탭의 저장 안 한 내용 판정, OV6) */
+  let draftFilesFor = null;
   /** 파일 경로 → 'hwp' | 'office' | null */
   const editorKind = (p) => Object.keys(EDITOR_KINDS).find((k) => EDITOR_KINDS[k].includes(extOf(p))) ?? null;
   /** 파일 경로 → '한글 편집' | '문서 편집' | '표 편집' | '슬라이드 편집' */
@@ -946,7 +1210,7 @@ async function start() {
     } else if (Array.isArray(m.EDITABLE_EXTS)) EDITOR_KINDS = { ...EDITOR_KINDS, hwp: [...m.EDITABLE_EXTS] };
     if (typeof m.OFFICE_DRAFTS_DIR === 'string') OFFICE_DRAFTS = m.OFFICE_DRAFTS_DIR;
     if (typeof m.cleanConvertedCopies === 'function') cleanConvertedCopies = m.cleanConvertedCopies;
-    if (typeof m.draftPathFor === 'function') draftPathFor = m.draftPathFor;
+    if (typeof m.draftFilesFor === 'function') draftFilesFor = m.draftFilesFor;
     // 개발 중 시험용: 편집기 묶음 폴더 바꾸기(없는 폴더 = 묶음 없음), 편집 창 시험 고리(window.__editorTest·__officeTest),
     // 글꼴 모듈 바꾸기 (설치본에서는 모두 무시)
     const dev = !app.isPackaged;
@@ -1014,11 +1278,12 @@ async function start() {
 
   // ── 자동 저장 사본 정리 (Office) ─────────────────────
   // 편집기의 10분 자동 저장은 userData/office-drafts/<경로 sha1>.<ext>에만 쓴다. 정상 저장·정상 닫기에서는 편집 창이 지운다.
+  // '복구 / 버리기'에 답하지 않은 사본은 <경로 sha1>.<시각>[-n].<ext>로 따로 둔다 (같은 기준으로 정리)
   // 강제 종료·충돌로 남은 사본은 다음에 그 문서를 열 때 '복구 / 버리기'로 묻고, 오래 안 연 것은 여기서 지운다
   const DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   const DRAFT_KEEP = 50;
   const DRAFT_TMP_AGE_MS = 60 * 60 * 1000;
-  const DRAFT_NAME = /^[0-9a-f]{40}\.(docx|xlsx|pptx|hwp|hwpx|hwt)$/i;
+  const DRAFT_NAME = /^[0-9a-f]{40}\.(?:\d+(?:-\d+)?\.)?(docx|xlsx|pptx|hwp|hwpx|hwt)$/i;
 
   /** 30일 넘은 사본, 쓰다 남은 임시 파일, 50개 넘는 것(오래된 것부터) 지우기. 열린 편집 창 문서의 사본은 남긴다 → 지운 개수 */
   function cleanOfficeDrafts({ now = Date.now() } = {}) {
@@ -1028,7 +1293,7 @@ async function start() {
     const inUse = new Set();
     for (const p of editors?.list() ?? []) {
       const d = editors.draftPath?.(p);
-      if (d) inUse.add(basename(d).toLowerCase());
+      if (d) inUse.add(basename(d).slice(0, 40).toLowerCase());
     }
     let removed = 0;
     const drop = (file) => { try { rmSync(file, { force: true }); removed++; } catch {} };
@@ -1037,7 +1302,7 @@ async function start() {
       const file = join(dir, name);
       let st;
       try { st = statSync(file); } catch { continue; }
-      if (!st.isFile() || inUse.has(name.toLowerCase())) continue;
+      if (!st.isFile() || inUse.has(name.slice(0, 40).toLowerCase())) continue;
       const age = now - st.mtimeMs;
       if (!DRAFT_NAME.test(name)) { if (age > DRAFT_TMP_AGE_MS) drop(file); continue; }
       if (age > DRAFT_MAX_AGE_MS) drop(file);
@@ -1149,6 +1414,7 @@ async function start() {
   /** 문서 탭의 '직접 편집': 그 탭을 같은 자리 편집 탭으로 바꾼다 (판정 7) */
   async function editDocument(ctx) {
     const doc = needDoc(ctx.hub);
+    if (runsIn(ctx.tw, ctx.hub.tabId).length) throw fail('이미 만드는 중이에요. 끝난 뒤에 다시 해 주세요', 'BUSY');
     return editPath(ctx.hub.tw ?? ctx.tw, doc.path, { replaceId: ctx.hub.tabId, noted: true });
   }
 
@@ -1524,7 +1790,7 @@ async function start() {
       BaseWindow, WebContentsView, bounds, maximized, icon: APP_ICON, dark: !!nativeTheme.shouldUseDarkColors, devTools: !app.isPackaged,
       panelWidth: settings.get('chatWidth'), panelCollapsed: !!settings.get('chatCollapsed'),
     });
-    const tw = { shell, tabs: createTabList(), home: null, panel: null, docViews: new Map(), edViews: new Map(), titles: new Map(), closing: null, widthTimer: 0, gone: false };
+    const tw = { shell, tabs: createTabList({ groupBy: () => !!settings.get('tabGroups') }), home: null, panel: null, docViews: new Map(), edViews: new Map(), titles: new Map(), closing: null, widthTimer: 0, gone: false };
     const first = tabWindows.size === 0;
     tabWindows.set(shell.id, tw);
     // 마지막 창을 닫아 세션을 확정한 뒤에도 앱이 살아 있어 새 탭 창이 열리면 세션을 다시 이어 적는다
@@ -1540,7 +1806,12 @@ async function start() {
     // 세션(D9): 탭 목록이 바뀌거나 창을 옮기면 이 창 값을 적는다 (keeper가 1초 모아 한 번 쓴다)
     const record = () => {
       if (!keeper || tw.gone || tw.holdSession || !tabWindows.has(shell.id) || shell.win.isDestroyed()) return;
-      keeper.update(shell.id, { bounds: shell.win.getNormalBounds(), maximized: shell.win.isMaximized(), snapshot: tw.tabs.snapshot() });
+      const snapshot = tw.tabs.snapshot();
+      if (tw.keepActive && tw.tabs.active?.id === 'home') {
+        const i = tw.tabs.tabs.findIndex((t) => t.id === tw.keepActive);
+        if (i > 0) snapshot.active = i;
+      }
+      keeper.update(shell.id, { bounds: shell.win.getNormalBounds(), maximized: shell.win.isMaximized(), snapshot });
     };
     tw.record = record;
     tw.tabs.on('change', () => { sendTabs(tw); record(); });
@@ -1558,6 +1829,8 @@ async function start() {
     });
     // 창 닫기(X·Alt+F4) → AI 작업 중이면 한 번 묻고(D17), 편집 탭을 탭 차례로 닫아 본다 (판정 13)
     shell.on('close-requested', () => { void closeWindow(tw).catch((err) => console.error('[tabs] 탭 창을 닫지 못했습니다:', err)); });
+    // Windows 끝내기·로그아웃: 물을 틈이 없으니 저장 안 한 편집은 복구 사본으로 남긴다 (끝내기를 막지는 않는다)
+    shell.win.on('query-session-end', () => { void editors?.saveDrafts?.().catch(() => {}); });
     shell.on('closed', () => {
       tabWindows.delete(shell.id);
       const i = windowOrder.indexOf(shell.id);
@@ -1570,10 +1843,11 @@ async function start() {
 
   /** 탭 목록을 탭 줄에 보낸다 */
   function sendTabs(tw) {
+    if (tw.tabs.active && tw.tabs.active.type !== 'home') tw.lastDocTab = tw.tabs.active.id; // 홈에서 여는 도구가 '열린 문서'로 본다 (mergeSeed)
     const panel = tw.shell.setPanel();
     tw.shell.sendTabs({
-      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
-      active: tw.tabs.active?.id ?? null, panelCollapsed: panel.collapsed,
+      tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, kind: formatOfTab(t).kind, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
+      active: tw.tabs.active?.id ?? null, panelCollapsed: panel.collapsed, grouped: !!settings.get('tabGroups'),
     });
   }
 
@@ -1595,6 +1869,8 @@ async function start() {
   function activateTab(tw, id) {
     const t = tw.tabs.get(id);
     if (!t) return null;
+    // 사용자가 탭을 고르면 그때부터 세션의 활성 탭은 그 탭 (강제 종료 뒤 남긴 활성 탭은 잊는다)
+    if (tw.keepActive && !(id === 'home' && tw.tabs.active?.id === 'home')) tw.keepActive = null;
     if (tw.tabs.active?.id !== id) tw.tabs.activate(id);
     const view = viewOfTab(tw, t);
     if (view) { try { tw.shell.focusTab(view); } catch (err) { console.error('[tabs] 탭 보이기:', err?.message ?? err); } }
@@ -1640,12 +1916,18 @@ async function start() {
   async function closeTab(tw, id) {
     let t = tw.tabs.get(id);
     if (!t || t.type === 'home') return false;
+    // 이 탭에서 만드는 중이면 묻는다 (AI 확인은 '멈추고 닫기'에서 바로 멈추므로 이것이 먼저다)
+    if (!(await confirmStopRuns(tw.shell.win, runsIn(tw, id)))) return false;
     // 읽기 재료로만 쓰이는 탭은 묻지 않는다 (재료 목록은 보낼 때 고정했다)
     if (t.path && !(await confirmStopAi(tw.shell.win, aiEditsIn([t.path]), { tab: true }))) return false;
     // 묻는 사이 탭이 이미 닫혔을 수 있다
     t = tw.tabs.get(id);
     if (!t) return true;
-    if (t.type === 'doc') { closeDocTab(tw, id); return true; }
+    if (t.type === 'doc') {
+      await stopRuns(runsIn(tw, id)); // 하던 문서까지 마친 뒤 닫는다
+      if (tw.tabs.get(id)) closeDocTab(tw, id);
+      return true;
+    }
     let r = editors ? await editors.close(t.path) : null;
     // 지연 탭을 불러오는 중이면 기다리는 사이 편집 뷰가 막 붙었을 수 있다 → 그 뷰도 닫는다 (탭 없는 뷰를 남기지 않게)
     if (r === null && editors?.isOpen(t.path) && tw.tabs.get(id)) r = await editors.close(t.path);
@@ -1890,7 +2172,11 @@ async function start() {
     const patch = {};
     if (!samePath(tab.path, p)) Object.assign(patch, { path: p, convertedFrom: null, title: basename(p) });
     if (change.dirty !== undefined) patch.dirty = !!change.dirty;
+    // 닫는 중에는 붙들어 둔(확정한) 세션에도 새 파일을 적는다
+    if (patch.path) sessionCall('moved', tw.shell.id, tab.path, p);
     tw.tabs.update(tab.id, patch);
+    // 다른 이름으로 저장해 형식이 바뀌면 묶음 차례도 다시 (형식별 묶기를 켰을 때)
+    if (patch.path && settings.get('tabGroups')) tw.tabs.sortByFormat();
     if (typeof change.title === 'string') tw.titles.set(tab.id, change.title);
     if (tw.tabs.active?.id === tab.id) {
       tw.shell.setTitle(titleOfTab(tw, tw.tabs.get(tab.id)));
@@ -2035,6 +2321,9 @@ async function start() {
     sessionCall('resume');
     for (const id of quitClosed.splice(0)) sessionCall('removeWindow', id);
     for (const tw of tabWindows.values()) wakeActive(tw);
+    // 끝내는 동안 탐색기에서 연 문서: 닫다 만 창의 정리(닫는 중 표시 풀기)가 끝난 뒤 연다 (새 창이 아니라 그 창에)
+    for (const q of openQueue) q.late = false;
+    void Promise.allSettled([...tabWindows.values()].map((tw) => tw.closing).filter(Boolean)).then(() => flushOpens());
   }
 
   /** 끝내기 차례: 세션 확정 → AI 작업 중이면 한 번 묻고 → 최근 탭 창부터 차례로 닫는다. 하나라도 취소하면 false (남은 창·탭은 그대로) */
@@ -2042,25 +2331,34 @@ async function start() {
     sessionCall('finalize');
     const order = [...new Set([...windowOrder.map((id) => tabWindows.get(id)).filter(Boolean), ...tabWindows.values()])];
     const edits = aiEditsIn(order.flatMap((tw) => tw.tabs.tabs.map((t) => t.path)));
+    // 만드는 중 확인이 먼저다: AI 확인은 '멈추고 닫기'에서 바로 멈추므로
+    if (!(await confirmStopRuns(recentWindow()?.shell.win, [...runs]))) return false;
     // 끝내면 패널이 모두 사라지므로 재료만 읽는 대화도 함께 묻고 멈춘다
     if (!(await confirmStopAi(recentWindow()?.shell.win, edits, { chats: [...chats.values()] }))) return false;
-    for (const tw of order) {
-      if (!tabWindows.has(tw.shell.id)) continue;
-      if (!(await closeWindow(tw, { aiAsked: true }))) return false;
-    }
-    return true;
+    // 만드는 창은 맨 나중에. 둘이면(명단·일괄 변환) 안쪽 창의 저장 확인까지 끝난 뒤에 멈춘다 → 어디서 취소하든 만들기는 이어진다
+    const busy = (tw) => [...runs].some((r) => r.tw === tw);
+    const closeAll = async ([tw, ...rest]) => {
+      if (!tw) return true;
+      if (!tabWindows.has(tw.shell.id)) return closeAll(rest);
+      // 안에서 이미 닫힌 창은 건너뛴다
+      return (await closeWindow(tw, { asked: true, beforeStop: busy(tw) ? () => closeAll(rest) : null })) && closeAll(rest);
+    };
+    return closeAll([...order.filter((tw) => !busy(tw)), ...order.filter(busy)]);
   }
 
   /**
-   * 탭 창 닫기: AI가 고치는 중인 문서가 있으면 한 번 묻고(D17, 끝내기에서 이미 물었으면 aiAsked), 편집 탭을 탭 차례로 닫아 본다
+   * 탭 창 닫기: AI가 고치는 중인 문서가 있으면 한 번 묻고(D17, 끝내기에서 이미 물었으면 asked), 편집 탭을 탭 차례로 닫아 본다
    * (확인한 탭은 바로 닫히고, 취소하면 그 탭부터 모두 그대로, 판정 13). 다 닫히면 세션 정리 → 문서 탭·홈·패널 뷰를 닫고 창을 없앤다
    */
-  function closeWindow(tw, { aiAsked = false } = {}) {
+  // beforeStop: 이 창의 저장 확인 뒤, 만들던 것을 멈추기 전에 할 일 (false면 취소)
+  function closeWindow(tw, { asked = false, beforeStop = null } = {}) {
     if (tw.closing) return tw.closing;
     // 닫는 동안(확인 대화상자 포함) 이 창에는 새 탭을 붙이지 않고, 이웃 탭이 활성이 되어도 지연 탭을 불러오지 않는다
     tw.shutting = true;
     tw.closing = (async () => {
-      if (!aiAsked) {
+      const runsHere = () => [...runs].filter((r) => r.tw === tw);
+      if (!asked) {
+        if (!(await confirmStopRuns(tw.shell.win, runsHere()))) return false;
         const all = tw.tabs.tabs.map((t) => t.path);
         // 이 창 패널이 시작한 대화(재료만 읽는 것도)는 창과 함께 사라지므로 같이 묻는다
         if (!(await confirmStopAi(tw.shell.win, aiEditsIn(all), { chats: chatsOwnedBy(tw) }))) return false;
@@ -2069,7 +2367,11 @@ async function start() {
       // 닫는 동안 탭이 하나씩 빠져도 세션에는 닫기 전 탭 목록을 둔다 (마지막 창이면 그대로 확정한다). 취소하면 남은 탭으로 다시 적는다
       tw.holdSession = true;
       let closed;
-      try { closed = !editors || (await editors.closeMany(paths)); } finally { tw.holdSession = false; }
+      try {
+        closed = (!editors || (await editors.closeMany(paths))) && (!beforeStop || (await beforeStop()));
+        // 닫기가 정해졌다 → 만들던 것은 하던 문서까지 마치게 한다 (확인 뒤 새로 시작한 것까지)
+        if (closed) await stopRuns(runsHere());
+      } finally { tw.holdSession = false; }
       if (!closed) { tw.record(); return false; }
       // 닫는 사이 늦게 붙은 편집 탭(탐색기에서 연 것 등)은 이 창과 함께 닫는다 (안 그러면 편집 창 entry만 남는다)
       try { editors?.closeHostedBy?.(tw.shell); } catch (err) { console.error('[tabs] 남은 편집 탭 닫기:', err?.message ?? err); }
@@ -2147,15 +2449,15 @@ async function start() {
   }
 
   /** 편집 창에 저장 안 한 내용이 있는가: 편집 창이 알린 상태이거나, 열린 창의 자동 저장 사본이 원본 파일보다 새것 (OV6) */
-  // 아직 불러오지 않은 탭(뷰 없음, 지난 세션 복원)은 자동 저장 사본(draftPathFor)으로 판정한다. 바꿔 연 탭은 원본 경로·새 형식 확장자로 찾는다
+  // 아직 불러오지 않은 탭(뷰 없음, 지난 세션 복원)은 자동 저장 사본(draftFilesFor)으로 판정한다. 바꿔 연 탭은 원본 경로·새 형식 확장자로 찾는다
   const unsaved = (p) => {
     if (editors?.isDirty(p)) return true;
-    const newer = (d) => !!d && existsSync(d) && statSync(d).mtimeMs > statSync(p).mtimeMs;
+    const newer = (list) => list.some((d) => statSync(d).mtimeMs > statSync(p).mtimeMs);
     try {
-      if (editors?.isOpen(p)) return newer(editors.draftPath?.(p));
+      if (editors?.isOpen(p)) return newer(editors.draftFiles(p));
       const lazy = lazyTabs().find((t) => t.type === 'editor' && samePath(t.convertedFrom ?? t.path, p));
-      if (!lazy || !draftPathFor) return false;
-      return newer(draftPathFor(userData, p, lazy.convertedFrom ? CONVERT_FOR_EDIT[extOf(p)] : extOf(p)));
+      if (!lazy || !draftFilesFor) return false;
+      return newer(draftFilesFor(userData, p, lazy.convertedFrom ? CONVERT_FOR_EDIT[extOf(p)] : extOf(p)));
     } catch { return false; }
   };
 
@@ -2266,7 +2568,9 @@ async function start() {
       }
     }
     // 인터넷에서 받은 파일: 재료와 고칠 문서 자체(인터넷에서 받은 한글 문서 등) 모두 (D15 — 폴더 읽기 없이 파일 단위)
-    const zone3Keys = [...(edit && core.isFromInternet(edit) ? [edit] : []), ...read.filter((p) => core.isFromInternet(p))].map(key);
+    // 옛 형식에서 바꿔 연 문서는 원본도 본다 (임시 사본에는 인터넷 표시가 없다)
+    const original = edit ? editors?.originalOf?.(edit) ?? null : null;
+    const zone3Keys = [...(edit && (core.isFromInternet(edit) || (original && core.isFromInternet(original))) ? [edit] : []), ...read.filter((p) => core.isFromInternet(p))].map(key);
     const zone3 = zone3Keys.length > 0;
     const gen = restoreGen.get(k) ?? 0;
     const ai = await loadAi();
@@ -2294,7 +2598,9 @@ async function start() {
     //     고치기는 그 문서와 새로 만든 파일만 (다른 파일은 덮어쓰지 않음)
     //   인터넷 재료가 있으면 ① 대신 문서 파일 하나만 읽는다 (폴더 통째 읽기 없음)
     //   재료 전용(고칠 문서 없음)이면 재료 파일만 읽고, 출력 폴더에 새 파일만 만든다
-    const target2 = edit ? { edit, read, zone3 } : { edit: null, read, outDir: out, zone3 };
+    //   바꿔 연 문서: 고치기는 임시 사본, 새 파일은 원본 폴더에 (임시 폴더는 닫으면 지워진다)
+    const newDir = original ? dirname(original) : null;
+    const target2 = edit ? { edit, read, zone3, ...(newDir ? { outDir: newDir } : {}) } : { edit: null, read, outDir: out, zone3 };
     const mcp = { ...base, env: { ...(base.env ?? {}), ...ai.aiMcpEnv(target2, { comPidDir }) } };
     // AI가 고치기 전 상태를 버전으로 남긴다 (대화 한 번마다. 내용이 같으면 있던 것을 다시 씀)
     // → 끝날 때 이 버전과 다르면 화면에 '바뀐 내용 보기 · 이 대화 전으로 되돌리기'를 띄운다. 고칠 문서가 없으면 남기지 않는다
@@ -2330,7 +2636,7 @@ async function start() {
         provider: selected, prompt, sessionId: sess?.provider === selected ? sess.sessionId : undefined,
         // 대화 기록은 같은 작업 폴더에서만 이어지므로 ai.mjs의 고정 폴더를 쓴다
         cwd: typeof ai.defaultWorkspace === 'function' ? ai.defaultWorkspace() : join(userData, 'ai'),
-        filePath: edit, materials: read, outDir: edit ? null : out, mcp, model, onEvent, lang: i18n.lang,
+        filePath: edit, materials: read, outDir: edit ? newDir : out, mcp, model, onEvent, lang: i18n.lang,
       });
     } catch (err) {
       // 대화를 시작하지 못했으면 만든 PID 폴더도 남기지 않는다
@@ -2364,8 +2670,11 @@ async function start() {
 
   // ── 설정 ─────────────────────────────────────────────
 
-  const PUBLIC_KEYS = ['provider', 'models', 'previewMode', 'openAction', 'theme', 'lang', 'chatWidth', 'chatCollapsed'];
-  const publicSettings = () => Object.fromEntries(PUBLIC_KEYS.map((k) => [k, k === 'models' ? { ...settings.get(k) } : settings.get(k)]));
+  const PUBLIC_KEYS = ['provider', 'models', 'previewMode', 'openAction', 'theme', 'lang', 'chatWidth', 'chatCollapsed', 'tabGroups'];
+  const publicSettings = () => ({
+    ...Object.fromEntries(PUBLIC_KEYS.map((k) => [k, k === 'models' ? { ...settings.get(k) } : settings.get(k)])),
+    update: { auto: settings.get('update').auto },
+  });
   const PROVIDER_ID = /^[a-z0-9_-]{1,32}$/i;
 
   function setSettings(patch) {
@@ -2404,10 +2713,169 @@ async function start() {
         clean.chatWidth = Math.round(Math.min(PANEL_MAX, Math.max(PANEL_MIN, v)));
       } else if (k === 'chatCollapsed') {
         clean.chatCollapsed = !!v;
+      } else if (k === 'tabGroups') {
+        if (typeof v !== 'boolean') throw fail('잘못된 탭 묶기 설정입니다');
+        clean.tabGroups = v;
+      } else if (k === 'update') {
+        if (typeof v?.auto !== 'boolean') throw fail('잘못된 새 버전 알림 설정입니다');
+        clean.update = { ...settings.get('update'), auto: v.auto };
       } else throw fail(`알 수 없는 설정: ${k}`);
     }
     settings.set(clean);
+    // 탭 형식별 묶기: 켜면 열린 탭 창마다 지금 탭을 모은다 (끄면 차례는 그대로 두고 구분선만 뺀다)
+    if ('tabGroups' in clean) {
+      for (const tw of tabWindows.values()) {
+        if (tw.gone) continue;
+        if (!(clean.tabGroups && tw.tabs.sortByFormat())) sendTabs(tw);
+      }
+    }
     return publicSettings();
+  }
+
+  // ── 새 버전 알림 (updater.mjs) ────────────────────────
+  // 확인은 저절로 하루 한 번(설정에서 끔)과 '지금 확인', 받기·설치는 사용자가 누를 때만. 개발 실행·확인용 캡처에서는 하지 않는다
+
+  const updater = createUpdater({
+    version: app.getVersion(), dir: join(userData, 'updates'), fetch: (...args) => updateDeps.fetch(...args), now: () => updateDeps.now(),
+  });
+  // phase: null(없음) | 'available'(찾음) | 'downloading' | 'ready'(받아 둠) | 'installing'(설치하려고 끝내는 중)
+  const upd = { phase: null, release: null, file: null, percent: 0, abort: null, checking: null, asking: false };
+  // 끝내기가 다 끝나면 띄울 설치 파일 { release, file }. 끝내기를 취소하면 비운다
+  let installPending = null;
+  // 끝내기가 다 끝나면 다시 켤 인수 { args } (app:relaunch). 끝내기를 취소하면 비운다
+  let relaunchPending = null;
+  const canUpdate = () => app.isPackaged && !SMOKE;
+  const updateBusy = () => ['downloading', 'ready', 'installing'].includes(upd.phase);
+  const updateState = () => (upd.phase
+    ? { phase: upd.phase, version: upd.release.version, current: app.getVersion(), notes: upd.release.notes, percent: upd.percent } : null);
+  /** 상태를 바꾸고 모든 탭 창의 홈에 알린다 (홈 위의 띠) */
+  function setUpdate(patch) {
+    Object.assign(upd, patch);
+    for (const tw of tabWindows.values()) sendTo(tw.home?.webContents, 'update:state', updateState());
+  }
+
+  /** 확인 기록 적기 (못 적어도 확인은 계속) */
+  function noteUpdate(patch) {
+    try { settings.set({ update: { ...settings.get('update'), ...patch } }); } catch (err) { console.error('[update] 확인 기록 적기 실패:', err?.message ?? err); }
+  }
+
+  /**
+   * 릴리스 확인 (저절로·지금 확인이 겹치면 한 번만). 끝까지 확인했을 때만 확인한 때와 찾은 버전을 적는다:
+   * 실패는 하루 한 번으로 세지 않고, 찾은 버전은 다시 켰을 때 새로 확인하게 한다 (바뀐 내용·주소·해시는 적어 두지 않는다)
+   */
+  function checkRelease() {
+    return (upd.checking ??= updater.check().then((r) => {
+      noteUpdate({ lastCheck: updateDeps.now(), found: r?.version ?? '' });
+      return r;
+    }).finally(() => { upd.checking = null; }));
+  }
+
+  /** 저절로 확인: 실패는 조용히, 건너뛴 버전은 알리지 않는다 */
+  async function autoCheckUpdate() {
+    const u = settings.get('update');
+    // 이미 띠로 알리고 있으면 찾아 둔 버전 때문에 또 확인하지 않는다 (하루 한 번만)
+    if (!canUpdate() || updateBusy() || !updater.due(upd.phase ? { ...u, found: '' } : u)) return;
+    try {
+      const r = await checkRelease();
+      if (r && r.version !== settings.get('update').skip && !updateBusy()) setUpdate({ phase: 'available', release: r });
+    } catch (err) { console.warn('[update] 확인 실패:', err?.detail ?? err?.message ?? err); }
+  }
+
+  /** '지금 확인' → { status: 'available' | 'latest' | 'dev', version?, current } (건너뛴 버전도 보인다) */
+  async function checkUpdateNow() {
+    const current = app.getVersion();
+    if (!canUpdate()) return { status: 'dev', current };
+    if (!updateBusy()) {
+      const r = await checkRelease();
+      if (!updateBusy()) setUpdate(r ? { phase: 'available', release: r } : { phase: null, release: null });
+    }
+    return upd.phase ? { status: 'available', version: upd.release.version, current } : { status: 'latest', current };
+  }
+
+  async function downloadUpdate() {
+    if (upd.phase === 'ready') return { version: upd.release.version };
+    if (upd.phase === 'downloading') return { already: true }; // 빠르게 두 번 누름·다른 창
+    if (upd.phase !== 'available') throw fail('받을 새 버전이 없어요');
+    const { release } = upd;
+    const abort = new AbortController();
+    setUpdate({ phase: 'downloading', percent: 0, abort });
+    try {
+      const file = await updater.download(release, {
+        signal: abort.signal,
+        onProgress: ({ received, total }) => {
+          const percent = Math.floor((received / total) * 100);
+          if (percent !== upd.percent) setUpdate({ percent });
+        },
+      });
+      setUpdate({ phase: 'ready', file, percent: 100, abort: null });
+      return { version: release.version };
+    } catch (err) {
+      setUpdate({ phase: 'available', percent: 0, abort: null });
+      if (err?.code === 'CANCELED') return { canceled: true };
+      throw err;
+    }
+  }
+
+  /** 설치: 묻고 → 파일을 다시 확인하고 → 평소처럼 끝낸다. 설치 프로그램은 끝내기가 다 끝난 뒤에 띄운다 (startInstaller) */
+  async function installUpdate(hub) {
+    // 다른 창에서 이미 묻고 있거나 설치하려고 끝내는 중
+    if (upd.asking || upd.phase === 'installing') return { canceled: true };
+    if (upd.phase !== 'ready') throw fail('설치할 파일을 먼저 받아 주세요');
+    upd.asking = true;
+    try {
+      // 설치 프로그램은 설치 폴더에서 도는 프로그램을 모두 닫는다: 이 앱과, 같은 exe를 Node로 띄운 MCP 서버(Claude·Codex 연결)
+      const { response } = await dialog.showMessageBox(winOf(hub), {
+        type: 'question', title: 'Office Kit', message: '새 버전을 설치할까요?',
+        detail: 'Office Kit를 닫고 설치해요. Claude·Codex에 연결해 둔 문서 도구도 잠깐 끊겨요.\n끊긴 도구는 그 프로그램을 다시 시작하면 이어져요. 설치가 끝나면 새 버전이 켜지고 지금 탭이 돌아와요.',
+        buttons: ['닫고 설치', '취소'], defaultId: 1, cancelId: 1, noLink: true,
+      });
+      if (response !== 0) return { canceled: true };
+      try { await updater.recheck(upd.release, upd.file); } catch (err) {
+        setUpdate({ phase: 'available', file: null, percent: 0 });
+        throw err;
+      }
+      installPending = { release: upd.release, file: upd.file };
+      setUpdate({ phase: 'installing' });
+    } finally { upd.asking = false; }
+    app.quit();
+    return { quitting: true };
+  }
+
+  /** 끝내기를 취소했다 → 설치도 하지 않는다 (받아 둔 파일은 그대로) */
+  function cancelInstall() {
+    if (!installPending) return;
+    installPending = null;
+    setUpdate({ phase: 'ready' });
+  }
+
+  /** 창이 모두 닫히고 세션을 확정한 뒤: 파일을 한 번 더 확인하고 설치 프로그램을 띄운다. 못 하면 알린다 (던지지 않는다) → 띄웠으면 true */
+  async function startInstaller() {
+    const { release, file } = installPending;
+    installPending = null;
+    try {
+      await updater.recheck(release, file);
+      await runInstaller(file, { spawn: updateDeps.spawn });
+      return true;
+    } catch (err) {
+      console.error('[update] 설치 실패:', err?.detail ?? err?.message ?? err);
+      const kept = err?.code !== 'BAD_FILE';
+      const { response } = await dialog.showMessageBox(undefined, {
+        type: 'error', title: 'Office Kit', message: '새 버전을 설치하지 못했어요.',
+        detail: kept ? `설치 프로그램을 켜지 못했어요. Office Kit를 다시 켜기 전에 이 파일을 직접 실행해 주세요.\n${file}` : err.message,
+        buttons: kept ? ['폴더 열기', '닫기'] : ['닫기'], defaultId: 0, cancelId: kept ? 1 : 0, noLink: true,
+      }).catch(() => ({ response: 1 }));
+      if (kept && response === 0) await Promise.resolve(shell.openPath(dirname(file))).catch(() => {});
+      return false;
+    }
+  }
+
+  /** 이 버전 건너뛰기: 더 새 버전이 나올 때까지 저절로 알리지 않는다 */
+  function skipUpdate() {
+    if (!upd.phase || ['downloading', 'installing'].includes(upd.phase) || upd.asking) throw fail('지금은 건너뛸 수 없어요');
+    settings.set({ update: { ...settings.get('update'), skip: upd.release.version } });
+    updater.clean();
+    setUpdate({ phase: null, release: null, file: null, percent: 0 });
+    return null;
   }
 
   // ── 외부 연결 · 한글 자동화 ───────────────────────────
@@ -2582,6 +3050,7 @@ async function start() {
       editor: editorInfo(),
       smoke: SMOKE ? { chat: SMOKE_CHAT, settings: SMOKE_SETTINGS, newdoc: SMOKE_NEWDOC, editor: SMOKE_EDITOR, diff: !!SMOKE_DIFF, tool: SMOKE_TOOL, batch: SMOKE_BATCH } : null,
       opening, view: viewRecs.get(wc)?.role ?? null,
+      update: viewRecs.get(wc)?.role === 'home' ? updateState() : null,
     };
   });
 
@@ -2609,8 +3078,9 @@ async function start() {
   handle('doc:pickFolder', ({ hub }, start) => pickFolder(hub, start));
   handle('doc:new', (ctx, args) => newDocument(ctx, args));
   // 문서 탭의 '닫기' = 그 탭 닫기
-  handle('doc:close', ({ hub, tw }) => {
-    if (hub?.tabId && hub.tabId !== 'home' && tw?.tabs.get(hub.tabId)) closeDocTab(tw, hub.tabId);
+  handle('doc:close', async ({ hub, tw }) => {
+    if (runsIn(tw, hub?.tabId).length) await closeTab(tw, hub.tabId);
+    else if (hub?.tabId && hub.tabId !== 'home' && tw?.tabs.get(hub.tabId)) closeDocTab(tw, hub.tabId);
     else if (hub) closeDocument(hub);
     return null;
   });
@@ -2629,8 +3099,16 @@ async function start() {
   });
   handle('batch:scan', (_ctx, args) => batchScan(args && typeof args === 'object' ? args : {}));
   handle('batch:start', ({ wc }, args) => batchStart(wc, args && typeof args === 'object' ? args : {}));
-  handle('batch:cancel', () => { if (batchRun) batchRun.cancelled = true; return null; });
+  handle('batch:cancel', () => { runOf('batch')?.stop(); return null; });
   handle('batch:saveReport', () => batchSaveReport());
+  handle('merge:pickForm', ({ hub, wc }) => mergePick(hub, wc, 'form'));
+  handle('merge:pickList', ({ hub, wc }) => mergePick(hub, wc, 'list'));
+  handle('merge:pickOut', ({ hub, wc }) => mergePick(hub, wc, 'out'));
+  handle('merge:info', (ctx, args) => mergeInfo(ctx, args));
+  handle('merge:preview', ({ wc }, args) => mergePreview(wc, args));
+  handle('merge:start', ({ wc }, args) => mergeStart(wc, args));
+  handle('merge:cancel', ({ wc }) => { const run = runOf('merge'); if (run?.wc === wc) run.stop(); return null; });
+  handle('merge:report', ({ hub, wc }) => mergeReport(hub, wc));
   handle('pdftools:pick', ({ hub }) => pdfPick(hub));
   handle('doc:print', ({ hub }) => printCurrent(hub));
   handle('pdftools:run', ({ hub }, args) => pdfRun(hub, args && typeof args === 'object' ? args : {}));
@@ -2662,14 +3140,17 @@ async function start() {
   // 언어를 바꾼 뒤 다시 시작: 열린 편집 창은 저장 여부를 묻고 닫힌다 (취소하면 그대로). 열고 시작한 파일은 다시 열지 않는다
   handle('app:relaunch', () => {
     if (SMOKE) return null;
-    const args = process.argv.slice(1).filter((a) => { try { return !(isAbsolute(a) && statSync(a).isFile()); } catch { return true; } });
-    // 다시 시작은 평소 시작(지난 세션 복원)이므로, 탐색기 시작 세션이어도 끝낼 때 지금 탭들을 지난 세션으로 남긴다 (RT3)
-    sessionCall('asNormal');
-    app.relaunch({ args });
+    relaunchPending = { args: argsWithoutFiles() };
     app.quit();
     return null;
   });
   handle('settings:set', (_ctx, patch) => setSettings(patch));
+
+  handle('update:check', () => checkUpdateNow());
+  handle('update:download', () => downloadUpdate());
+  handle('update:cancel', () => { upd.abort?.abort(); return null; });
+  handle('update:install', ({ hub }) => installUpdate(hub));
+  handle('update:skip', () => skipUpdate());
 
   handle('ai:providers', (_ctx, opts) => providers({ refresh: opts?.refresh === true }));
   // AI 패널의 요청은 그 탭 창의 AI 대상 기준 (판정 3)
@@ -2703,7 +3184,8 @@ async function start() {
   handle('session:restoreLast', ({ tw }) => {
     const plan = lastPlan();
     lastRestored = true;
-    const made = openSessionWindows(plan);
+    // 강제 종료로 올린 지난 세션이면 여기서도 홈을 먼저 (앱을 죽인 문서를 곧바로 다시 불러오지 않게, F7)
+    const made = openSessionWindows(plan, { homeFirst: crashed });
     // 지난 탭을 다시 열었으면 탐색기 시작 세션이 아니라 평소 세션: 끝낼 때 지금 탭들을 지난 세션으로 남긴다 (RT3)
     sessionCall('asNormal');
     if (plan.missing.length) toastHome(tw, missingText(plan.missing));
@@ -3116,7 +3598,11 @@ async function start() {
         }, { at: tw.tabs.tabs.length, activate: false });
         if (t === want) activeId = added.id;
       }
+      // 형식별 묶기가 켜져 있으면 세션 차례도 묶어서 (예전 세션이 묶이지 않았을 수 있다)
+      if (settings.get('tabGroups')) tw.tabs.sortByFormat();
       made.push(tw);
+      // 홈을 먼저 보여도 세션에는 원래 활성 탭을 남긴다 (사용자가 다른 탭을 고르기 전까지) — 그대로 끝내면 다음 시작에 그 탭
+      if (homeFirst && activeId !== 'home') { tw.keepActive = activeId; tw.record?.(); }
       // homeFirst(강제 종료 뒤 올린 세션): 활성 탭도 불러오지 않고 홈을 보인다 — 앱을 죽이는 문서가 시작마다 다시 열리지 않게 (F7)
       activateTab(tw, homeFirst ? 'home' : activeId);
     }
@@ -3180,6 +3666,7 @@ async function start() {
         { label: '인쇄…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('print') },
         { type: 'separator' },
         { label: '개인정보 찾아 가리기…', click: () => sendMenu('pii') },
+        { label: '명단으로 여러 장 만들기…', click: () => sendMenu('merge') },
         { label: '한글 → HWPX 일괄 변환…', click: () => sendMenu('batch') },
         { label: 'PDF 합치기 · 나누기 · 돌리기…', click: () => sendMenu('pdftools') },
         { type: 'separator' },
@@ -3201,27 +3688,34 @@ async function start() {
 
   // 탐색기에서 연 파일의 줄 (Section 1 #6): 첫 탭 창의 홈 뷰가 준비(app:init)되기 전에 온 것은 줄에 섰다가 차례로 연다.
   // 시작은 탭 창 하나. 명령줄에 파일이 있으면(D4 탐색기 시작) 홈 + 그 파일 탭 (지난 세션 복원은 하지 않는다)
-  const openQueue = [];
+  const openQueue = []; // { p, late: 끝내기가 시작된 뒤에 왔다 }
+  /** 끝내는 동안 와서 못 연 문서 (끝내기 전에 온 것은 사용자가 앱과 함께 닫은 것이라 되살리지 않는다) */
+  const lateFiles = () => openQueue.splice(0).filter((q) => q.late).map((q) => q.p);
   let opensReady = false;
   let flushing = null;
   /** 탐색기 파일 하나를 줄에 세운다 (준비됐으면 바로 연다) */
   function queueOpen(p) {
     if (!p) return;
-    openQueue.push(p);
+    openQueue.push({ p, late: appQuitting });
     flushOpens();
   }
   /** 줄에 선 파일을 차례로 연다 (하나씩 끝나기를 기다린다). 첫 파일은 부른 자리에서 바로 갈래를 정한다 */
   function flushOpens() {
-    if (!opensReady || flushing) return;
+    // 끝내는 중이면 줄에 둔다: 끝내기를 취소하면 cancelQuit이 연다 (닫히는 창에 붙여 버리지 않게)
+    if (!opensReady || flushing || appQuitting) return;
     flushing = (async () => {
-      while (openQueue.length) {
-        const p = openQueue.shift();
+      // 끝내기가 시작되면 남은 것은 줄에 둔다 (끝내기를 취소하면 cancelQuit이 연다)
+      while (openQueue.length && !appQuitting) {
+        const next = openQueue.shift();
         try {
-          const r = await openFromExplorer(p);
+          const r = await openFromExplorer(next.p);
           // 확인용 캡처: 문서 탭으로 연 문서를 바뀐 내용으로 바꿔 둔다
           const cur = SMOKE_DIFF && r?.mode === 'doc' ? targetOf(recentWindow()) : null;
           if (cur) copyFileSync(SMOKE_DIFF, cur);
-        } catch (err) { toastIn(recentWindow(), err?.message ?? String(err)); }
+        } catch (err) {
+          if (appQuitting && err?.code === 'OPEN_ABORTED') openQueue.unshift(next); // 여는 사이 끝내기가 시작됐다 → 줄에 되돌린다
+          else toastIn(recentWindow(), err?.message ?? String(err));
+        }
       }
     })().finally(() => {
       flushing = null;
@@ -3231,16 +3725,26 @@ async function start() {
   }
   // 세션(D4·D9·D11): 명령줄에 파일이 있으면 탐색기 시작 — 그 문서만 열고, 그 세션은 끝낼 때 지난 세션을 덮지 않는다.
   // 확인용 캡처는 세션을 적지도 복원하지도 않는다
-  const startFile = fileFromArgv(process.argv);
-  const explorerStart = !!startFile;
+  const startFiles = filesFromArgv(process.argv);
+  const explorerStart = startFiles.length > 0;
   const keeper = SMOKE ? null : createSessionKeeper({ settings, explorer: explorerStart });
-  if (keeper) Object.assign(sessionHooks, { finalize: () => keeper.finalize(), resume: (opts) => keeper.resume(opts), removeWindow: (id) => keeper.remove(id), asNormal: () => keeper.asNormal() });
+  if (keeper) Object.assign(sessionHooks, { finalize: () => keeper.finalize(), resume: (opts) => keeper.resume(opts), removeWindow: (id) => keeper.remove(id), asNormal: () => keeper.asNormal(), moved: (id, from, to) => keeper.moved(id, from, to) });
   // 탐색기 시작 세션의 홈 '지난 탭 다시 열기'를 이미 눌렀는가 (한 번만)
   let lastRestored = false;
-  queueOpen(startFile);
+  for (const p of startFiles) queueOpen(p);
+  // 새 버전을 설치하는 동안 연 문서: 지난 탭을 되돌린 뒤에 연다. 설치를 그만두고 한참 뒤에 켰으면 열지 않는다
+  const openNext = SMOKE ? null : settings.get('openNext');
+  if (openNext) {
+    try { settings.set({ openNext: null }); } catch (err) { console.error('[open] 열 문서 기록 지우기 실패:', err?.message ?? err); }
+    const fresh = Math.abs(Date.now() - openNext.at) < 60 * 60 * 1000 && Array.isArray(openNext.files);
+    for (const p of fresh ? openNext.files.filter((f) => typeof f === 'string' && isOpenableFile(f)) : []) queueOpen(p);
+  }
 
   // 끝내기(메뉴·window-all-closed 등): 끝내기를 막고 창마다 차례로 묻는다. 다 닫히면 다시 app.quit() (그때는 막지 않는다)
   let quitBusy = false;
+  let installing = false; // 설치 프로그램을 띄웠다 (새 버전은 그쪽이 켠다 → 다시 시작하지 않는다)
+  let updateTimer = null;
+  const quitCanceled = () => { relaunchPending = null; cancelInstall(); cancelQuit(); };
   app.on('before-quit', (e) => {
     // 차례 확인 중에 다시 끝내기(마지막 창이 닫혀 window-all-closed 등) → 확인이 끝날 때까지 막는다
     if (quitBusy) { e?.preventDefault?.(); return; }
@@ -3251,8 +3755,19 @@ async function start() {
     e?.preventDefault?.();
     quitBusy = true;
     quitInOrder().then(
-      (ok) => { quitBusy = false; if (ok) app.quit(); else cancelQuit(); },
-      (err) => { quitBusy = false; console.error('[quit] 끝내기 차례 확인 실패:', err); cancelQuit(); },
+      (ok) => {
+        // 설치·다시 시작 뒤에는 평소 시작(지난 세션 복원)이므로, 탐색기 시작 세션이어도 지금 탭들을 지난 세션으로 남긴다 (RT3).
+        // 끝내기가 정해진 뒤에만: 취소할 수 있을 때 적으면 지난 탭들을 잃는다
+        if (ok && (installPending || relaunchPending)) { sessionCall('asNormal'); sessionCall('finalize'); }
+        // 새 버전 설치: 다 닫힌 뒤에만 설치 프로그램을 띄우고 끝낸다 (띄우는 동안 온 끝내기는 quitBusy가 막는다)
+        if (ok && installPending) return startInstaller().then((started) => { installing = started; }).finally(() => { quitBusy = false; app.quit(); });
+        quitBusy = false;
+        if (!ok) { quitCanceled(); return undefined; }
+        if (relaunchPending) app.relaunch({ args: [...relaunchPending.args, ...lateFiles()] });
+        app.quit();
+        return undefined;
+      },
+      (err) => { quitBusy = false; console.error('[quit] 끝내기 차례 확인 실패:', err); quitCanceled(); },
     );
   });
 
@@ -3268,6 +3783,13 @@ async function start() {
   app.on('will-quit', () => {
     // 세션은 이미 확정했다 (끝내기 차례·마지막 창 닫기). 미뤄 둔 쓰기가 끝난 뒤에 돌지 않게 멈춘다
     keeper?.stop();
+    // 끝내는 동안 탐색기에서 연 문서가 줄에 남았으면 그 문서들로 다시 시작한다. 새 버전을 설치하면 적어 두고 새 버전이 연다
+    const late = SMOKE ? [] : lateFiles();
+    if (late.length && installing) {
+      try { settings.set({ openNext: { at: Date.now(), files: late } }); } catch (err) { console.error('[open] 열 문서 적기 실패:', err?.message ?? err); }
+    } else if (late.length) app.relaunch({ args: [...argsWithoutFiles(), ...late] });
+    clearTimeout(updateTimer);
+    clearInterval(updateTimer);
     for (const hub of allHubs()) stopWatch(hub);
     for (const c of chats.values()) { try { c.handle.cancel(); } catch {} }
     // 멈춘 대화의 마무리(finally)를 기다리지 않고 끝나므로, 대화가 띄운 숨은 Office를 지금 끝낸다
@@ -3309,4 +3831,19 @@ async function start() {
   if (!made.length) createTabWindowFor({ bounds: initialBounds(), maximized: !!savedWin?.maximized });
   if (plan.missing.length) toastHome(made[0] ?? recentWindow(), missingText(plan.missing));
   made[0]?.shell.win.focus?.();
+  // 새 버전: 지난번에 받은 설치 파일을 지우고, 조금 뒤와 켜 둔 동안 하루 한 번 확인한다 (한 시간마다 때가 됐는지 본다 — 절전에서 깨어나도).
+  // 새 버전이 막 켜졌으면 설치 프로그램이 아직 제 파일을 쥐고 있어 못 지우므로 첫 확인 때 한 번 더 지운다
+  if (!SMOKE) {
+    updater.clean();
+    // 찾아 둔 버전을 이미 설치했으면 잊는다
+    const { found } = settings.get('update');
+    if (canUpdate() && found && !newerThan(found, app.getVersion())) noteUpdate({ found: '' });
+    updateTimer = setTimeout(() => {
+      if (!updateBusy()) updater.clean();
+      void autoCheckUpdate();
+      updateTimer = setInterval(() => void autoCheckUpdate(), updateDeps.everyMs);
+      updateTimer.unref?.();
+    }, updateDeps.firstCheckMs);
+    updateTimer.unref?.();
+  }
 }

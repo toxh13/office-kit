@@ -140,6 +140,27 @@ describe('공유 Office 잠금과 시간 제한', { skip: !WIN && 'Windows만' }
     // 버려진 대기 뒤에도 다음 요청은 잠금을 잡는다
     await assert.rejects(comCall(quickAfterLock(), { timeoutMs: 20_000 }), /\.zzz 형식으로 저장할 수 없습니다/);
   });
+
+  test('멈추면 잠금이나 앞의 일을 기다리던 요청은 바로 끝난다. 다른 요청은 그대로 기다린다', { timeout: 300_000 }, async (t) => {
+    const holder = await holdLock(10_000);
+    if (!holder) return t.skip('다른 Office 작업이 잠금을 오래 쥐고 있음');
+    const stopped = { code: 'STOPPED' };
+    const a = new AbortController(); const b = new AbortController();
+    const waiting = assert.rejects(comCall(quickAfterLock(), { signal: a.signal }), stopped);
+    const other = assert.rejects(comCall(quickAfterLock()), /\.zzz 형식으로 저장할 수 없습니다/);
+    const queued = assert.rejects(comCall(quickAfterLock(), { signal: b.signal }), stopped);
+    await sleep(1500);
+    const start = Date.now();
+    b.abort();
+    await queued;
+    a.abort();
+    await waiting;
+    assert.ok(Date.now() - start < 3000, `${Date.now() - start}ms`);
+    assert.ok(Date.now() < holder.until, '잠금이 풀린 뒤에야 멈춤');
+    await other;
+    await assert.rejects(comCall(quickAfterLock(), { signal: AbortSignal.abort() }), stopped, '이미 멈춘 뒤에는 시작하지 않는다');
+    await holder.done;
+  });
 });
 
 // ── 설치된 프로그램 (COM) — OFFICEKIT_COM_TESTS=1 일 때만 ──────
@@ -168,19 +189,35 @@ try {
 } finally { [GC]::Collect(); [GC]::WaitForPendingFinalizers(); $m.ReleaseMutex(); $m.Dispose() }
 `;
 
-// '프로그램에서 열기'로 띄운 창의 그 문서 상태를 읽고 닫는다 (사용자가 연 다른 문서·창은 건드리지 않음)
+// '프로그램에서 열기'로 띄운 창의 그 문서 상태를 읽고 닫는다 (사용자가 연 다른 문서·창은 건드리지 않음).
+// Word가 여럿 떠 있으면 GetActiveObject는 아무 것이나 준다 → 실행 중인 개체 표(ROT)에서 그 파일의 문서를 바로 찾는다.
+// BindToMoniker는 문서가 열려 있지 않으면 새로 열어 버리므로 쓰지 않는다. 다른 문서가 없는 창만 끝낸다
 const CLOSE_OPENED_PS = `param([string]$App, [string]$Path)
 $ErrorActionPreference = 'Stop'
-$prog = @{ word = 'Word.Application'; excel = 'Excel.Application'; ppt = 'PowerPoint.Application' }[$App]
-$a = [Runtime.InteropServices.Marshal]::GetActiveObject($prog)
-$list = $(if ($App -eq 'word') { $a.Documents } elseif ($App -eq 'excel') { $a.Workbooks } else { $a.Presentations })
-$ro = $null
-foreach ($d in @($list)) {
-  if ([string]::Equals([string]$d.FullName, $Path, [StringComparison]::OrdinalIgnoreCase)) {
-    $ro = [bool]([int]$d.ReadOnly -ne 0)
-    if ($App -eq 'ppt') { $d.Close() } else { $d.Close($false) }
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
+public static class Rot {
+  [DllImport("ole32.dll")] static extern int GetRunningObjectTable(int r, out IRunningObjectTable t);
+  [DllImport("ole32.dll")] static extern int CreateBindCtx(int r, out IBindCtx c);
+  public static object Find(string path) {
+    IRunningObjectTable t; IBindCtx c; IEnumMoniker e; IMoniker[] m = new IMoniker[1];
+    GetRunningObjectTable(0, out t); CreateBindCtx(0, out c); t.EnumRunning(out e);
+    while (e.Next(1, m, IntPtr.Zero) == 0) {
+      string name; object o;
+      try { m[0].GetDisplayName(c, null, out name); } catch (Exception) { continue; }
+      if (string.Equals(name, path, StringComparison.OrdinalIgnoreCase) && t.GetObject(m[0], out o) == 0) return o;
+    }
+    return null;
   }
 }
+'@
+$d = $null
+for ($i = 0; $i -lt 40 -and $null -eq $d; $i++) { $d = [Rot]::Find($Path); if ($null -eq $d) { Start-Sleep -Milliseconds 250 } }
+if ($null -eq $d) { 'ro=missing'; exit 0 }
+$a = $d.Application
+$ro = [bool]([int]$d.ReadOnly -ne 0)
+if ($App -eq 'ppt') { $d.Close() } else { $d.Close($false) }
+[void][Runtime.InteropServices.Marshal]::ReleaseComObject($d)
 $left = $(if ($App -eq 'word') { $a.Documents.Count } elseif ($App -eq 'excel') { $a.Workbooks.Count } else { $a.Presentations.Count })
 if ($left -eq 0) { $a.Quit() }
 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($a)

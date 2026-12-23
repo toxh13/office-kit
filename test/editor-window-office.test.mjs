@@ -3,17 +3,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import { makeFakeElectron } from './helpers/fake-electron.mjs';
+import { deleted, makeHwpx } from './helpers/hwpx.mjs';
 import { createTabWindow } from '../src/app/tab-window.mjs';
 import { createBlankDocument } from '../src/core/create.mjs';
 import {
-  ALL_EDITABLE_EXTS, checkOoxmlBytes, cleanConvertedCopies, createEditorManager, draftPathFor, EDITABLE_EXTS, EDITOR_KINDS, editorKindOf,
+  ALL_EDITABLE_EXTS, checkOoxmlBytes, cleanConvertedCopies, createEditorManager, draftFilesFor, draftPathFor, EDITABLE_EXTS, EDITOR_KINDS, editorKindOf,
   officeOpenProblem, OFFICE_DRAFTS_DIR, OFFICE_EXTS,
 } from '../src/app/editor-window.mjs';
 
@@ -239,7 +240,21 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     assert.equal(doc.value.kind, 'hwp');
     assert.ok(doc.value.studioUrl);
     assert.equal(doc.value.appUrl, undefined);
+    assert.equal(doc.value.notice, undefined);
     hw.wc.close();
+    // 변경 추적이 든 HWPX: 읽기 전용 + 알림, 저장하면 거절하고 파일은 그대로
+    const tracked = await makeHwpx(join(base, '추적.hwpx'), { body: deleted('지운 글') });
+    const before = readFileSync(tracked);
+    await mgr.openEditor(tracked);
+    const tw = h.tabs().at(-1);
+    const td = await call(tw, 'editor:get-document');
+    assert.equal(td.value.readOnly, true);
+    assert.match(td.value.notice, /변경 추적/);
+    const saved = await call(tw, 'editor:save', new Uint8Array(before));
+    assert.equal(saved.ok, false);
+    assert.match(saved.error, /변경 추적/);
+    assert.deepEqual(readFileSync(tracked), before);
+    tw.wc.close();
   });
 
   await t.test('보낸 쪽 확인: host 최상위 틀 + /office-host/ 경로만', async () => {
@@ -447,15 +462,18 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     const rd = await call(dw, 'editor:draft', 'read');
     assert.equal(rd.ok, true, rd.error);
     assert.equal(sha(rd.value.bytes), sha(draftBytes));
+    // 버리기
+    g = await call(dw, 'editor:get-document');
+    assert.equal(g.value.draft.size, draftBytes.length, '답하지 않았으면 다시 불러와도 권한다');
+    const dd = await call(dw, 'editor:draft', 'discard');
+    assert.deepEqual(dd.value, { discarded: true });
+    assert.deepEqual(draftFilesFor(ud, docx), []);
     // 파일이 더 새로우면 제안하지 않는다
+    assert.equal((await call(dw, 'editor:save', draftBytes, { reason: 'auto' })).ok, true);
     const future = new Date(Date.now() + 60_000);
     utimesSync(docx, future, future);
     g = await call(dw, 'editor:get-document');
     assert.equal(g.value.draft, null);
-    // 버리기
-    const dd = await call(dw, 'editor:draft', 'discard');
-    assert.deepEqual(dd.value, { discarded: true });
-    assert.equal(existsSync(file), false);
     const none = await call(dw, 'editor:draft', 'read');
     assert.equal(none.ok, false);
     assert.equal(none.code, 'NO_DRAFT');
@@ -486,7 +504,7 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     // 답하지 않고 Ctrl+W (편집한 것 없음 → 묻지 않고 닫힘)
     void mgr.close(pathOf(w));
     assert.ok(await until(() => w.wc.isDestroyed()));
-    assert.equal(existsSync(file), true, '유일한 사본을 지우지 않는다');
+    assert.equal(draftFilesFor(ud, doc).length, 1, '유일한 사본을 지우지 않는다');
     await mgr.openEditor(doc);
     w = tab(-1);
     g = await call(w, 'editor:get-document');
@@ -494,15 +512,17 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     // 사용자 저장도 답하기 전에는 사본을 지우지 않는다
     fixMode = 'none';
     assert.equal((await call(w, 'editor:save', new Uint8Array(readFileSync(doc)), { reason: 'user' })).ok, true);
-    assert.equal(existsSync(file), true);
-    // 복구하면 닫을 때 지운다 (편집 창이 그 내용을 들고 있으므로 저장 여부는 닫기 대화상자가 묻는다)
+    assert.equal(draftFilesFor(ud, doc).length, 1);
+    // 복구한 내용은 편집 창이 '저장 안 함' 상태로 들고 있다 → 닫을 때 묻고, '저장 안 함'을 고르면 지운다
     utimesSync(doc, old, old);
     g = await call(w, 'editor:get-document');
     assert.ok(g.value.draft);
     assert.equal((await call(w, 'editor:draft', 'read')).ok, true);
+    fake.replies.set(w.wc.id, true);
+    fake.dialogAnswers.push(1);
     void mgr.close(pathOf(w));
     assert.ok(await until(() => w.wc.isDestroyed()));
-    assert.equal(existsSync(file), false);
+    assert.deepEqual(draftFilesFor(ud, doc), []);
   });
 
   await t.test('다른 이름으로 저장: 같은 형식만, 다른 형식은 내려받기로', async () => {
@@ -610,7 +630,10 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     assert.equal(r.value.saved, true);
     assert.equal(readFileSync(join(docs, '인쇄본.pdf'), 'utf8'), '%PDF-1.4\n인쇄');
     fake.openPathResult = '';
+    assert.notEqual(fake.opened.at(-1), file);
+    assert.equal(existsSync(dirname(fake.opened.at(-1))), false, '열지 못한 인쇄용 사본은 남기지 않는다');
     rmSync(dirname(file), { recursive: true, force: true });
+    try { rmdirSync(dirname(dirname(file))); } catch {} // 다른 사본이 있으면 둔다
   });
 
   await t.test('editor:state: 설정 get/set, 값마다 8KB, 이름 확인', async () => {
@@ -917,7 +940,7 @@ test('바꿔 연 문서: 다른 이름으로 저장 뒤 사용자 폴더를 지�
     // 사본 이름: 원본 경로의 sha1 + 지금 편집하는 형식의 확장자 (시작 정리의 이름 규칙에 맞게)
     const file = draftPathFor(ud, original, 'docx');
     assert.equal(file, join(ud, OFFICE_DRAFTS_DIR, `${sha(process.platform === 'win32' ? original.toLowerCase() : original)}.docx`));
-    assert.equal(existsSync(file), true);
+    assert.equal(draftFilesFor(ud, original, 'docx').length, 1);
     assert.equal(mgr.draftPath(again.temp), file, '열린 바꿔 연 문서의 사본 경로도 원본 기준');
     // 복구한 뒤 새 형식으로 저장 → 원본 기준 사본은 지운다
     const target = join(userDir, '복구됨.docx');
@@ -925,7 +948,7 @@ test('바꿔 연 문서: 다른 이름으로 저장 뒤 사용자 폴더를 지�
     const s = await call(again.w, 'editor:save', draftBytes, { reason: 'user' });
     assert.equal(s.ok, true, s.error);
     assert.equal(existsSync(target), true);
-    assert.equal(existsSync(file), false, '저장했으니 원본 기준 사본은 지운다');
+    assert.deepEqual(draftFilesFor(ud, original, 'docx'), [], '저장했으니 원본 기준 사본은 지운다');
     assert.equal(existsSync(again.tempDir), false);
     void mgr.close(pathOf(again.w));
     assert.ok(await until(() => again.w.wc.isDestroyed()));

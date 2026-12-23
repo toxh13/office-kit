@@ -111,7 +111,7 @@ const near = (r, g, b, hex, tol = 10) => Math.abs(r - parseInt(hex.slice(0, 2), 
 // ── 수식 참조 옮기기 (단위) ───────────────────────────────
 
 describe('수식 참조 옮기기', () => {
-  const { shiftFormula, mover, slideFormula, renameInFormula, dropSheetInFormula, dropTablesInFormula, scanRefs } = _formula;
+  const { shiftFormula, mover, slideFormula, renameInFormula, dropSheetInFormula, dropTablesInFormula, columnsInFormula, scanRefs } = _formula;
   const S = (f, mv, home = 'S') => shiftFormula(f, home, 'S', mv);
 
   test('행 넣기·지우기: 범위는 늘고 줄며, 지운 칸은 #REF!', () => {
@@ -145,6 +145,29 @@ describe('수식 참조 옮기기', () => {
     assert.equal(renameInFormula('S!A1', 'S', '매출'), '매출!A1');
     assert.equal(dropSheetInFormula("S!A1+'s'!B2:C3+X!A1", 'S'), '#REF!+#REF!+X!A1');
     assert.equal(dropTablesInFormula('SUM(표1[수량])+표10[x]+"표1[a]"', ['표1']), 'SUM(#REF!)+표10[x]+"표1[a]"');
+  });
+
+  test('여러 시트에 걸친 참조(1월:3월!B5)와 시트 범위 이름(1월!세율)', () => {
+    const f = "SUM('1월:3월'!B5)+SUM(Jan:Mar!B5)+'1월'!세율+Jan!B5";
+    const ins = mover('row', 2, 1, false);
+    for (const s of ['Mar', 'Jan', '3월']) assert.equal(shiftFormula('SUM(Jan:Mar!B5)', 'X', s, ins), 'SUM(Jan:Mar!B5)', '한 시트에만 넣은 행은 여러 시트 참조를 옮기지 않음 (Excel과 같음)');
+    assert.equal(shiftFormula(f, 'X', 'Jan', ins), "SUM('1월:3월'!B5)+SUM(Jan:Mar!B5)+'1월'!세율+Jan!B6");
+    assert.equal(renameInFormula(f, '1월', '새 달'), "SUM('새 달:3월'!B5)+SUM(Jan:Mar!B5)+'새 달'!세율+Jan!B5");
+    assert.equal(renameInFormula(f, 'mar', '4월'), "SUM('1월:3월'!B5)+SUM('Jan:4월'!B5)+'1월'!세율+Jan!B5");
+    assert.equal(renameInFormula("'1월'!#REF!+\"'1월'!A1\"+[1]1월!A1", '1월', 'A'), "A!#REF!+\"'1월'!A1\"+[1]1월!A1");
+    const order = ['1월', '2월', '3월', 'Jan', 'Mar'];
+    assert.equal(dropSheetInFormula(f, '1월', order), "SUM('2월:3월'!B5)+SUM(Jan:Mar!B5)+#REF!+Jan!B5");
+    assert.equal(dropSheetInFormula(f, 'Jan', order), "SUM('1월:3월'!B5)+SUM(Mar!B5)+'1월'!세율+#REF!");
+    assert.equal(dropSheetInFormula("SUM('1월:3월'!B5)", '2월', order), "SUM('1월:3월'!B5)");
+  });
+
+  test('표 열 이름이 바뀌거나 열이 없어지면 구조적 참조도', () => {
+    const cols = ['지점', '수량', '금액'];
+    const ren = (f) => columnsInFormula(f, '표1', new Map([['금액', '매출액 [원]']]), cols);
+    assert.equal(ren('SUM(표1[금액])+표1[[#This Row],[금액]]+표1[[수량]:[금액]]+표2[금액]+"표1[금액]"'),
+      "SUM(표1[매출액 '[원']])+표1[[#This Row],[매출액 '[원']]]+표1[[수량]:[매출액 '[원']]]+표2[금액]+\"표1[금액]\"");
+    const del = (f) => columnsInFormula(f, '표1', new Map([['금액', null]]), cols);
+    assert.equal(del('SUM(표1[금액])+SUM(표1[[수량]:[금액]])+SUM(표1[[#All],[금액]])+SUM(표1[#Data])+SUM(표1)'), 'SUM(#REF!)+SUM(표1[[수량]:[수량]])+SUM(#REF!)+SUM(표1[#Data])+SUM(표1)');
   });
 });
 
@@ -628,7 +651,7 @@ describe('파일 엔진: 못 하는 것·지키는 것', () => {
     assert.equal(got.getWorksheet('데이터').getImages().length, 1);
     assert.equal(got.getWorksheet('데이터').getImages()[0].range.tl.nativeRow, 2, '그림도 한 행 내려감');
     const outSheet = await zipText(out, 'xl/worksheets/sheet1.xml');
-    assert.match(outSheet, /<hyperlink ref="A4" location="'숨김'!A1"\/>/);
+    assert.match(outSheet, /<hyperlink ref="A4" location="'숨김'!A1" display="나"\/>/);
     assert.doesNotMatch(outSheet, /<hyperlink[^>]*r:id/);
     assert.match(await zipText(out, 'xl/styles.xml'), /<fonts[^>]*><font><sz val="11"\/><color theme="1"\/><name val="맑은 고딕"\/>/);
     // 행을 넣지 않은 시트의 필터 조건은 그대로 (행을 넣으면 Excel처럼 범위만 옮긴다)
@@ -794,6 +817,33 @@ describe('파일 엔진: csv (값만)', () => {
     const r = await excelEdit(src, [{ op: 'set_cells', cells: { B3: 100 } }]);
     assert.equal(r.engine, 'file');
     assert.equal(readFileSync(src, 'utf8'), '이름,점수,코드\n김철수,90,0123\n이영희,100,1/2\n');
+  });
+
+  test('UTF-16 csv는 UTF-16으로, 인코딩을 알 수 없는 csv는 고치지 않음 (글자가 깨지지 않게)', async () => {
+    const src = tmp.path('u16.csv');
+    const text = '이름\t점수\r\n김철수\t90\r\n';
+    const cell = [{ op: 'set_cells', cells: { B2: 95 } }];
+    for (const [bytes, back] of [
+      [Buffer.from(`\ufeff${text}`, 'utf16le'), (b) => b.toString('utf16le')],
+      [Buffer.from(`\ufeff${text}`, 'utf16le').swap16(), (b) => Buffer.from(b).swap16().toString('utf16le')],
+      [Buffer.from(text, 'utf16le'), (b) => b.toString('utf16le')],
+    ]) {
+      writeFileSync(src, bytes);
+      await excelEdit(src, cell, { engine: 'file' });
+      assert.equal(back(readFileSync(src)), '\ufeff이름\t점수\r\n김철수\t95\r\n');
+    }
+    const latin = Buffer.from('Name,Stadt\r\nJos\xe9,M\xfcnchen\r\n', 'latin1');
+    writeFileSync(src, latin);
+    assert.equal((await excelInspect(src)).sheets[0].rows, 2);
+    await assert.rejects(excelEdit(src, cell, { engine: 'file' }), /글자 인코딩을 알 수 없어 고치지 않습니다/);
+    assert.ok(latin.equals(readFileSync(src)));
+  });
+
+  test('구분자는 따옴표 밖에서 센다', async () => {
+    const src = tmp.path('semi.csv');
+    writeFileSync(src, '"서울, 강남";점수\n"부산, 해운대";90\n');
+    await excelEdit(src, [{ op: 'set_cells', cells: { B2: 95 } }], { engine: 'file' });
+    assert.equal(readFileSync(src, 'utf8'), '서울, 강남;점수\n부산, 해운대;95\n');
   });
 
   test('서식·수식·시트 작업은 csv로 저장할 수 없음', async () => {

@@ -1,12 +1,16 @@
 // store.mjs 단위 시험 (임시 폴더에서만)
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSettings, createBackups, createPreviewCache, createPreviewFiles, writeJsonAtomic, stamp, DEFAULT_SETTINGS, guessModelProvider } from '../src/app/store.mjs';
 
-const tmp = () => mkdtempSync(join(tmpdir(), 'okstore-'));
+const made = [];
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'okstore-')); made.push(d); return d; };
+afterEach(() => { for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 3 }); });
 
 test('설정: 기본값, 저장, 다시 읽기', () => {
   const dir = tmp();
@@ -29,6 +33,39 @@ test('설정: 깨진 JSON이면 기본값', () => {
   const s = createSettings(dir);
   assert.equal(s.get('previewMode'), 'auto');
   assert.deepEqual(s.get('recent'), []);
+});
+
+test('설정: 시작할 때 파일이 잠겨 있으면 읽힐 때까지 쓰지 않는다 (최근 파일·고정·세션을 기본값으로 덮지 않게)', async () => {
+  const dir = tmp();
+  const file = join(dir, 'settings.json');
+  const crashed = { v: 1, finalized: false, explorer: false, windows: [{ tabs: [{ type: 'doc', path: 'a.pdf' }] }] };
+  const saved = JSON.stringify({ previewMode: 'exact', recent: [{ path: join(dir, 'a.hwp'), openedAt: 1, pinned: true }], tabSession: crashed, lastTabSession: { v: 1, old: true } });
+  mkdirSync(file); // 폴더라서 읽을 수 없다 (잠긴 파일 대신)
+  const s = createSettings(dir);
+  assert.equal(s.get('previewMode'), 'auto', '우선 기본값으로 뜬다');
+  assert.throws(() => s.set({ theme: 'dark' }), /설정 파일을 읽지 못해/);
+  assert.throws(() => s.addRecent(join(dir, 'b.hwp')));
+  assert.throws(() => s.officeSet('zoom', 1));
+  assert.equal(s.get('theme'), 'system', '못 쓴 것은 바뀐 것으로 치지 않는다');
+  rmSync(file, { recursive: true });
+  writeFileSync(file, saved);
+  // 풀린 뒤 첫 쓰기: 먼저 읽고 그 위에 쓴다
+  s.addRecent(join(dir, 'b.hwp'));
+  const now = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(now.recent.map((r) => [r.path, !!r.pinned]), [[join(dir, 'b.hwp'), false], [join(dir, 'a.hwp'), true]]);
+  assert.equal(now.previewMode, 'exact');
+  assert.deepEqual(now.lastTabSession, crashed, '강제 종료로 남은 세션도 지난 세션으로 남긴다');
+  rmSync(dir, { recursive: true, force: true });
+
+  // 잠깐 잠긴 것은 기다렸다가 읽는다 / 읽기만 해도 나중에 돌아온다
+  const dir2 = tmp();
+  const file2 = join(dir2, 'settings.json');
+  mkdirSync(file2);
+  const child = spawn(process.execPath, ['-e', `setTimeout(() => { const fs = require('fs'); fs.rmdirSync(process.argv[1]); fs.writeFileSync(process.argv[1], process.argv[2]); }, 700)`, file2, saved]);
+  await once(child, 'spawn');
+  assert.equal(createSettings(dir2).get('previewMode'), 'exact');
+  await once(child, 'exit');
+  rmSync(dir2, { recursive: true, force: true });
 });
 
 test('최근 파일: 중복 제거(대소문자 무시), 10개, 없는 파일 표시', () => {
@@ -423,5 +460,132 @@ test('previewFiles: 다른 탭이 만드는 중인 PDF(주인 없음)는 실행 
   assert.equal(existsSync(producing), true, '실행 중 정리도 주인 있는 것만 지운다');
   files.clean(null);
   assert.deepEqual(readdirSync(dir), [], '시작·끝낼 때는 남은 것까지 모두 지운다');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('설정: 깨진 settings.json은 지우지 않고 settings.json.bad로 남긴다', () => {
+  const dir = tmp();
+  writeFileSync(join(dir, 'settings.json'), '{ "theme": "dark", 깨짐');
+  const s = createSettings(dir);
+  assert.equal(s.get('theme'), DEFAULT_SETTINGS.theme);
+  s.set({ chatWidth: 500 });
+  assert.equal(readFileSync(join(dir, 'settings.json.bad'), 'utf8'), '{ "theme": "dark", 깨짐');
+  assert.equal(createSettings(dir).get('chatWidth'), 500);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('설정: 모양이 이상한 최근 파일 항목은 거른다', () => {
+  const dir = tmp();
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ recent: [null, 3, {}, { path: 5 }, { path: '' }, { path: join(dir, 'a.docx'), openedAt: 1 }] }));
+  const s = createSettings(dir);
+  assert.deepEqual(s.get('recent').map((r) => r.path), [join(dir, 'a.docx')]);
+  s.addRecent(join(dir, 'b.docx'));
+  assert.equal(s.get('recent').length, 2);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('백업: 색인이 깨져도 읽을 수 있는 항목을 살리고, 깨진 파일은 .bad로 남긴다', () => {
+  const dir = tmp();
+  const a = join(dir, 'a.docx'); const b = join(dir, 'b.docx');
+  writeFileSync(a, 'A1'); writeFileSync(b, 'B1');
+  const bdir = join(dir, 'backups');
+  let store = createBackups(bdir);
+  store.backup(a, new Date(2026, 0, 1), { reason: 'open' });
+  store.backup(b, new Date(2026, 0, 2));
+  const index = join(bdir, 'index.json');
+  const raw = readFileSync(index, 'utf8');
+  writeFileSync(index, raw.slice(0, raw.lastIndexOf('}') - 20)); // 쓰다 끊긴 파일: 마지막 항목만 못 읽는다
+  store = createBackups(bdir);
+  assert.equal(store.list(a).length, 1, '앞 항목은 살아 있다');
+  writeFileSync(a, 'A2');
+  store.backup(a, new Date(2026, 0, 3));
+  assert.equal(createBackups(bdir).list(a).length, 2);
+  assert.ok(existsSync(`${index}.bad`));
+  // 배열이 아닌 색인
+  writeFileSync(index, '{}');
+  assert.deepEqual(createBackups(bdir).list(a), []);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('백업: 긴 파일 이름도 백업하고 확장자를 지킨다', () => {
+  const dir = tmp();
+  const src = join(dir, `${'가'.repeat(120)}${'😀'.repeat(60)}.docx`); // 이름 245자
+  writeFileSync(src, 'x');
+  const store = createBackups(join(dir, 'backups'));
+  const e1 = store.backup(src, new Date(2026, 0, 1));
+  writeFileSync(src, 'y');
+  const e2 = store.backup(src, new Date(2026, 0, 1));
+  assert.notEqual(e1.file, e2.file);
+  for (const e of [e1, e2]) {
+    assert.ok(e.file.length <= 255, String(e.file.length));
+    assert.match(e.file, /\.docx$/);
+    assert.ok(e.file.isWellFormed(), '그림 글자를 반으로 자르지 않는다');
+    assert.ok(existsSync(join(dir, 'backups', e.file)));
+  }
+  assert.equal(store.list(src).length, 2);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+
+// Regression: settings.json의 tabGroups가 "false" 같은 문자열이면 !!로 켜짐 (ship review 2026-12-06)
+test('설정: tabGroups는 불러올 때 true/false가 아니면 꺼짐', () => {
+  for (const [saved, want] of [['false', false], ['true', false], [1, false], [null, false], [true, true], [false, false]]) {
+    const dir = tmp();
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ tabGroups: saved }));
+    assert.equal(createSettings(dir).get('tabGroups'), want, JSON.stringify(saved));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('백업: 일괄 변환이 덮어쓴 버전은 따로 센다 — 다른 버전을 밀어내지 않고, 먼저 지워진다', () => {
+  const dir = tmp();
+  const b = createBackups(join(dir, 'backups'));
+  const put = (name, data) => { const p = join(dir, name); writeFileSync(p, data); return p; };
+  let at = 1_700_000_000_000;
+  const keep = (p, reason, opts) => b.backup(p, new Date(at += 1000), { reason, maxPerSource: 30, ...opts });
+  const others = ['open', 'editor', 'ai', 'restore'].map((reason) => { const p = put(`${reason}.docx`, reason); keep(p, reason); return p; });
+  // 같은 문서가 여러 번 덮어써져도 그 문서의 다른 버전은 남는다
+  const mine = put('자주.hwpx', '편집 전');
+  keep(mine, 'editor');
+  for (let i = 0; i < 35; i++) { writeFileSync(mine, `일괄 ${i}`); keep(mine, 'batch'); }
+  const files = Array.from({ length: 250 }, (_, i) => put(`${i}.hwpx`, `옛 내용 ${i}`));
+  for (const p of files) keep(p, 'batch');
+  assert.deepEqual(others.map((p) => b.list(p)[0]?.reason), ['open', 'editor', 'ai', 'restore']);
+  assert.equal(b.list(mine).filter((v) => v.reason === 'editor').length, 1);
+  assert.equal(b.list(mine).filter((v) => v.reason === 'batch').length, 30, '문서마다 30개');
+  assert.equal(files.filter((p) => b.list(p).length === 1).length, 250, '이번에 덮어쓴 것은 모두 남는다');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('백업: 일괄 변환 몫의 개수·바이트 한도, 다른 몫과 서로 줄이지 않는다', () => {
+  const dir = tmp();
+  const root = join(dir, 'backups');
+  const b = createBackups(root, { keep: 3, maxBytes: 1000, batchKeep: 4, batchMaxBytes: 50 });
+  const put = (name, data) => { const p = join(dir, name); writeFileSync(p, data); return p; };
+  let at = 1_700_000_000_000;
+  const keep = (p, reason) => b.backup(p, new Date(at += 1000), { reason });
+  const left = (list) => list.filter((p) => b.list(p).length).map((p) => p.slice(dir.length + 1));
+  const batch = Array.from({ length: 6 }, (_, i) => put(`b${i}`, `batch ${i}`));
+  for (const p of batch) keep(p, 'batch');
+  assert.deepEqual(left(batch), ['b2', 'b3', 'b4', 'b5'], '오래된 것부터');
+  const docs = Array.from({ length: 4 }, (_, i) => put(`d${i}`, `doc ${i}`));
+  for (const p of docs) keep(p, 'editor');
+  assert.deepEqual(left(docs), ['d1', 'd2', 'd3'], '평소 몫은 그대로 3개');
+  assert.deepEqual(left(batch), ['b2', 'b3', 'b4', 'b5']);
+  const big = put('big', 'x'.repeat(40));
+  keep(big, 'batch');
+  assert.deepEqual(left([...batch, big]), ['b5', 'big'], '바이트 한도');
+  assert.deepEqual(left(docs), ['d1', 'd2', 'd3']);
+  // 덮어쓰기 전에 알릴 수: 먼저 바꾸는 것부터 버전이 남지 않는다
+  assert.equal(b.batchOverflow([1, 1, 1, 1]), 0);
+  assert.equal(b.batchOverflow([1, 1, 1, 1, 1, 1]), 2);
+  assert.equal(b.batchOverflow([1, 30, 30]), 2);
+  assert.equal(b.batchOverflow([]), 0);
+  // 일괄 변환이 남긴 내용을 편집 창이 다시 남기면 평소 버전이 된다 (일괄 변환에 밀려나지 않게)
+  keep(big, 'editor');
+  assert.equal(b.list(big)[0].reason, 'editor');
+  for (const p of batch) { writeFileSync(p, `new ${p}`); keep(p, 'batch'); }
+  assert.equal(b.list(big).length, 1);
+  assert.equal(readdirSync(root).filter((f) => f !== 'index.json').length, JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')).length, '지운 버전의 파일도 지운다');
   rmSync(dir, { recursive: true, force: true });
 });

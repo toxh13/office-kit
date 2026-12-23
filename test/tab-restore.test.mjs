@@ -3,13 +3,13 @@
 // (평소 시작 → 지연 탭 → 세션 저장 → 마지막 창 닫기·다시 열기 → 끝내기 확정 → 설정 파일 확인).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createBlankDocument, createDocument } from '../src/core/create.mjs';
 import { createSettings } from '../src/app/store.mjs';
-import { draftPathFor } from '../src/app/editor-window.mjs';
+import { draftFilesFor, draftPathFor } from '../src/app/editor-window.mjs';
 import { promoteCrashed, restorePlan } from '../src/app/tab-session.mjs';
 import { makePdf } from './helpers/fixtures.mjs';
 import { makeFakeElectron, installFakeElectron } from './helpers/fake-electron.mjs';
@@ -192,11 +192,15 @@ test('평소 시작: 지난 세션 자동 복원, 활성 탭만 편집 뷰, 없�
     put(draftPathFor(ud, e), 'PK');
     const m1 = await fake.invokeFrom(panel1, 'ai:materials');
     assert.equal(m1.value.open.find((x) => basename(x.path) === '마.docx')?.dirty, true);
+    // '복구 / 버리기'에 답하지 않아 따로 둔 사본도
+    renameSync(draftPathFor(ud, e), draftPathFor(ud, e).replace(/\.docx$/, '.1700000000000.docx'));
+    const m2 = await fake.invokeFrom(panel1, 'ai:materials');
+    assert.equal(m2.value.open.find((x) => basename(x.path) === '마.docx')?.dirty, true);
     const r = await fake.invokeFrom(panel1, 'ai:send', { prompt: '참고해서 고쳐줘', editorOk: true, target: { edit: tabOf(strip1, b).path, read: [e] } });
     assert.equal(r.ok, false);
     assert.equal(r.code, 'MATERIAL_DIRTY', r.error);
     assert.equal(tabOf(strip2, e).loaded, false, '재료로 판정해도 불러오지 않는다');
-    rmSync(draftPathFor(ud, e), { force: true });
+    for (const f of draftFilesFor(ud, e)) rmSync(f, { force: true });
   });
 
   await t.test('지연 탭을 불러오는 사이 다른 탭으로 옮기면 그 탭이 그대로 활성, 불러오는 중은 탭 줄에 표시', async () => {
@@ -312,4 +316,12 @@ test('강제 종료 뒤 시작: 확정 안 된 평소 세션을 복원한다', (
     settings.set({ tabSession: { ...crashed, explorer: true } });
     assert.equal(promoteCrashed(createSettings(dir)), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('restorePlan: 경로가 글자가 아닌 탭은 버리고 활성 탭은 그대로', () => {
+  const session = { v: 1, windows: [{ active: 4, tabs: [null, { path: 5 }, { path: 'a.docx', convertedFrom: { x: 1 } }, { kind: 'doc', path: 'b.docx' }] }] };
+  const plan = restorePlan(session, { exists: () => true });
+  assert.deepEqual(plan.windows[0].tabs, [{ kind: 'doc', path: 'b.docx' }]);
+  assert.equal(plan.windows[0].active, 1);
+  assert.deepEqual(plan.missing, []);
 });

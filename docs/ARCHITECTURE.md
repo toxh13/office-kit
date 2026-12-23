@@ -10,12 +10,14 @@ src/mcp/       MCP 서버 — Claude/Codex가 문서 도구를 쓰게 함 (stdio
 src/cli.mjs    명령줄 도구 office-kit
 src/setup/     외부 연결: Claude Desktop/Claude Code/Codex 등록, 명령줄 등록, 한글 보안 모듈
 src/app/       Electron 앱 (main.mjs, preload.cjs, renderer/, ai.mjs)
+               탭 창: tab-window.mjs(탭 줄·본문·AI 패널 배치), tabs.mjs, tab-session.mjs(지난 탭) / 새 버전: updater.mjs
                편집 창 (종류 kind = 'hwp' | 'office'): editor-window.mjs(창·저장·감시), editor-server.mjs(127.0.0.1·.2·.3 정적 서버)
                한글: editor/(host 페이지·preload) / 문서·표·슬라이드: office-editor/(host 페이지·preload, fonts/ 글꼴 목록 생성기 — AGPL)
 src/core/ooxml-fixups.mjs  Office 편집 창이 저장한 docx·xlsx·pptx를 Office가 경고 없이 열게 고치기
 src/core/hwppdf.mjs  한컴오피스 없이 한글 → PDF (vendor/rhwp-cli/rhwp.exe 실행)
 src/core/diff.mjs    두 버전의 바뀐 글 (문단·글자 단위 Myers, 엑셀은 칸 단위) — '바뀐 내용 보기'
 src/core/pii.mjs     개인정보 찾기(글자 규칙)·가린 사본 만들기(replaceText) + 다시 읽어 남은 것 확인
+src/core/merge.mjs   명단(xlsx·xlsm·csv) 한 줄마다 양식 한 장 채우기. mergetext.mjs = 명령줄·MCP가 함께 쓰는 준비·결과 글
 src/core/batch.mjs   한글 → HWPX 일괄 변환(convertDocument) + 다시 열어 쪽·표·글 비교, CSV 보고서
 src/setup/fileassoc.mjs  기본 프로그램 후보 등록 상태 읽기·고쳐 쓰기 (HKCU, build/installer.nsh와 같은 키)
 scripts/com/   office.ps1 — 설치된 프로그램을 COM으로 조작. 형식별 작업은 word-ops.ps1, ppt-ops.ps1, excel-ops.ps1
@@ -117,10 +119,22 @@ MCP 도구  src/mcp/tools/<형식>.mjs ─┐
   ③ rhwp SVG → 숨긴 BrowserWindow → `printToPDF` — 빠르지만(77쪽 10초) 장평(가로 비율)이 든 글자를 Type3 그림 글꼴로 넣어 실제 공문서에서 한글 글자의 절반 가까이가
   검색되지 않았고, MCP·명령줄에서는 Electron을 따로 띄워야 함 → 쓰지 않음.
 
+### src/core/merge.mjs
+```js
+readRoster(path, { sheet })                                  // 첫 비어 있지 않은 줄 = 열 이름, 값은 Excel에 보이는 글
+matchFields(fields, columns)                                 // 이름으로 짝짓기 (띄어쓰기·대소문자 무시)
+planMerge({ template, roster, map, name, outDir })           // 아무것도 쓰지 않는다. 짝·파일 이름·숨긴 줄·채우지 못하는 자리
+runMerge(plan, { pdf, onProgress, isCancelled, convert })    // 한 줄씩. 실패한 줄은 까닭을 적고 계속
+checkReportPath(path) · writeMergeReport(path, results)      // CSV 보고서
+```
+- 한 번에 `MERGE_MAX_ROWS`(1,000)줄. 양식 `MERGE_TEMPLATE_EXTS`, 명단 `MERGE_ROSTER_EXTS`. 양식·명단·이미 있는 파일은 덮어쓰지 않고 번호를 붙인다.
+- 채우기는 파일 엔진만 쓴다. PDF는 한글이면 늘 내장 엔진(`convertHwpBuiltIn`), Office 형식이면 `convertDocument`(설치된 Office).
+- 명령줄 `merge`, MCP `office_merge`, 앱(`merge:*`)은 이 모듈을 부르기만 한다. 쓰는 법과 규칙: [`FEATURES.md`](FEATURES.md) '명단으로 여러 장 만들기'.
+
 ### src/mcp/server.mjs
 stdio MCP 서버 `office-kit`. stdout은 프로토콜 전용, 로그는 stderr.
-공통 도구 10개: `office_status`, `office_info`, `office_read`, `office_fields`, `office_fill`, `office_replace`,
-`office_set_cells`, `office_convert`, `office_create`, `office_page_image`.
+도구는 모두 23개. 공통 도구 15개: `office_status`, `office_info`, `office_read`, `office_fields`, `office_fill`, `office_replace`,
+`office_set_cells`, `office_convert`, `office_create`, `office_page_image`, `office_find_pii`, `office_mask_pii`, `office_hwpx_batch`, `office_merge`, `office_pdf_tools`.
 형식별 도구 8개(`src/mcp/tools/*.mjs`): `hwp_inspect`·`hwp_edit`, `word_inspect`·`word_edit`, `ppt_inspect`·`ppt_edit`, `excel_inspect`·`excel_edit`.
 - 쓰기 도구는 기본이 제자리 저장. 다른 이름(`output`)이 이미 있으면 `overwrite=true`일 때만 덮어쓴다.
 - 저장 가능한 확장자만 허용하고, `OFFICEKIT_WRITE_ROOTS`가 있으면 그 폴더 밖에는 쓰지 않는다.
@@ -265,9 +279,12 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
 - `main.mjs`: 창, 단일 인스턴스(두 번째 실행·"연결 프로그램"의 파일 경로를 기존 창에서 연다), IPC, 원본 백업,
   파일 변경 감시 → 미리보기 자동 새로고침, AI 대화 중계, 새 문서(`doc:newInfo`·`doc:newCheck`·`doc:new`), 한글 편집 창 잇기(아래).
 - `preload.cjs`: `window.officeKit` API만 노출 (contextIsolation, `webUtils.getPathForFile`로 끌어놓기 경로).
-- `renderer/`: 왼쪽 문서 미리보기 + 오른쪽 AI 대화창. 바닐라 JS, 번들러 없음.
+- `renderer/`: 탭 줄(tabstrip) · 홈과 미리보기(home) · AI 대화창(panel). 바닐라 JS, 번들러 없음.
+- 탭 창(`tab-window.mjs`): 맨 위 탭 줄, 그 아래 고른 탭의 본문, 오른쪽 AI 패널. 문서 상태는 두지 않는다. 지난 탭은 `tab-session.mjs`가 설정에 적어 두고 다시 켤 때 연다.
+  탭마다 형식 표시(한·W·X·P·PDF)가 붙는다. 설정 `tabGroups`(기본 끔)를 켜면 한글 → Word → Excel → PowerPoint → PDF 차례로 모으고 형식이 바뀌는 곳에 구분선을 넣는다.
 - `store.mjs`: 설정(JSON, 원자적 쓰기, AI마다 모델 따로 `models: {claude, codex}`), 최근 파일, 백업
-  = 문서 버전 (`userData/backups`, 항목마다 까닭 `reason`: `open`·`editor`·`ai`·`restore`, 문서마다 최근 30개(main의 `maxPerSource`), 모두 합쳐 200개·2GB),
+  = 문서 버전 (`userData/backups`, 항목마다 까닭 `reason`: `open`·`editor`·`ai`·`restore`, 문서마다 최근 30개(main의 `maxPerSource`), 모두 합쳐 200개·2GB.
+  일괄 변환이 덮어쓴 것(`batch`)은 따로 세어 500개·1GB까지 — 다른 버전을 밀어내지 않는다),
   미리보기 PDF 기억 `createPreviewCache` (`userData/preview-cache`, 열쇠 = 경로·크기·수정 시각·방식의 해시, 40개·512MB).
 - 버전을 남기는 때: 문서를 열 때, 편집 창이 덮어쓰기 전, AI 대화(`ai:send`)마다 시작 전, 되돌리기 전. 같은 내용이면 있던 것을 다시 쓴다 (처음 까닭 그대로).
 - '원래대로'(`doc:restore`)는 그 문서의 AI 대화를 멈춘 뒤 버전으로 되돌리고, 다음 메시지부터 새 대화로 시작한다.
@@ -282,12 +299,34 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
   `doc:opened`에 `autoEdit: true`를 붙이고, 화면이 '직접 편집'과 같은 길(`doc:edit`)로 편집 창을 띄운다. 새 문서는 자기 '바로 편집 창 열기'를 따른다.
 - 기본 프로그램(`assoc:status`·`assoc:openSettings`): 설치된 앱에서만 등록을 고쳐 쓰고 Windows 기본 앱 설정을 연다.
 - 도구: 개인정보(`pii:scan`·`pii:mask` — 원본 옆 `<이름>_가림.<확장자>`), 한글 → HWPX 일괄 변환(`batch:pick`·`batch:scan`·`batch:start`(진행은 `batch:progress` 이벤트)·`batch:cancel`·`batch:saveReport`).
+- 명단으로 여러 장 만들기: `merge:pickForm`·`merge:pickList`·`merge:pickOut`·`merge:info`·`merge:preview`·`merge:start`(진행은 `merge:progress` 이벤트)·`merge:cancel`·`merge:report`.
+  고른 경로는 main이 화면마다 기억하고, 화면은 시트·짝·이름 틀·PDF만 보낸다. 앱 전체에서 한 번에 하나만 돈다. 그림 조각은 `renderer/merge-view.js`.
 - 확인용: `OFFICEKIT_SMOKE=<png경로>` 환경 변수로 실행하면 인수로 받은 파일을 열고 화면을 캡처한 뒤 종료 (못 열면 알림을 찍고 실패로 끝남). 최근 파일 목록·Windows 최근 항목은 건드리지 않는다.
   `OFFICEKIT_SMOKE_AUTOEDIT=1`: '열면 바로 편집 창'이 실제로 창을 띄웠는지 `[smoke]` 줄의 `autoEditor`로. `OFFICEKIT_SMOKE_DIFF=<파일>`: 연 뒤 그 파일로 덮어쓰고 '바뀐 내용' 창을 찍는다.
   `OFFICEKIT_SMOKE_TOOL=pii|pii-mask|batch` (+ `OFFICEKIT_SMOKE_BATCH=<폴더>`): 도구 창을 찍는다. `OFFICEKIT_SMOKE_SETTINGS=open`: 설정의 파일 열기 쪽.
   `OFFICEKIT_SMOKE_EDITOR=1`이면 그 문서를 편집 창으로도 열어, 다 뜨면(또는 실패 안내가 뜨면) `<png>-editor.png`로 찍고 주 창을 찍는다 (편집기가 못 뜨면 종료 코드 1).
 - ESM 진입 파일에서 `await app.whenReady()`를 최상위에서 기다리면 멈춘다 → `start()`를 기다리지 않고 부른다.
 - 정리(감시 끄기·AI 대화 멈춤·미리보기 PDF 지우기)는 `will-quit`에서 한다. '끝내기'가 편집 창의 저장 확인에서 **취소**될 수 있어서 `before-quit`에서는 하지 않는다.
+- 끝내기가 시작된 **뒤에** 탐색기에서 온 문서만 앱을 다시 켜서 연다(`lateFiles`). 새 버전을 설치하는 중이면 설정 `openNext`에 적고 다음 시작이 한 번 연다(1시간 안).
+
+### 새 버전 알림 (src/app/updater.mjs)
+```js
+newerThan(a, b)                                       // x.y.z 숫자만, 아니면 false
+createUpdater({ version, dir, fetch, now })           // dir = userData/updates
+  → { check() → { version, notes, asset: { name, size, sha256, url } } | null, download(release, { onProgress, signal }) → 경로,
+      recheck(release, file), clean(), due(설정 update) }
+runInstaller(file, { spawn })                         // --updated /S --force-run, 앱과 떨어뜨려
+```
+- 확인: `api.github.com/repos/toxh13/office-kit/releases/latest`만 (Node의 `fetch` — Chromium 이름 막기와 상관없음). 버전·문서·사용 정보는 보내지 않는다.
+  시작 10초 뒤와 그 뒤 한 시간마다 때를 보고 **24시간에 한 번만** 확인한다. 실패는 세지 않고 다음에 살펴볼 때(한 시간 뒤) 다시 한다. 개발 실행·확인용 캡처는 확인하지 않는다.
+  설정 `update: { auto, lastCheck, skip, found }` (화면에는 `auto`만). `found` = 찾아 둔 새 버전 글자: 다시 켰을 때 아직 새것이고 건너뛰지 않았으면 24시간 안이어도 **새로 확인해** 띠를 띄운다.
+  바뀐 내용·주소·해시는 적어 두지 않는다. 이제 새것이 아니면 비운다.
+- 받기: 이름·주소가 정확히 이 저장소 릴리스의 `OfficeKit-Setup-<버전>.exe`이고 `sha256:` digest가 있어야 한다 (아니면 `BAD_RELEASE`). 넘어가는 주소는 https의
+  `github.com`·`*.githubusercontent.com`만. `.part`로 흘려 쓰며 크기·해시를 재고 맞을 때만 이름을 바꾼다 (아니면 지우고 `BAD_FILE`).
+- 채널: `update:check`·`update:download`·`update:cancel`·`update:install`·`update:skip`, 상태는 `update:state`(홈 탭에만)와 `app:init`의 `update`.
+- 설치 차례: 확인 창 → 파일 다시 확인 → `app.quit()` → `quitInOrder`(AI 확인·저장 확인·세션 확정·창 닫기)가 끝나면 `startInstaller`가 **한 번 더 확인하고** 띄운 뒤 끝낸다.
+  끝내기를 취소하면 설치도 취소한다. 탐색기 시작 세션을 평소 세션으로 바꿔 지난 세션을 덮는 일(`asNormal` → 다시 확정)은 끝내기가 정해진 뒤, 설치·다시 시작(`app:relaunch`) 직전에만 한다. 못 띄우면 파일 자리를 알린다. 받은 파일은 다음 시작 때 지운다.
+- NSIS(electron-builder)는 설치 폴더에서 도는 프로세스를 **모두 강제로** 끝낸다 (이 앱, 같은 exe를 Node로 띄운 MCP 서버, rhwp.exe) → 확인 창에 적어 둔다.
 
 ### 화면 언어 (src/app/i18n)
 - 원문은 소스 안 한국어 글 그대로다. 번역은 `en.json`·`ja.json` 사전 { 한국어: 번역 } 하나로 한다 (키를 따로 두지 않는다).
@@ -326,7 +365,7 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
 - **새 창·링크**: `window.open`은 늘 거절하고 주소만 본다. 이 PC·사설망 주소(편집기 서버 포함)는 열지 않고, 바깥 http(s)·mailto는 "기본 브라우저로 열까요?"를 물은 뒤 `shell.openExternal`.
   studio의 문서 링크는 `window.open('about:blank')` 뒤 주소를 바꾸므로, `about:blank`만 숨긴 창(스크립트 끔, 같은 세션)으로 열어 주소를 바꾸려는 순간(`will-navigate`) 가로채 같은 확인을 거친 뒤 창을 없앤다.
 - **IPC** (편집 창 host의 최상위 틀에서만, 경로를 받지 않음 — 그 창이 연 파일에만 작용):
-  `editor:get-document`, `editor:save`, `editor:save-as`(main의 저장 대화상자) / `editor:dirty`, `editor:log`, `editor:close`, `editor:reply` / main → host `editor:external-change`, `editor:request-close`, `editor:command`.
+  `editor:get-document`, `editor:save`, `editor:save-as`(main의 저장 대화상자) / `editor:dirty`, `editor:log`, `editor:close`, `editor:reply`, `editor:save-start`(Office: '저장' 단추를 누름) / main → host `editor:external-change`, `editor:request-close`, `editor:command`(`save`·`save-as`·`print`·`autosave`).
 - **저장**: host가 원래 형식으로 내보냄(hwp·hwt → `exportHwp`, hwpx → `exportHwpx`) → main이 형식 서명(OLE/ZIP)·512MB·읽기 전용을 확인 → 덮어쓰기 전 백업(`getBackups` = 버전 '직접 편집 저장 전', 문서마다 최근 30개) →
   같은 폴더 임시 파일에 쓰고 fsync → 있는 파일이면 내용만 덮어 복사(파일의 ACL·하드 링크가 그대로), 새 파일이면 이름 바꾸기 (`atomicWrite`) → `onSaved(path)`.
   단축키는 `before-input-event`로 받는다 (Ctrl+S, Ctrl+Shift+S, Ctrl+W). 다른 이름으로 저장에서 확장자를 붙인 이름이 이미 있으면 다시 묻는다.
@@ -380,7 +419,11 @@ docx·xlsx·pptx를 앱 안에서 고치는 창. 한글 편집 창과 같은 틀
 - **저장**: Ctrl+S → host가 앱에 `{hid, request:'save'}` → 앱이 x2t로 원래 형식 바이트 → `file.save{reason:'user'}` → `editor:save` →
   main이 형식 확인(ZIP·`[Content_Types].xml`·주 부분) → `src/core/ooxml-fixups.mjs`(pptx 노트 테마 분리 — **필수**, xlsx 남는 테마, docx 혼자 있는 `vMerge`) →
   백업 → `atomicWrite` → `onSaved`. 고치기가 실패하면 원래 바이트를 저장하고 로그만 남긴다.
+  디스크 내용이 편집 창이 아는 것과 다르면 첫 저장은 쓰지 않고 `{canceled, conflict}`와 `editor:external-change`를 보낸다 (다시 저장하면 덮어쓴다).
 - **자동 저장**: filex 앱이 스스로 부르는 `file.save{reason:'auto'}`는 원본에 쓰지 않고 `userData/office-drafts/<경로 sha1>.<ext>`에 복구 사본만 둔다.
+  사본은 저장하거나 '버리기'·'저장 안 함'을 고를 때만 지운다. 문서를 열 때 이전 창이 남긴 사본이 문서보다 새로우면 `<경로 sha1>.<시각 ms>[-n].<ext>`로
+  옮겨 두고 '복구 / 버리기'를 띄운다. 이 이름의 파일은 답할 때까지 남는다: 자동 저장이 덮어쓰지 않고, 문서를 저장해도 띠가 남으며, 시각을 다시 견주지 않는다.
+  여러 개면 새 것부터 하나씩 묻고, 복구할 때 치던 내용도 사본으로 남긴다. 바꿔 연 문서를 새 파일로 저장하면 사본도 새 파일을 따라간다. Windows를 끝낼 때(`query-session-end`)도 `saveDrafts()`가 이 사본을 남긴다.
 - **보안**: 한글 편집 창과 같은 네트워크 차단(webRequest·죽은 프록시·`disable_non_proxied_udp`·맞춤법 사전 주소) + 편집기 HTML에 CSP `sandbox allow-scripts`
   (`'unsafe-eval'`은 ONLYOFFICE가 꼭 쓰므로 네트워크 없는 opaque origin 틀 안에 가둔다). host는 편집기 틀 안에 스크립트를 넣지 않는다. 매크로·플러그인 없음.
 - **이름**: 창 제목·메뉴·기능 이름에 'ONLYOFFICE'를 쓰지 않는다. 편집기 안 로고·'정보'·filex의 아래쪽 법적 고지 줄은 그대로 둔다.

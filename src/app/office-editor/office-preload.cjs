@@ -11,7 +11,7 @@ const toBytes = (v) => {
 
 // 허용 채널 표 (src/app/ipc-channels.mjs). 표에 없는 채널은 불러올 때 바로 던진다
 // <ipc-channels> 자동 생성: node scripts/gen-ipc-preload.mjs (손으로 고치지 않는다)
-const CHANNELS = { invoke: new Set(['editor:download', 'editor:draft', 'editor:get-document', 'editor:print', 'editor:save', 'editor:save-as', 'editor:state']), on: new Set(['editor:close', 'editor:dirty', 'editor:i18n', 'editor:log', 'editor:panel', 'editor:reply']), send: new Set(['editor:command', 'editor:external-change', 'editor:request-close']) };
+const CHANNELS = { invoke: new Set(['editor:download', 'editor:draft', 'editor:get-document', 'editor:print', 'editor:save', 'editor:save-as', 'editor:state']), on: new Set(['editor:close', 'editor:dirty', 'editor:i18n', 'editor:log', 'editor:panel', 'editor:reply', 'editor:save-start']), send: new Set(['editor:command', 'editor:external-change', 'editor:request-close']) };
 // </ipc-channels>
 const need = (call, channel) => {
   if (!CHANNELS[call].has(channel)) throw new Error('IPC 표에 없는 채널: ' + channel);
@@ -80,6 +80,8 @@ contextBridge.exposeInMainWorld('officeKitOffice', {
   readDraft: () => rpc.draft('read'),
   /** 복구용 사본 지우기 → { discarded: true } */
   discardDraft: () => rpc.draft('discard'),
+  /** 읽은 복구 사본을 열지 못함 → 다시 권한다 → { next? } */
+  keepDraft: () => rpc.draft('keep'),
   /**
    * 저장 (bytes는 원래 형식). reason 'user' = 문서 파일에, 'auto' = 복구용 사본에만
    * → user: { name, ext, size, mtimeMs, backup, warning? } / auto: { draft: true, size, mtimeMs }
@@ -103,6 +105,8 @@ contextBridge.exposeInMainWorld('officeKitOffice', {
   onCommand: answer('editor:command', (req) => String(req?.command ?? '')),
   /** 저장 안 한 변경 여부 알리기 (창 제목 *, 주 창 '편집 창 열림·저장 안 됨', 닫기 확인) */
   reportDirty: (dirty) => sendTo('editor:dirty', dirty === true),
+  /** '저장' 단추를 누름: 내보내기가 오래 걸려도 이 저장은 사용자가 시킨 것이라고 미리 알린다 */
+  saveStart: () => sendTo('editor:save-start'),
   /** 진단 로그 (main 콘솔) */
   log: (message) => sendTo('editor:log', String(message ?? '').slice(0, 2000)),
   /** 창 닫기 (저장 안 한 변경이 있으면 main이 확인창을 띄운다) */
