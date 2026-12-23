@@ -42,7 +42,7 @@ export const TRACKED_NOTE = '변경 추적이 든 문서라 지운 글도 보통
 export const isTrackedHwpx = (bytes) => isZip(bytes)
   && sectionXmls(bytes).some((x) => /<(?:[\w-]+:)?(?:insert|delete)Begin\b/.test(x));
 
-const WHERE = { header: '머리말', footer: '꼬리말', footNote: '각주', endNote: '미주', hiddenComment: '숨은 설명' };
+const WHERE = { header: '머리말', footer: '꼬리말', footNote: '각주', endNote: '미주', hiddenComment: '숨은 설명', caption: '캡션' };
 const ENTITY = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
 const unescape = (s) => s.replace(/&(?:#x([\da-f]+)|#(\d+)|(\w+));/gi, (m, h, d, n) => {
   if (n) return ENTITY[n] ?? m;
@@ -50,13 +50,18 @@ const unescape = (s) => s.replace(/&(?:#x([\da-f]+)|#(\d+)|(\w+));/gi, (m, h, d,
 });
 const attr = (s, name) => { const m = new RegExp(`\\s${name}="([^"]*)"`).exec(s); return m ? unescape(m[1]) : ''; };
 
+// 엔진의 글에서 자동 번호는 빈칸 한 글자로 보이고, 다른 개체는 자리를 차지하지 않는다
+export const NUMBER = '\ufffc';
+export const OBJECT = '\ufffb';
+
 /**
- * 본문 밖의 글: [{ where, paras: [{ text, ok }], fields: [누름틀 이름] }]
- * ok = 엔진이 고칠 수 있는 자리. 머리말·각주 안의 표·글상자, 표 칸 안의 각주, 같은 종류의 두 번째 머리말, 숨은 설명·메모는 고칠 수 없다.
- * 글 사이의 개체·쪽 번호 자리는 \ufffc로 둔다.
+ * { parts: 본문 밖의 글, numbered }. parts: [{ where, paras: [{ text, ok }], fields: [누름틀 이름] }]
+ * ok = 엔진이 고칠 수 있는 자리. 머리말·각주 안의 표·글상자, 표 칸 안의 각주, 같은 종류의 두 번째 머리말, 캡션, 숨은 설명·메모는 고칠 수 없다.
+ * 자동 번호(쪽 번호 등) 자리는 NUMBER, 그 밖의 개체 자리는 OBJECT로 둔다.
+ * numbered: 자동 번호가 든 문단(본문·칸 포함)의 글들
  */
-export function asideParts(xmls) {
-  const out = [];
+export function scanSections(xmls) {
+  const out = []; const numbered = [];
   for (const xml of xmls) {
     const seen = new Set(); // 이 구역에서 이미 나온 머리말 종류
     const boxes = []; // 지금 들어와 있는 머리말·각주 … { part, depth, ok, tag }
@@ -73,12 +78,12 @@ export function asideParts(xmls) {
         const kind = `${tag}/${attr(attrs, 'applyPageType')}`;
         const first = !seen.has(kind);
         if (tag === 'header' || tag === 'footer') seen.add(kind);
-        const ok = depth === 0 && !memo && tag !== 'hiddenComment' && (first || tag.endsWith('Note'));
+        const ok = depth === 0 && !memo && tag !== 'hiddenComment' && tag !== 'caption' && (first || tag.endsWith('Note'));
         const part = { where: memo ? '메모' : WHERE[tag], paras: [], fields: [] };
         out.push(part); boxes.push({ part, depth, ok, tag });
       } else if (tag === 'subList') { if (!empty) depth += close ? -1 : 1; }
       else if (tag === 'p') {
-        if (close) paras.pop();
+        if (close) { if (paras.pop()?.text.includes(NUMBER)) numbered.push(para.text); }
         else if (!empty) {
           const np = { text: '', ok: !!box && box.ok && depth === box.depth + 1 };
           box?.part.paras.push(np); paras.push(np);
@@ -90,9 +95,10 @@ export function asideParts(xmls) {
         else if (tag === 'lineBreak') para.text += '\n';
         else if (tag === 'nbSpace' || tag === 'fwSpace') para.text += ' ';
         else if (tag === 'hyphen') para.text += '-';
-      } else if (tag === 'ctrl' || tag === 'tbl' || tag === 'pic' || tag === 'equation') para.text += '\ufffc';
+      } else if (tag === 'autoNum') para.text += NUMBER;
+      else if (tag === 'ctrl' || tag === 'tbl' || tag === 'pic' || tag === 'equation') para.text += OBJECT;
       if (tag === 'fieldBegin' && box && attr(attrs, 'type') === 'CLICK_HERE') box.part.fields.push(attr(attrs, 'name'));
     }
   }
-  return out;
+  return { parts: out, numbered };
 }

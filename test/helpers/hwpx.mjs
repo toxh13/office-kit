@@ -34,3 +34,8 @@ export async function makeHwpx(file, { body = '본문 갑', header = '', footer 
   } });
   return file;
 }
+export const caption = (inner) => `<hp:caption side="BOTTOM" fullSz="0" width="8504" gap="850" lastWidth="20000">${sub(p(inner))}</hp:caption>`;
+export const captioned = (cell, cap) => table(cell).replace('<hp:inMargin', `${caption(cap)}<hp:inMargin`);
+export const autoNum = (type = 'TABLE') => `<hp:ctrl><hp:autoNum num="1" numType="${type}"><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar="" supscript="0"/></hp:autoNum></hp:ctrl>`;
+export const memo = (text, on) => '<hp:ctrl><hp:fieldBegin id="31" type="MEMO" name="" editable="0" dirty="0" zorder="-1" fieldid="32"><hp:parameters cnt="1" name=""><hp:stringParam name="Author">홍</hp:stringParam></hp:parameters>'
+  + `${sub(p(t(text)))}</hp:fieldBegin></hp:ctrl>${t(on)}<hp:ctrl><hp:fieldEnd beginIDRef="31" fieldid="32"/></hp:ctrl>`;

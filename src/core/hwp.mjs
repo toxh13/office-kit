@@ -6,11 +6,11 @@
 //           표 칸·머리말·꼬리말·각주 안 문단은 세지 않는다. 표가 든 문단도 문단 하나로 센다.
 //   표 n   — 본문에 놓인 표를 문서 순서대로 센 번호 (표 안의 표는 제외). 행·열도 1부터, 병합 칸은 왼쪽 위 칸 번호로.
 import { readFileSync } from 'node:fs';
-import { extname, resolve } from 'node:path';
+import { extname } from 'node:path';
 import { createRequire } from 'node:module';
 import { initSync, HwpDocument, version as engineVersion } from '@rhwp/core';
-import { carryZone, copyFileAtomic, writeFileAtomic } from './atomic.mjs';
-import { asideParts, isTrackedHwpx, sectionXmls, TRACKED_MESSAGE } from './hwpxsection.mjs';
+import { carryZone, copyFileAtomic, sameFile, writeFileAtomic } from './atomic.mjs';
+import { isTrackedHwpx, NUMBER, OBJECT, scanSections, sectionXmls, TRACKED_MESSAGE } from './hwpxsection.mjs';
 import { planPairs } from './pairs.mjs';
 import { cleanText } from './text.mjs';
 
@@ -39,10 +39,13 @@ function engine(fn, what) {
 // 엔진 JSON: 각주 글의 탭·줄바꿈이 이스케이프되지 않은 채 온다
 const looseJson = (s) => JSON.parse(s.replace(/[\x00-\x1f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
 
+// 묶음 빈칸·고정폭 빈칸도 보통 빈칸으로 (엔진과 XML의 글을 견줄 때, 길이는 그대로)
+const plainSpaces = (s) => s.replace(/\s/g, ' ');
+
 const countIn = (text, find) => text.split(find).length - 1;
 
 /** 엔진이 고칠 수 없는 자리에 남은 글이 있을 때 결과에 붙이는 안내 (없으면 '') */
-export const unreachedNote = (n) => (n > 0 ? `${n}곳은 고칠 수 없는 자리(머리말·각주 안의 표, 표 칸 안의 각주, 숨은 설명·메모 등)라 그대로 있습니다 — 한글에서 직접 고치세요` : '');
+export const unreachedNote = (n) => (n > 0 ? `${n}곳은 고칠 수 없는 자리(표·그림 캡션, 머리말·각주 안의 표, 표 칸 안의 각주, 숨은 설명·메모 등)라 그대로 있습니다 — 한글에서 직접 고치세요` : '');
 
 const ALIGN = { left: 'left', center: 'center', right: 'right', justify: 'justify', distribute: 'distribute' };
 const ALIGN_KO = { left: '왼쪽', center: '가운데', right: '오른쪽', justify: '양쪽', distribute: '배분' };
@@ -108,7 +111,7 @@ export function imageInfo(buf) {
 }
 
 export class Hwp {
-  constructor(doc) { this.doc = doc; }
+  constructor(doc) { this.doc = doc; this._kept = []; }
 
   /** 빈 문서 만들기 */
   static create() {
@@ -235,8 +238,14 @@ export class Hwp {
   /** 모두 바꾸기 → 바꾼 개수. 영문 대소문자를 구분한다 (Word·Excel·PowerPoint와 같게) */
   replace(find, replacement, { caseSensitive = true } = {}) {
     find = String(find); replacement = cleanText(replacement);
-    const n = call(this.doc.replaceAll(find, replacement, caseSensitive), '바꾸기').count ?? 0;
-    const all = n + (find && caseSensitive ? this._replaceAside(find, replacement) : 0);
+    let all;
+    // 자동 번호(쪽 번호·표 번호) 자리는 엔진에서 빈칸으로 보인다 → 찾을 글에 빈칸이 있으면 그 자리를 글로 잘못 찾지 않게 자리마다 바꾼다
+    const numbers = find && caseSensitive && /\s/.test(find) ? this._numbered() : null;
+    if (numbers?.size) all = this._replaceIn([...this._matchedParagraphs(find), ...this._asideParagraphs()], find, replacement, numbers);
+    else {
+      all = call(this.doc.replaceAll(find, replacement, caseSensitive), '바꾸기').count ?? 0;
+      if (find && caseSensitive) all += this._replaceIn(this._asideParagraphs(), find, replacement);
+    }
     if (all) this.dirty = true;
     return all;
   }
@@ -271,44 +280,70 @@ export class Hwp {
     return out;
   }
 
-  _replaceAside(find, replacement) {
-    const hits = this._asideParagraphs().filter((x) => x.text.includes(find));
-    if (!hits.length || !this._asideMatches(find, hits)) return 0;
-    let n = 0;
-    for (const x of hits) {
+  // 찾은 글이 든 본문·표 칸·글상자 문단들 (_asideParagraphs와 같은 모양)
+  _matchedParagraphs(find) {
+    const d = this.doc; const out = new Map();
+    for (const m of this._matches(find)) {
+      const c = m.cellContext;
+      const path = m.cellPath ?? (c ? [{ controlIndex: c.ctrlIdx, cellIndex: c.cellIdx, cellParaIndex: c.cellPara }] : null);
+      const at = c?.parentPara ?? m.para; const json = JSON.stringify(path); const key = `${m.sec}/${at}/${json}`;
+      if (out.has(key)) continue;
+      out.set(key, path ? {
+        text: d.getTextInCellByPath(m.sec, at, json, 0, d.getCellParagraphLengthByPath(m.sec, at, json)),
+        insert: (k, x) => d.insertTextInCellByPath(m.sec, at, json, k, x), remove: (k, len) => d.deleteTextInCellByPath(m.sec, at, json, k, len),
+      } : { text: this._paraText(m.sec, at), insert: (k, x) => d.insertText(m.sec, at, k, x), remove: (k, len) => d.deleteText(m.sec, at, k, len) });
+    }
+    return [...out.values()];
+  }
+
+  // 자동 번호가 든 문단: 엔진에서 보이는 글 → 번호 자리를 표시한 글들 (겉보기가 같은 문단이 여럿일 수 있다)
+  _numbered() {
+    const map = new Map();
+    for (const raw of scanSections(sectionXmls(this.toBytes('hwpx'))).numbered) {
+      const text = plainSpaces(raw.replaceAll(OBJECT, ''));
+      const seen = text.replaceAll(NUMBER, ' ');
+      map.set(seen, (map.get(seen) ?? new Set()).add(text));
+    }
+    return map;
+  }
+
+  _replaceIn(paragraphs, find, replacement, numbers = new Map()) {
+    let n = 0; const len = [...find].length;
+    for (const x of paragraphs) {
+      const marked = [...(numbers.get(plainSpaces(x.text)) ?? [])];
       const at = [];
-      for (let k = x.text.indexOf(find); k >= 0; k = x.text.indexOf(find, k + find.length)) at.push([...x.text.slice(0, k)].length);
-      const len = [...find].length;
+      for (let k = x.text.indexOf(find); k >= 0;) {
+        // 번호 자리에 걸치면 글이 아니다 (겉보기가 같은 문단이 여럿이면 어느 하나에서라도 번호 자리면 두고, 남은 수로 센다)
+        const hit = marked.map((m) => m.slice(k, k + find.length).includes(NUMBER));
+        if (hit.includes(true)) {
+          if (hit.includes(false)) this._kept.push(find);
+          k = x.text.indexOf(find, k + 1);
+        } else { at.push([...x.text.slice(0, k)].length); k = x.text.indexOf(find, k + find.length); }
+      }
       // 뒤에서부터: 새 글을 찾은 글 바로 뒤에 넣고(글자 모양을 물려받게) 찾은 글을 지운다
       for (const k of at.reverse()) {
-        if (replacement) engine(() => x.insert(k + len, replacement), '머리말·각주 바꾸기');
-        engine(() => x.remove(k, len), '머리말·각주 바꾸기');
+        if (replacement) engine(() => x.insert(k + len, replacement), '바꾸기');
+        engine(() => x.remove(k, len), '바꾸기');
       }
       n += at.length;
     }
     return n;
   }
 
-  // 저장된 쪽 번호·각주 번호 자리는 엔진에서 빈칸으로 보인다 → 찾을 글에 빈칸이 있으면 그 자리를 글로 잘못 찾은 것이 아닌지 실제 글과 견준다
-  _asideMatches(find, hits) {
-    if (!/\s/.test(find)) return true;
-    const real = this.aside().reduce((n, a) => n + a.paras.reduce((m, q) => m + (q.ok ? countIn(q.text, find) : 0), 0), 0);
-    return real === hits.reduce((n, x) => n + countIn(x.text, find), 0);
-  }
-
-  /** 본문 밖의 글 전부 (고칠 수 없는 자리 포함) → hwpxsection.mjs의 asideParts */
+  /** 본문 밖의 글 전부 (고칠 수 없는 자리 포함) → hwpxsection.mjs의 scanSections().parts */
   aside() {
     let list = [];
     try { list = JSON.parse(this.doc.getControls()); } catch {}
-    const has = list.some((c) => ['head', 'foot', 'fn', 'en', 'tcmt', ''].includes(String(c.ctrlId ?? '').trim()));
-    return has ? asideParts(sectionXmls(this.toBytes('hwpx'))) : [];
+    // 구역·단 정의 말고 개체가 하나라도 있으면 (표·그림에도 캡션이 있을 수 있다)
+    if (!list.some((c) => !['secd', 'cold'].includes(String(c.ctrlId ?? '').trim()))) return [];
+    return scanSections(sectionXmls(this.toBytes('hwpx'))).parts;
   }
 
   /** 본문 밖의 글을 종류별로 [{ where, text }] (빈 것은 뺀다) */
   asideTexts() {
     const by = new Map();
     for (const a of this.aside()) {
-      const text = a.paras.map((q) => q.text.replace(/\ufffc/g, '')).join('\n').trim();
+      const text = a.paras.map((q) => q.text.replace(/[\ufffb\ufffc]/g, '')).join('\n').trim();
       if (text) by.set(a.where, by.has(a.where) ? `${by.get(a.where)}\n${text}` : text);
     }
     return [...by].map(([where, text]) => ({ where, text }));
@@ -316,7 +351,8 @@ export class Hwp {
 
   /** 엔진이 고치지 못해 남은 곳 수. finds: 찾을 글들, names: 칸 이름들 ({{이름}}, 머리말 안 누름틀) */
   unreached(finds, names = []) {
-    let n = 0;
+    // 겉보기로 번호 자리와 가를 수 없어 남겨 둔 것
+    let n = this._kept.filter((f) => finds.includes(f) || names.some((x) => f.replace(/^\{\{\s*|\s*\}\}$/g, '') === x)).length;
     for (const a of this.aside()) {
       n += a.fields.filter((f) => names.includes(f)).length;
       for (const q of a.paras) if (!q.ok) {
@@ -1287,12 +1323,19 @@ export class Hwp {
     throw new Error(`지원하지 않는 형식: ${format}`);
   }
 
+  /** out에 저장하면 빠지는 것 안내 ('' = 없음): HWPX의 메모는 엔진이 .hwp로 옮기지 못한다 */
+  lossNote(out) {
+    if (extname(out).toLowerCase() !== '.hwp' || String(this.format).toLowerCase() !== 'hwpx') return '';
+    const n = this.aside().filter((a) => a.where === '메모').length;
+    return n ? `메모 ${n}개는 .hwp로 옮기지 못해 빠졌습니다 — 메모가 필요하면 .hwpx로 저장하세요` : '';
+  }
+
   /**
    * source를 연 뒤 고친 것(dirty)을 out에 저장한다. 바뀐 것이 없으면 원본은 다시 쓰지 않고, 같은 형식의 다른 이름이면 그대로 복사한다
    * → 'saved' | 'copied' | 'same'
    */
   saveChanges(source, out) {
-    const same = resolve(source).toLowerCase() === resolve(out).toLowerCase();
+    const same = sameFile(source, out);
     let how = 'saved';
     if (this.dirty || extname(source).toLowerCase() !== extname(out).toLowerCase()) this.save(out);
     else if (same) return 'same';
