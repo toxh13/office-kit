@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { maskDocument, scanDocument } from '../src/core/pii.mjs';
 import { readCfb, writeCfb } from '../src/core/cfb.mjs';
@@ -132,4 +132,18 @@ test('hwp·hwpx: 더 긴 번호의 일부는 바꾸지 않고, 나머지 내용�
     const t = text || (await readDocument(out)).text;
     assert.match(t, /가 010-\*{4}-5678 나 9010-1234-56789 다 9010-1234-5678 가/);
   }
+});
+
+test('옛 .ppt: 압축돼 든 개체 안까지 확인하고, 가리지 못한 개체는 이름을 알린다', async () => {
+  const PHONE = '010-1234-5678'; const { checkFile } = await import('../src/core/ooxmlmask.mjs');
+  const rec = (type, body, inst = 0) => { const h = Buffer.alloc(8); h.writeUInt16LE(inst << 4, 0); h.writeUInt16LE(type, 2); h.writeUInt32LE(body.length, 4); return Buffer.concat([h, body]); };
+  const inner = (text) => makeCfb({ CONTENTS: Buffer.from(text.repeat(40), 'utf16le') });
+  const packed = (b) => { const n = Buffer.alloc(4); n.writeUInt32LE(b.length); return Buffer.concat([n, deflateSync(b)]); };
+  const src = tmp.path('old.ppt');
+  writeFileSync(src, makeCfb({ 'PowerPoint Document': Buffer.concat([rec(0x03e8, Buffer.alloc(30)), rec(0x1011, packed(inner(`전화 ${PHONE} `)), 1), rec(0x1011, inner('번호 없음 ')), rec(0x1011, Buffer.from('깨진 압축'), 1)]) }));
+  const r = await checkFile(src, [[PHONE, 'x']]);
+  assert.deepEqual(r.left.get(PHONE), ['PowerPoint Document/object1/CONTENTS']);
+  for (const n of [1, 2, 3]) assert.ok(r.unread.includes(`PowerPoint Document/object${n}`), `object${n}: ${r.unread}`);
+  writeFileSync(src, makeCfb({ 'PowerPoint Document': rec(0x03e8, Buffer.alloc(5000)) }));
+  assert.deepEqual((await checkFile(src, [])).unread, [], '든 개체가 없으면 알리지 않는다');
 });

@@ -1,7 +1,7 @@
 // hwpmask.mjs — 복합 파일(hwp와, 문서 안에 든 OLE 개체)의 모든 스트림에서 글을 찾고, 고른 값을 가리고, 남은 곳을 찾는다 (개인정보 가리기용).
 //   글자 수가 그대로인 '*'로만 덮어쓰므로 기록의 길이·자리가 틀어지지 않고, 나머지는 원래 파일 그대로다. 안에 든 zip·문서·글 파일은 열어서 가린다.
 //   열지 못하는 것(암호·배포용 본문, 옛 doc·xls 개체, 매크로 …)은 글자 그대로 보이는 것만 가리고, 확인하지 못한 것으로 알린다.
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync, inflateSync } from 'node:zlib';
 import { utf16Text } from './csvtext.mjs';
 import { checkAny, maskAny, scanAny } from './ooxmlmask.mjs';
 import { kindOf, starEdits } from './partkind.mjs';
@@ -173,5 +173,22 @@ export async function checkCfb(cfb, name, ctx, { top = false } = {}) {
     if (inner) { await checkAny(`${at}${e.path}`, data, ctx, inner.name); return; }
     for (const v of viewsIn(e, data, hwp)) for (const h of finderFor(v, ctx.find)(v.text)) ctx.left(h.value, at + e.path);
     if (!hwp) for (const [n, value] of ctx.find.doubles) if (data.includes(n)) ctx.left(value, at + e.path);
+    if (/(^|\/)PowerPoint Document$/.test(e.path)) {
+      let n = 0;
+      for (const o of pptObjects(data)) { const id = `${at}${e.path}/object${++n}`; ctx.unread.add(id); if (o) await checkAny(id, o, ctx); }
+    }
   }, { top });
+}
+
+/** 옛 .ppt 본문 스트림에 든 개체(OLE 저장소 기록 0x1011)들. 앞에 크기를 적고 압축해 둔 것은 푼다. 풀지 못하면 null */
+function* pptObjects(data) {
+  for (let i = 0; i + 8 <= data.length;) {
+    const body = data.subarray(i + 8, i + 8 + data.readUInt32LE(i + 4));
+    if (data.readUInt16LE(i + 2) === 0x1011) {
+      let out = body;
+      if (data.readUInt16LE(i) >> 4 === 1) try { out = inflateSync(body.subarray(4), { maxOutputLength: 256 << 20 }); } catch { out = null; }
+      yield out;
+    }
+    i += 8 + body.length;
+  }
 }
