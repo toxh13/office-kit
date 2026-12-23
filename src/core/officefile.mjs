@@ -189,7 +189,7 @@ export async function readXlsx(path) {
 
 // ── csv ──────────────────────────────────────────────────
 // 엑셀이 저장한 csv는 UTF-8(BOM) 또는 CP949. UTF-8로 읽히지 않으면 CP949로 본다.
-function decodeText(buf) {
+export function decodeText(buf) {
   if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.subarray(3).toString('utf8');
   if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf.subarray(2));
   if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf.subarray(2));
