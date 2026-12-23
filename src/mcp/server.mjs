@@ -522,7 +522,7 @@ export function createServer() {
     const full = mustExist(path);
     const r = await scanDocument(full, { types });
     if (!r.items.length) return text(`개인정보를 찾지 못했어요 (${basename(full)}, 글자 ${r.chars}자 확인)`);
-    return text(`${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context }) => ({ label, value, masked, count, context })))}`);
+    return text(`${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context, where }) => ({ label, value, masked, count, context, ...(where ? { where } : {}) })))}`);
   }));
 
   server.registerTool('office_mask_pii', {
@@ -545,7 +545,7 @@ export function createServer() {
     const r = await maskDocument(full, { output: out, types, values });
     const lines = r.items.map((it) => `- ${it.label}: ${it.value} → ${it.masked} (${it.count}곳)`);
     const left = r.remaining.length
-      ? `\n주의: 가리지 못하고 남은 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => x.value).join(', ')} (글자가 여러 조각으로 나뉘어 저장된 경우 등. 직접 확인하세요)`
+      ? `\n주의: 가리지 못하고 남은 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => `${x.value} (${x.where})`).join(', ')} — 괄호 안은 남은 자리다. 시트 이름이나 OLE 개체처럼 가릴 수 없는 곳일 수 있으니 직접 확인하세요`
       : '\n확인: 가린 사본을 다시 읽어 고른 개인정보가 남지 않은 것을 확인함';
     return text(`가린 사본 저장: ${r.output}\n${lines.join('\n')}${left}`);
   }));

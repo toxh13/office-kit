@@ -21,7 +21,7 @@ function damaged(path, cause) {
   return new Error(`문서 파일이 손상되었거나 ${label ? `${label} ` : ''}문서가 아닙니다: ${basename(path)}`, { cause });
 }
 
-async function loadZip(path) {
+export async function loadZip(path) {
   const buf = readFileSync(path);
   try { return await JSZip.loadAsync(buf); } catch (e) { throw damaged(path, e); }
 }
@@ -253,7 +253,7 @@ const SEP = '\uffff'; // 탭·줄바꿈 요소 자리 (문서 글·찾을 말에
 const BREAK = '\ufffe'; // 새로 넣는 줄바꿈 자리
 
 // 글 조각(run)과 그것이 든 block 번호. 빈 요소(<w:t/>, <w:t xml:space="preserve"/>)는 조각이 아니다
-function scanRuns(xml, { block, text, skip, sep }) {
+export function scanRuns(xml, { block, text, skip, sep }) {
   const parts = [`<(/?)${block}(?=[\\s>/])[^>]*>`, `(<${text}(?:\\s[^>]*)?(?<!/)>)([\\s\\S]*?)(</${text}>)`, '<(/?)mc:Fallback(?=[\\s>/])[^>]*>'];
   if (sep) parts.push(`(<(?:${sep})(?=[\\s>/])[^>]*>)`);
   if (skip) parts.push(`<${skip}(?=[\\s>])[\\s\\S]*?</${skip}>`);
@@ -293,7 +293,11 @@ export function replaceInXml(xml, spec, pairs, weight = () => 1) {
       counts[k] += copies.has(b) ? 0 : hits * weight(b);
     });
   }
-  // 바뀐 조각만 다시 쓴다
+  return { ...writeRuns(xml, runs, spec), counts };
+}
+
+/** 바뀐 조각(changed)만 다시 쓴다 → { xml, changed } */
+export function writeRuns(xml, runs, spec) {
   let out = ''; let pos = 0;
   for (const r of runs) {
     if (!r.changed) continue;
@@ -303,7 +307,7 @@ export function replaceInXml(xml, spec, pairs, weight = () => 1) {
     out += xml.slice(pos, r.at) + open + body + r.close;
     pos = r.end;
   }
-  return { xml: out + xml.slice(pos), counts, changed: pos > 0 };
+  return { xml: out + xml.slice(pos), changed: pos > 0 };
 }
 
 // PowerPoint 줄바꿈은 글 조각(a:r) 밖에 둔다: 조각을 닫고 <a:br> 뒤에 같은 서식으로 다시 연다. 날짜·쪽 번호 필드 안이면 빈칸으로
@@ -358,7 +362,7 @@ async function xlsxSheets(zip, path) {
 }
 
 // 공유 문자열 번호별로 그것을 쓰는 셀 수
-function sharedRefs(sheetXmls) {
+export function sharedRefs(sheetXmls) {
   const refs = new Map();
   for (const xml of sheetXmls) {
     for (const m of xml.matchAll(/<(?:\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?c>)/g)) {
@@ -407,8 +411,11 @@ async function dropResults(zip, path) {
   }
 }
 
+/** 저장된 계산 결과를 비우고, 열 때 다시 계산하게 한다 */
+export async function recalcBook(zip, path = '') { await dropResults(zip, path); await forceRecalc(zip, path); }
+
 // 표 머리글 칸과 표의 열 이름을 맞추고, 바뀐 열을 가리키는 수식(표1[금액])도 고친다. 어긋나면 Excel이 파일을 고친다
-async function syncTables(zip, path) {
+export async function syncTables(zip, path) {
   const { _formula, tableName } = await import('./excel.mjs');
   const sheets = (await xlsxSheets(zip, path)).filter((s) => s.kind === 'worksheet' && s.part && zip.file(s.part));
   let shared = null;
@@ -500,7 +507,7 @@ export async function replaceInFile(path, ext, pairs, output = path) {
 export const PLACEHOLDER = /\{\{\s*([^{}]+?)\s*\}\}/g;
 
 // 바꾸기와 같은 단위(문단마다 이어 붙인 글자)에서 찾아야 그대로 바꿀 수 있다
-const blockTexts = (xml, spec) => [...scanRuns(xml, spec).byBlock.values()].flatMap((list) => list.map((r) => r.text).join('').split(SEP));
+export const blockTexts = (xml, spec) => [...scanRuns(xml, spec).byBlock.values()].flatMap((list) => list.map((r) => r.text).join('').split(SEP));
 
 async function searchableTexts(path, ext) {
   if (ext === 'csv') return [(await readCsv(path)).text];

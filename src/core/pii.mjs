@@ -1,10 +1,12 @@
 // pii.mjs — 문서에서 개인정보(주민등록번호·전화번호·이메일·카드·계좌·여권·운전면허)를 찾아 가린 사본을 만든다.
 //   인터넷·AI 없이 글자 규칙으로 찾는다. 원본은 바꾸지 않고 '<이름>_가림.<확장자>'에 쓴 뒤,
-//   가린 사본을 다시 읽어 남은 것이 없는지 확인한다 (글자가 여러 조각으로 나뉘어 저장돼 못 바꾼 것 등).
+//   가린 사본을 다시 읽어 남은 것이 없는지 확인한다. docx·pptx·xlsx는 본문에 보이지 않는 부품까지 (ooxmlmask.mjs).
 //   찾기는 완벽하지 않다 (사진·그림 속 글자, 낯선 꼴로 적은 번호 등) — 화면·보고서에 그렇게 적는다.
 import { existsSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { readDocument, replaceText, extOf } from './index.mjs';
+import { carryZone } from './atomic.mjs';
+import { PACKAGE_EXTS, findInPackage, maskPackage, packageTexts } from './ooxmlmask.mjs';
 
 /** 찾는 종류 (화면 순서) */
 export const PII_TYPES = {
@@ -225,20 +227,38 @@ export function groupPii(found, text = '') {
   return [...map.values()];
 }
 
-async function documentText(path) {
+/** 문서의 글 → [{ where, text }]: 본문과 본문 밖의 글(머리말·꼬리말·각주·메모) */
+async function documentSections(path) {
   const r = await readDocument(path);
-  // 시트는 칸 사이를 탭으로 (한 칸에 든 번호가 옆 칸과 붙지 않게)
-  // 본문 밖의 글(머리말·꼬리말·각주·메모)도 함께
-  return [String(r.text ?? ''), ...(r.aside ?? []).map((a) => a.text)].filter(Boolean).join('\n\n');
+  return [{ where: '본문', text: String(r.text ?? '') }, ...(r.aside ?? [])].filter((s) => s.text);
 }
 
-/** 문서에서 찾기 → { items: groupPii 결과, total, text길이 } */
+/** 문서에서 찾기 → { items: groupPii 결과(보이지 않는 부품에서만 나온 것은 where: 부품 이름), total, text길이 } */
 export async function scanDocument(path, { types } = {}) {
   path = resolve(path);
-  const text = await documentText(path);
+  const text = (await documentSections(path)).map((s) => s.text).join('\n\n');
   const found = findPii(text, { types });
-  return { path, items: groupPii(found, text), total: found.length, chars: text.length };
+  const items = groupPii(found, text);
+  let total = found.length;
+  if (PACKAGE_EXTS.has(extOf(path))) {
+    const seen = new Set(items.map((it) => it.value.toLowerCase()));
+    const hidden = new Map();
+    for (const { part, text: t } of await packageTexts(path)) {
+      for (const it of groupPii(findPii(t, { types }), t)) {
+        const key = it.value.toLowerCase();
+        if (seen.has(key)) continue;
+        total += it.count;
+        const was = hidden.get(key);
+        if (was) { was.count += it.count; if (!was.where.split(', ').includes(part)) was.where += `, ${part}`; } else hidden.set(key, { ...it, where: part });
+      }
+    }
+    items.push(...hidden.values());
+  }
+  return { path, items, total, chars: text.length };
 }
+
+/** 표기만 다른 같은 번호인지 볼 때 쓰는 꼴 (+82 10-1234-5678 = 01012345678) */
+const sameKey = (it) => `${it.type} ${it.type === 'email' ? it.value.toLowerCase() : digits(plain(it.value)).replace(/^82(?=1|2|[3-7])/, (m) => (/^(?:mobile|phone)$/.test(it.type) ? '0' : m))}`;
 
 /** 가리기 요청이 찾을 때의 문서에 대한 것인지 확인한다 (다르거나 경로가 없으면 PII_DOC_CHANGED). 경로는 Windows 대소문자를 무시하고 비교한다. */
 export function piiTargetCheck(argsPath, currentPath) {
@@ -256,11 +276,11 @@ export function maskedPathFor(path) {
   return out;
 }
 
-const FILE_ENGINE_EXTS = new Set(['hwp', 'hwpx', 'hwt', 'docx', 'pptx', 'xlsx']);
+const FILE_ENGINE_EXTS = new Set(['hwp', 'hwpx', 'hwt']);
 
 /**
  * 가린 사본 만들기. values: 가릴 값 목록 (생략하면 types의 모든 것). output: 결과 경로 (원본과 달라야 함)
- * → { output, replaced, items: [{ value, masked, count }], remaining: [남은 값 groupPii], engine }
+ * → { output, replaced, items: [{ value, masked, count }], remaining: [{ type, label, value, masked, where: '본문, xl/…' }], engine }
  */
 export async function maskDocument(path, { output, types, values } = {}) {
   path = resolve(path);
@@ -269,18 +289,36 @@ export async function maskDocument(path, { output, types, values } = {}) {
   if (extOf(output) !== extOf(path)) throw new Error(`가린 사본은 원본과 같은 형식(.${extOf(path)})으로 저장해요`);
   if (extOf(path) === 'pdf') throw new Error('PDF는 글자를 바꿀 수 없어 가린 사본을 만들 수 없어요 (찾기만 됩니다). 원본 문서(한글·Word 등)에서 가린 뒤 PDF로 저장하세요');
   const scan = await scanDocument(path, { types });
-  const pick = values ? scan.items.filter((it) => values.includes(it.value)) : scan.items;
+  let pick = scan.items;
+  if (values) {
+    const chosen = pick.filter((it) => values.includes(it.value));
+    const keys = new Set(chosen.map(sameKey));
+    // 링크 주소처럼 보이지 않는 곳에 다르게 적힌 같은 번호도 함께 가린다
+    pick = pick.filter((it) => chosen.includes(it) || (it.where && keys.has(sameKey(it))));
+  }
   if (!pick.length) throw new Error('가릴 개인정보가 없어요');
   // 긴 값부터 바꾼다 (짧은 값이 긴 값의 일부일 때 먼저 바뀌어 긴 값을 못 찾지 않게)
   const pairs = [...pick].sort((a, b) => b.value.length - a.value.length).map((it) => [it.value, it.masked]);
-  const r = await replaceText(path, pairs, { output, engine: FILE_ENGINE_EXTS.has(extOf(path)) ? 'file' : 'auto' });
-  const counts = new Map(pairs.map(([v], i) => [v, r.counts?.[i] ?? 0]));
-  // 확인: 가린 사본을 다시 읽어 고른 값이 남았는지
-  const after = await scanDocument(output, { types: [...new Set(pick.map((it) => it.type))] });
-  const chosen = new Set(pick.map((it) => it.value));
-  const remaining = after.items.filter((it) => chosen.has(it.value));
+  let engine = 'file'; let replaced = 0;
+  const counts = new Map(pairs.map(([v]) => [v, 0]));
+  const packaged = PACKAGE_EXTS.has(extOf(path));
+  if (packaged) {
+    for (const [v, n] of await maskPackage(path, pairs, output)) { counts.set(v, n); replaced += n; }
+    carryZone(path, output);
+  } else {
+    const r = await replaceText(path, pairs, { output, engine: FILE_ENGINE_EXTS.has(extOf(path)) ? 'file' : 'auto' });
+    pairs.forEach(([v], i) => counts.set(v, r.counts?.[i] ?? 0));
+    engine = r.engine; replaced = r.count ?? 0;
+  }
+  // 확인: 가린 사본을 다시 읽어 고른 값이 어디에 남았는지
+  const left = new Map(pick.map((it) => [it.value, []]));
+  for (const s of await documentSections(output)) {
+    for (const f of new Set(findPii(s.text, { types: [...new Set(pick.map((it) => it.type))] }).map((x) => x.value))) if (left.has(f) && !left.get(f).includes(s.where)) left.get(f).push(s.where);
+  }
+  if (packaged) for (const [v, parts] of await findInPackage(output, [...left.keys()])) left.get(v).push(...parts);
+  const remaining = pick.filter((it) => left.get(it.value).length).map(({ type, label, value, masked }) => ({ type, label, value, masked, where: left.get(value).join(', ') }));
   return {
-    output, engine: r.engine, replaced: r.count ?? 0,
+    output, engine, replaced,
     items: pick.map((it) => ({ type: it.type, label: it.label, value: it.value, masked: it.masked, count: counts.get(it.value) ?? 0 })),
     remaining,
   };

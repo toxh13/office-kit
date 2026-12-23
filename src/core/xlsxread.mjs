@@ -99,14 +99,14 @@ function coveredBy(merges) {
   return areas.length ? (r, c) => (byRow.get(r) ?? []).some((a) => hit(a, r, c)) || tall.some((a) => hit(a, r, c)) : () => false;
 }
 
-/** 시트 XML의 칸 → fn({ r, c, attrs, body }) (번호가 빠진 칸은 차례로 센다) */
+/** 시트 XML의 칸 → fn({ r, c, attrs, body, at, end }) (번호가 빠진 칸은 차례로 센다. at~end: XML에서의 자리) */
 export function eachCell(xml, fn) {
   let r = 0; let c = 0;
   for (const m of xml.matchAll(/<(?:\w+:)?row\b([^>]*)>|<(?:\w+:)?c(?=[\s>/])([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?c>)/g)) {
     if (m[1] !== undefined) { r = Number(/\sr="(\d+)"/.exec(m[1])?.[1] ?? r + 1); c = 0; continue; }
     const ref = /\sr="([A-Z]+)(\d+)"/.exec(m[2]);
     if (ref) { c = colNum(ref[1]); r = Number(ref[2]); } else c++;
-    if (m[3] !== undefined) fn({ r, c, attrs: m[2], body: m[3] });
+    if (m[3] !== undefined) fn({ r, c, attrs: m[2], body: m[3], at: m.index, end: m.index + m[0].length });
   }
 }
 

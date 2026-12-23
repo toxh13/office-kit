@@ -715,7 +715,9 @@
     $('#pii-body').replaceChildren(h('div', { class: 'pii-result' },
       h('p', { text: `가린 사본을 만들었어요: ${baseName(r.output)}` }),
       h('p', { class: 'help', text: `${r.items.reduce((n, it) => n + it.count, 0)}곳을 가렸어요. 원본은 그대로예요.` }),
-      left ? h('div', { class: 'warn-note' }, icon('alert'), h('span', { text: `가리지 못하고 남은 것: ${r.remaining.map((x) => x.value).join(', ')} — 글자가 여러 조각으로 나뉘어 저장된 경우예요. 사본을 열어 직접 고쳐 주세요.` })) : null,
+      left ? h('div', { class: 'warn-note' }, icon('alert'), h('div', {},
+        h('p', { text: '가리지 못하고 남은 것이 있어요. 시트 이름이나 안에 든 개체처럼 가릴 수 없는 곳이에요. 사본을 열어 직접 고쳐 주세요.' }),
+        ...r.remaining.map((x) => h('p', { class: 'help' }, h('span', { 'data-no-i18n': '', text: `${x.value} — ` }), ...x.where.split(', ').flatMap((w, i) => [i ? ', ' : null, h('span', { text: w })]))))) : null,
       h('div', { class: 'btn-row' },
         h('button', { class: 'btn primary', text: '사본 열기', onclick: () => { $('#dlg-pii').close(); openPath(r.output); } }),
         h('button', { class: 'btn', text: '폴더에서 보기', onclick: () => call(K.shell.showItem(r.output)).catch(showError) }))));
