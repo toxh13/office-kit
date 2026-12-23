@@ -326,7 +326,7 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
 - **새 창·링크**: `window.open`은 늘 거절하고 주소만 본다. 이 PC·사설망 주소(편집기 서버 포함)는 열지 않고, 바깥 http(s)·mailto는 "기본 브라우저로 열까요?"를 물은 뒤 `shell.openExternal`.
   studio의 문서 링크는 `window.open('about:blank')` 뒤 주소를 바꾸므로, `about:blank`만 숨긴 창(스크립트 끔, 같은 세션)으로 열어 주소를 바꾸려는 순간(`will-navigate`) 가로채 같은 확인을 거친 뒤 창을 없앤다.
 - **IPC** (편집 창 host의 최상위 틀에서만, 경로를 받지 않음 — 그 창이 연 파일에만 작용):
-  `editor:get-document`, `editor:save`, `editor:save-as`(main의 저장 대화상자) / `editor:dirty`, `editor:log`, `editor:close`, `editor:reply` / main → host `editor:external-change`, `editor:request-close`, `editor:command`.
+  `editor:get-document`, `editor:save`, `editor:save-as`(main의 저장 대화상자) / `editor:dirty`, `editor:log`, `editor:close`, `editor:reply`, `editor:save-start`(Office: '저장' 단추를 누름) / main → host `editor:external-change`, `editor:request-close`, `editor:command`(`save`·`save-as`·`print`·`autosave`).
 - **저장**: host가 원래 형식으로 내보냄(hwp·hwt → `exportHwp`, hwpx → `exportHwpx`) → main이 형식 서명(OLE/ZIP)·512MB·읽기 전용을 확인 → 덮어쓰기 전 백업(`getBackups` = 버전 '직접 편집 저장 전', 문서마다 최근 30개) →
   같은 폴더 임시 파일에 쓰고 fsync → 있는 파일이면 내용만 덮어 복사(파일의 ACL·하드 링크가 그대로), 새 파일이면 이름 바꾸기 (`atomicWrite`) → `onSaved(path)`.
   단축키는 `before-input-event`로 받는다 (Ctrl+S, Ctrl+Shift+S, Ctrl+W). 다른 이름으로 저장에서 확장자를 붙인 이름이 이미 있으면 다시 묻는다.
@@ -380,7 +380,9 @@ docx·xlsx·pptx를 앱 안에서 고치는 창. 한글 편집 창과 같은 틀
 - **저장**: Ctrl+S → host가 앱에 `{hid, request:'save'}` → 앱이 x2t로 원래 형식 바이트 → `file.save{reason:'user'}` → `editor:save` →
   main이 형식 확인(ZIP·`[Content_Types].xml`·주 부분) → `src/core/ooxml-fixups.mjs`(pptx 노트 테마 분리 — **필수**, xlsx 남는 테마, docx 혼자 있는 `vMerge`) →
   백업 → `atomicWrite` → `onSaved`. 고치기가 실패하면 원래 바이트를 저장하고 로그만 남긴다.
+  디스크 내용이 편집 창이 아는 것과 다르면 첫 저장은 쓰지 않고 `{canceled, conflict}`와 `editor:external-change`를 보낸다 (다시 저장하면 덮어쓴다).
 - **자동 저장**: filex 앱이 스스로 부르는 `file.save{reason:'auto'}`는 원본에 쓰지 않고 `userData/office-drafts/<경로 sha1>.<ext>`에 복구 사본만 둔다.
+  사본은 저장하거나 '버리기'·'저장 안 함'을 고를 때만 지운다. Windows를 끝낼 때(`query-session-end`)도 `saveDrafts()`가 이 사본을 남긴다.
 - **보안**: 한글 편집 창과 같은 네트워크 차단(webRequest·죽은 프록시·`disable_non_proxied_udp`·맞춤법 사전 주소) + 편집기 HTML에 CSP `sandbox allow-scripts`
   (`'unsafe-eval'`은 ONLYOFFICE가 꼭 쓰므로 네트워크 없는 opaque origin 틀 안에 가둔다). host는 편집기 틀 안에 스크립트를 넣지 않는다. 매크로·플러그인 없음.
 - **이름**: 창 제목·메뉴·기능 이름에 'ONLYOFFICE'를 쓰지 않는다. 편집기 안 로고·'정보'·filex의 아래쪽 법적 고지 줄은 그대로 둔다.
