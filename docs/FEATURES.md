@@ -21,16 +21,12 @@ Word·PowerPoint·Excel·한글 각각의 고유 기능을 AI(MCP)와 명령줄�
 - MCP 도구는 모두 23개: 공통 15개 + 형식별 8개 (`src/mcp/server.mjs` + `src/mcp/tools/*.mjs`).
   공통 중 `office_find_pii`·`office_mask_pii`(개인정보 찾기·가린 사본, `src/core/pii.mjs`)와
   `office_hwpx_batch`(한글 → HWPX 일괄 변환 + 확인, `src/core/batch.mjs`), `office_pdf_tools`(PDF 합치기·쪽 뽑기·쪽 지우기·돌리기,
-<<<<<<< HEAD
-  `src/core/pdftools.mjs`)는 형식에 묶이지 않은 도구다.
+  `src/core/pdftools.mjs`), `office_merge`(명단 한 줄마다 양식 한 장, `src/core/merge.mjs` — 맨 아래 '명단으로 여러 장 만들기')는 형식에 묶이지 않은 도구다.
   - 개인정보: Word·PowerPoint·Excel은 본문에 보이지 않는 곳(링크 주소, 지운 글, 메모와 쓴 사람, 머리글, 노트, 문서 속성, 차트·피벗에 저장된 값, 안에 든 문서)까지
     찾고 가린 뒤, 사본의 모든 부품을 다시 확인한다 (`src/core/ooxmlmask.mjs`). 시트 이름과 OLE 개체는 가리지 못하고, 남은 자리를 `값 (부품 이름)`으로 알린다.
     하이픈 없이 쓴 주민등록번호는 생년월일이 맞을 때만, 붙여 쓴 계좌번호는 바로 앞이나 표의 이름줄에 '계좌' 같은 말이 있을 때만 찾는다.
   - PDF: 쪽 지우기는 입력 칸·책갈피·제목을 남긴다 (화면 읽기용 태그와 쪽 이름표는 빠짐). 합치기·쪽 뽑기는 첫 파일의 제목만 잇고, 빠진 입력 칸·책갈피·첨부 파일을 '참고'로 알린다.
   - 비교(앱의 '바뀐 내용', `src/core/diff.mjs`): 엑셀은 수식과 값을 같이 보고, 머리글·각주·메모·노트는 따로 비교한다.
-=======
-  `src/core/pdftools.mjs`), `office_merge`(명단 한 줄마다 양식 한 장, `src/core/merge.mjs` — 맨 아래 '명단으로 여러 장 만들기')는 형식에 묶이지 않은 도구다.
->>>>>>> feat/merge-cli
 - 명령줄: `office-kit inspect <파일>`, `office-kit edit <파일> <작업.json>` — 형식에 맞는 core 함수로 보낸다 (아래 '명령줄').
 - 앱 안 AI: 열린 문서 형식의 `…_inspect` → `…_edit` 를 먼저 쓰도록 안내받는다 (`src/app/ai.mjs` 지침).
 - 앱: 새 문서를 만들고, 한글 문서와 Word·Excel·PowerPoint 형식(docx·xlsx·pptx) 문서는 **직접 편집**(앱 안 편집 창)으로도 고친다 — 아래 '앱에서'.
