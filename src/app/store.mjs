@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   recent: [],              // [{ path, openedAt }]
   tabSession: null,        // 지금 세션 (모양은 tab-session.mjs)
   lastTabSession: null,    // 지난 세션 (모양은 tab-session.mjs)
+  openNext: null,          // 새 버전을 설치하는 동안 탐색기에서 연 문서 { at, files } → 다음 시작이 한 번 연다
   update: Object.freeze({ auto: true, lastCheck: 0, skip: '', found: '' }), // 새 버전 알림: 저절로 확인, 마지막으로 확인한 때, 건너뛴 버전, 찾아 둔 새 버전
   officeEditor: { settings: {} }, // 문서·표·슬라이드 편집기가 보관하는 설정 (편집기의 state.get/set, 값마다 8KB)
 });

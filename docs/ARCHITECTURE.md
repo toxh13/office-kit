@@ -307,6 +307,7 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
   `OFFICEKIT_SMOKE_EDITOR=1`이면 그 문서를 편집 창으로도 열어, 다 뜨면(또는 실패 안내가 뜨면) `<png>-editor.png`로 찍고 주 창을 찍는다 (편집기가 못 뜨면 종료 코드 1).
 - ESM 진입 파일에서 `await app.whenReady()`를 최상위에서 기다리면 멈춘다 → `start()`를 기다리지 않고 부른다.
 - 정리(감시 끄기·AI 대화 멈춤·미리보기 PDF 지우기)는 `will-quit`에서 한다. '끝내기'가 편집 창의 저장 확인에서 **취소**될 수 있어서 `before-quit`에서는 하지 않는다.
+- 끝내기가 시작된 **뒤에** 탐색기에서 온 문서만 앱을 다시 켜서 연다(`lateFiles`). 새 버전을 설치하는 중이면 설정 `openNext`에 적고 다음 시작이 한 번 연다(1시간 안).
 
 ### 새 버전 알림 (src/app/updater.mjs)
 ```js

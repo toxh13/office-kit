@@ -39,9 +39,10 @@ function makeVendors(dir) {
 
 /**
  * prepare({ base, docs, ud }) → { settings, argv } (둘 다 없어도 된다): 띄우기 전에 파일·설정·명령줄 파일을 만든다.
+ * init: false면 홈 화면이 아직 준비되지 않은 채로 둔다 (app:init을 부르지 않음).
  * → { base, ud, docs, fake, home, editors(), settings(), relaunched, quitDone() }
  */
-export async function bootApp(prepare = async () => ({})) {
+export async function bootApp(prepare = async () => ({}), { init = true } = {}) {
   const base = mkdtempSync(join(tmpdir(), 'ok-boot-'));
   process.on('exit', () => { try { rmSync(base, { recursive: true, force: true }); } catch {} });
   const ud = join(base, 'ud');
@@ -74,7 +75,7 @@ export async function bootApp(prepare = async () => ({})) {
   process.argv = [process.argv[0], ...argv];
   await import(pathToFileURL(join(ROOT, 'src', 'app', 'main.mjs')).href);
   const home = await until(() => fake.views.map((v) => v.webContents).find((w) => w.mainFrame.url.endsWith('?view=home')));
-  await fake.invokeFrom(home, 'app:init');
+  if (init) await fake.invokeFrom(home, 'app:init');
   return {
     base, ud, docs, fake, home, relaunched,
     quitDone: () => quits > 0,

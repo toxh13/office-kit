@@ -74,7 +74,7 @@ export function startChat() { let end; const done = new Promise((r) => { end = r
  * 앱을 새로 켠다 (main.mjs를 새 사본으로). 지난 세션 = 한글 편집 탭 + PDF 탭.
  * explorer: 탐색기에서 다른 문서(새 글.hwpx)를 열며 시작, update: 저장된 새 버전 설정, ai: 끝나지 않는 가짜 AI
  */
-async function boot({ packaged = true, explorer = false, update, ai = false, everyMs = 20, offline = false } = {}) {
+async function boot({ packaged = true, explorer = false, update, openNext, ai = false, everyMs = 20, offline = false } = {}) {
   if (boots++) shutdown();
   fake.app.removeAllListeners();
   fake.ipcMain.handlers.clear(); fake.ipcMain.listeners.clear();
@@ -94,7 +94,7 @@ async function boot({ packaged = true, explorer = false, update, ai = false, eve
     v: 1, at: 2000, explorer: false, finalized: true,
     windows: [{ bounds: { x: 100, y: 80, width: 1300, height: 850 }, maximized: false, active: 1, tabs: [{ type: 'editor', path: a }, { type: 'doc', path: b }] }],
   };
-  put(join(ud, 'settings.json'), JSON.stringify({ lastTabSession: last, tabSession: last, ...(update ? { update } : {}) }));
+  put(join(ud, 'settings.json'), JSON.stringify({ lastTabSession: last, tabSession: last, ...(update ? { update } : {}), ...(openNext ? { openNext: openNext(docs) } : {}) }));
   const opened = join(docs, '새 글.hwpx');
   if (explorer) await createBlankDocument(opened, { title: '새' });
   process.argv = explorer ? [savedArgv[0], opened] : [savedArgv[0]];
@@ -125,6 +125,7 @@ async function boot({ packaged = true, explorer = false, update, ai = false, eve
     spawn(...args) {
       // 설치 프로그램이 뜨는 순간의 앱: 탭 창이 다 닫혔고 세션이 확정돼 있어야 한다
       app.spawns.push({ args, openWindows: fake.windows.filter((w) => !w.isDestroyed()).length, session: app.readSettings().lastTabSession, quitDone: fake.quitDone });
+      app.onSpawn?.();
       const child = Object.assign(new EventEmitter(), { unref() {} });
       setImmediate(() => (app.spawnError ? child.emit('error', app.spawnError) : child.emit('spawn')));
       return child;
@@ -448,6 +449,41 @@ test('설치 프로그램을 못 띄우면 파일이 어디 있는지 알리고 
   assert.ok(d.detail.includes(join(app.updates, 'OfficeKit-Setup-0.3.1.exe')), d.detail);
   assert.deepEqual(fake.opened, [app.updates], '폴더 열기');
   assert.deepEqual(app.setupFiles(), ['OfficeKit-Setup-0.3.1.exe'], '직접 실행하게 남긴다');
+});
+
+test('설치하는 동안 탐색기에서 연 문서: 설치에 실패하면 그 문서로 다시 켜고, 설치되면 새 버전이 연다', async () => {
+  const late = async (app) => {
+    const p = join(dirname(app.updates), '늦게.hwpx');
+    await createBlankDocument(p, { title: '늦게' });
+    app.onSpawn = () => fake.app.emit('second-instance', {}, ['OfficeKit.exe', p], base);
+    fake.dialogAnswers.push(0, 1);
+    assert.equal((await app.call('update:install')).ok, true);
+    assert.ok(await until(() => fake.quitDone === 1), '끝낸다');
+    fake.app.emit('will-quit');
+    return p;
+  };
+  let app = await bootReady();
+  app.spawnError = Object.assign(new Error('spawn EACCES'), { code: 'EACCES' });
+  let p = await late(app);
+  assert.deepEqual(fake.app.relaunches, [{ args: [p] }]);
+
+  app = await bootReady();
+  p = await late(app);
+  assert.deepEqual(fake.app.relaunches, [], '설치 프로그램이 새 버전을 켠다');
+  assert.deepEqual(app.readSettings().openNext.files, [p]);
+
+  // 새 버전의 첫 시작: 지난 탭을 되돌리고 그 문서도 연다. 한 번만
+  const views = () => fake.views.filter((v) => v.opts?.webPreferences?.partition && !v.webContents.isDestroyed()).length;
+  app = await boot({ openNext: () => ({ at: Date.now(), files: [p, join(base, '없는 파일.hwpx')] }) });
+  assert.equal((await app.call('app:init')).ok, true);
+  assert.ok(await until(() => views() === 2), '지난 탭 + 그 문서');
+  assert.equal(app.readSettings().openNext, null);
+  // 오래된 것은 열지 않는다 (설치를 그만둔 뒤 한참 지나 켰을 때)
+  app = await boot({ openNext: () => ({ at: Date.now() - 2 * 60 * 60 * 1000, files: [p] }) });
+  assert.equal((await app.call('app:init')).ok, true);
+  await sleep(300);
+  assert.equal(views(), 1);
+  assert.equal(app.readSettings().openNext, null);
 });
 
 test('화면: 홈의 띠(단추·진행률·읽어 주는 글)와 설정의 새 버전 알림', async () => {
