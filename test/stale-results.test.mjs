@@ -77,6 +77,15 @@ test('숨긴 줄·시트 순서에 따라 달라지는 수식: 거르기 풀기�
   assert.equal(await pending(await edit(src, { op: 'format', sheet: 'S', range: 'A1', bold: true }), 'S'), '');
   assert.equal(await pending(await edit(src, { op: 'autofilter', sheet: 'S', range: null }), 'S'), 'D2');
   assert.equal(await pending(await edit(src, { op: 'move_sheet', sheet: 'T', position: 3 }), 'U'), 'A2');
+  assert.equal(await pending(await edit(src, { op: 'row_height', sheet: 'S', rows: '4', height: 0 }), 'S'), 'D2', '높이 0은 숨긴 줄');
+});
+
+test('보이는 줄이 그대로면 SUBTOTAL의 맞는 결과를 비우지 않는다: 행 높이·새 필터·시트 추가와 옮기기', async () => {
+  const src = await makeXlsx(at('xlsx'), [{ name: 'S', data: row(1, str('A1', '이름'), str('B1', '값')) + row(2, str('A2', '가'), num('B2', 2)) + row(3, str('A3', '나'), num('B3', 3)).replace('<row', '<row hidden="1"') + row(4, str('A4', '합'), fml('B4', 'SUBTOTAL(109,B2:B3)', 2)) }, { name: 'T', data: row(1, num('A1', 1)) }], EXCEL);
+  const was = (await readRoster(src, { sheet: 'S' })).rows;
+  for (const op of [{ op: 'row_height', sheet: 'S', rows: '1:3', height: 30 }, { op: 'row_height', sheet: 'S', rows: '1', height: 'auto' }, { op: 'autofilter', sheet: 'S', range: 'A1:B3' }, { op: 'add_sheet', name: '새' }, { op: 'move_sheet', sheet: 'T', position: 1 }]) {
+    assert.deepEqual((await readRoster(await edit(src, op), { sheet: 'S' })).rows, was, JSON.stringify(op));
+  }
 });
 
 test('전에 이 엔진이 고친 파일(계산 번호 171027)에 남은 0·FALSE도 믿지 않는다', async () => {

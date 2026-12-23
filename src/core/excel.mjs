@@ -1692,12 +1692,11 @@ const plainFormula = (f) => String(f ?? '').replace(/_xlfn\.(?:_xlws\.)?|_xlpm\.
 const VALUE_OPS = new Set(['set_cells', 'set_range', 'clear', 'insert_rows', 'delete_rows', 'insert_columns', 'delete_columns',
   'delete_sheet', 'rename_sheet', 'merge', 'named_range', 'add_table']);
 
-// 숨긴 줄이나 시트 순서가 바뀌는 작업: 그것에 따라 달라지는 수식(SUBTOTAL, 여러 시트에 걸친 합계 등)이 있을 때만 옛 결과를 비운다
-const VIEW_OPS = new Set(['autofilter', 'row_height', 'add_sheet', 'move_sheet']);
-function hasViewFormula(wb) {
-  for (const ws of wb.worksheets) for (const cell of allCells(ws)) if (cell.type === VT.Formula && /\b(?:SUBTOTAL|AGGREGATE|SHEETS?)\s*\(|:[^(),!]*!/i.test(cell.formula ?? '')) return true;
-  return false;
-}
+// 숨긴 줄이나 시트 순서가 바뀌는 작업: 그것에 따라 달라지는 수식이 있을 때만 옛 결과를 비운다
+const ROW_OPS = new Set(['autofilter', 'row_height']); // SUBTOTAL 등. 숨긴 줄이 정말 바뀌었을 때만
+const SHEET_OPS = new Set(['add_sheet', 'move_sheet']); // SHEET(S), 여러 시트에 걸친 합계
+const hasFormula = (wb, re) => wb.worksheets.some((ws) => allCells(ws).some((cell) => cell.type === VT.Formula && re.test(cell.formula ?? '')));
+const hiddenRows = (wb) => wb.worksheets.map((ws) => ws._rows.filter((row) => row && (row.hidden || row.height === 0)).map((row) => row.number).join()).join('/');
 
 function putValue(st, cell, v) {
   if (v === null) { cell.value = null; return; }
@@ -2742,9 +2741,12 @@ async function fileEdit(path, ops, output) {
   const details = [];
   for (const [i, op] of ops.entries()) {
     try {
+      const hidden = ROW_OPS.has(op.op) && hiddenRows(wb);
       const d = fileOp(st, op);
       syncTableHeaders(st); // 작업마다: 뒤 작업의 수식은 새 열 이름을 쓴다
-      if ((VALUE_OPS.has(op.op) && !(op.op === 'clear' && op.what === 'formats')) || (VIEW_OPS.has(op.op) && hasViewFormula(wb))) st.stale = true;
+      if ((VALUE_OPS.has(op.op) && !(op.op === 'clear' && op.what === 'formats')) 
+        || (ROW_OPS.has(op.op) && hidden !== hiddenRows(wb) && hasFormula(wb, /\b(?:SUBTOTAL|AGGREGATE)\s*\(/i))
+        || (SHEET_OPS.has(op.op) && hasFormula(wb, /\bSHEETS?\s*\(|:[^(),!]*!/i))) st.stale = true;
       details.push(d);
     } catch (e) {
       if (e instanceof OpError) throw opError(i + 1, op.op, e.message);
