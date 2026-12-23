@@ -9,6 +9,7 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { hidden, makeHwpx } from './helpers/hwpx.mjs';
 import { createDocument, readDocument, convertDocument } from '../src/core/index.mjs';
+import '../src/app/i18n/translate.js';
 import { readRoster, matchFields, planMerge, runMerge, mergeReportCsv, writeMergeReport, MERGE_MAX_ROWS } from '../src/core/merge.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'ok-merge-'));
@@ -396,6 +397,91 @@ describe('채우지 못하는 자리', () => {
   });
 });
 
+describe('채우지 못하는 자리: 남김없이 알린다', () => {
+  const roster = async () => readRoster(csv('성명,학번,부서\n가,1,총무\n'));
+  const xlsxForm = async (d, edit) => {
+    const f = join(d, '양식.xlsx');
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('s');
+    ws.getCell('A1').value = '{{성명}}';
+    edit(ws, wb);
+    await wb.xlsx.writeFile(f);
+    return f;
+  };
+  const found = async (f, d) => (await planMerge({ template: f, roster: await roster(), outDir: join(d, 'out') })).unreachable.sort();
+
+  test('hwpx: 머리말에만 있는 누름틀', async () => {
+    const d = dir();
+    const f = join(d, '양식.hwpx');
+    const field = '<hp:ctrl><hp:fieldBegin id="1900000001" type="CLICK_HERE" name="부서" editable="1" dirty="0" fieldid="627272811"><hp:parameters cnt="0" name=""/></hp:fieldBegin></hp:ctrl>'
+      + '<hp:t>안내</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="1900000001" fieldid="627272811"/></hp:ctrl>';
+    await makeHwpx(f, { body: '{{성명}}', header: '머리', headerExtra: field });
+    const p = await planMerge({ template: f, roster: await roster(), outDir: join(d, 'out') });
+    assert.deepEqual([p.fields, p.unreachable], [['성명'], ['부서 (머리말)']]);
+    const { results } = await runMerge(p);
+    assert.equal(results[0].status, 'ok', results[0].notes.join());
+    assert.match(results[0].notes.join(), /부서 \(머리말\)/);
+  });
+
+  test('xlsx: 시트 이름 · 입력 안내 · 표 열 이름', async () => {
+    const d = dir();
+    const f = await xlsxForm(d, (ws) => {
+      ws.name = '{{학번}} 명부';
+      ws.getCell('B1').dataValidation = { type: 'list', formulae: ['"a,b"'], showInputMessage: true, promptTitle: '안내', prompt: '{{부서}} 고르기' };
+    });
+    await patch(f, 'xl/tables/table9.xml', () => '<table><tableColumns count="1"><tableColumn id="1" name="{{성명}} 열"/></tableColumns></table>');
+    assert.deepEqual(await found(f, d), ['부서 (입력 안내)', '성명 (표 열 이름)', '학번 (시트 이름)']);
+  });
+
+  test('그림·표의 대체 텍스트, 링크 설명', async () => {
+    const d = dir();
+    const x = await xlsxForm(d, () => {});
+    await patch(x, 'xl/drawings/drawing9.xml', () => '<xdr:wsDr xmlns:xdr="x"><xdr:cNvPr id="1" name="{{안 보임}}" descr="{{부서}} 사진"/></xdr:wsDr>');
+    assert.deepEqual(await found(x, d), ['부서 (대체 텍스트)']);
+
+    const w = join(d, '양식.docx');
+    await createDocument(w, '{{성명}}');
+    await patch(w, 'word/document.xml', (xml) => xml.replace('<w:body>', '<w:body><w:tbl><w:tblPr><w:tblCaption w:val="{{학번}}"/></w:tblPr></w:tbl><w:p><w:hyperlink w:anchor="a" w:tooltip="{{부서}}"/><w:r><w:drawing><wp:docPr id="7" name="n" title="{{성명}}"/></w:drawing></w:r></w:p>'));
+    assert.deepEqual(await found(w, d), ['부서 (링크 설명)', '성명 (대체 텍스트)', '학번 (대체 텍스트)']);
+
+    const s = join(d, '양식.pptx');
+    await createDocument(s, '# 제목\n\n{{성명}}');
+    await patch(s, 'ppt/slides/slide1.xml', (xml) => xml.replace(/<p:cNvPr ([^>]*?)\/?>/, (m) => m.replace('<p:cNvPr ', '<p:cNvPr descr="a > {{부서}}" ')));
+    assert.deepEqual(await found(s, d), ['부서 (대체 텍스트)']);
+  });
+
+  test('자리 이름은 영어·일본어로도 옮겨진다', async () => {
+    const d = dir();
+    const f = join(d, '양식.xlsx');
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('{{z}}').getCell('A1').value = '{{성명}}';
+    wb.worksheets[0].headerFooter.oddHeader = '&C{{y}}';
+    await wb.xlsx.writeFile(f);
+    const p = await planMerge({ template: f, roster: await roster(), outDir: join(d, 'out') });
+    const { results } = await runMerge(p);
+    const places = ['본문', '시트', '슬라이드', '슬라이드 레이아웃', '슬라이드 마스터', '노트 마스터', '메모', '차트', '그림·글상자', '머리글·바닥글', '다른 곳',
+      '머리말', '꼬리말', '각주', '미주', '숨은 설명', '시트 머리글·바닥글', '시트 수식', '시트 이름', '대체 텍스트', '입력 안내', '표 열 이름', '링크 설명', '내용 컨트롤 제목', '구역 이름'];
+    for (const lang of ['en', 'ja']) {
+      const dict = JSON.parse(readFileSync(new URL(`../src/app/i18n/${lang}.json`, import.meta.url), 'utf8'));
+      const { t } = globalThis.OfficeKitI18n.compile(dict, lang);
+      for (const line of [...p.unreachable, ...results[0].notes, ...places.map((x) => `ab (${x})`)]) {
+        assert.doesNotMatch(t(line), /[가-힣]/, `${lang}: ${line} → ${t(line)}`);
+      }
+      await assert.rejects(planMerge({ template: await (async () => {
+        const only = join(dir(), 'only.xlsx');
+        const b = new ExcelJS.Workbook();
+        b.addWorksheet('{{q}}').headerFooter.oddHeader = '&C{{r}}';
+        await b.xlsx.writeFile(only);
+        return only;
+      })(), roster: await roster(), outDir: d }), (e) => {
+        assert.equal(e.unreachable.length, 2);
+        assert.doesNotMatch(t(e.message), /[가-힣]/, `${lang}: ${t(e.message)}`);
+        return e.code === 'NO_FIELDS';
+      });
+    }
+  });
+});
+
 describe('숨긴 줄과 큰 명단', () => {
   async function xlsx(rows, edit) {
     const p = join(dir(), '명단.xlsx');
@@ -417,6 +503,12 @@ describe('숨긴 줄과 큰 명단', () => {
     assert.equal(r.hidden, 2); // 숨긴 빈 줄은 세지 않는다
     assert.equal((await planMerge({ template: form, roster: r, outDir: dir() })).hidden, 2);
     assert.equal((await readRoster(csv('성명\n가\n'))).hidden, 0);
+  });
+
+  test('열 이름 줄이 숨겨져 있으면 그것도 센다', async () => {
+    const p = await xlsx([['성명', '학번'], ['가', 1], ['나', 2]], (ws) => { ws.getRow(1).hidden = true; });
+    const r = await readRoster(p);
+    assert.deepEqual([r.columns, r.rows.map((x) => x.line), r.hidden], [['가', '1'], [3], 1]);
   });
 
   test('서식만 있는 빈 줄과 열 전체 유효성 검사가 많아도 빨리 읽는다', async () => {
