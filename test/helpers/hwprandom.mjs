@@ -84,7 +84,7 @@ export async function randomCase(seed, file, { Lib = Hwp } = {}) {
   const rnd = dice(seed); const pick = (list) => list[rnd(list.length)];
   const format = pick(['hwp', 'hwpx']); const n = 1 + rnd(3);
   const kinds = rnd(2) ? KINDS : [pick(KINDS)];
-  await makeHwpx(`${file}.hwpx`, { image: true, edit: append(randomParagraph(rnd, n, kinds), p(t('가 나')), ...(rnd(3) ? [] : [randomParagraph(rnd, rnd(3), kinds)])) });
+  await makeHwpx(`${file}.hwpx`, { image: true, edit: append(randomParagraph(rnd, n, kinds), p(t('가 나')), ...(rnd(3) ? [] : [randomParagraph(rnd, rnd(3), kinds)]), p(t('맺음'))) });
   if (format === 'hwp') { const h = Hwp.open(`${file}.hwpx`); h.save(`${file}.hwp`); h.close(); }
   const src = `${file}.${format}`; const start = linesIn(src);
   // 엔진이 손대지 않고 다시 쓰기만 해도 달라지는 문서는 우리 탓을 가릴 수 없다
@@ -110,6 +110,7 @@ export async function randomCase(seed, file, { Lib = Hwp } = {}) {
       if (refused.some((r) => !r.name || !r.label)) return { ...made, fault: '까닭 없이 남김' };
       const now = read(h);
       if (!s.fill && got + h._kept.length !== hits) return { ...made, fault: `바꾼 수 ${got}+${h._kept.length}, 맞는 수 ${hits}` };
+      const told = new Map(); for (const x of refused) told.set(x.name, (told.get(x.name) ?? 0) + x.count);
       // 남긴 줄은 손대기 전 그대로이고, 그 줄에서 할 일이 이름으로 알려져야 한다
       want = want.map((l, i) => {
         if (now[i] === l || !refused.length) return l;
@@ -118,10 +119,17 @@ export async function randomCase(seed, file, { Lib = Hwp } = {}) {
           return l;
         }
         const todo = Object.keys(s.fill).filter((k) => from[i].includes(`[${k}`) && filledLine(from[i], k, s.fill[k]) !== from[i]);
-        const left = todo.filter((k) => refused.some((r) => r.name === k));
-        return todo.filter((k) => !left.includes(k)).reduce((x, k) => filledLine(x, k, s.fill[k]), from[i]);
+        const may = todo.filter((k) => (told.get(k) ?? 0) > 0);
+        for (let skip = 1; skip < 1 << may.length; skip++) {
+          const left = may.filter((_, j) => skip >> j & 1);
+          const x = todo.filter((k) => !left.includes(k)).reduce((y, k) => filledLine(y, k, s.fill[k]), from[i]);
+          if (x === now[i]) { for (const k of left) told.set(k, told.get(k) - 1); return x; }
+        }
+        return l;
       });
       if (!same(now, want)) return { ...made, fault: '메모리', got: now, want };
+      // 다 채워 놓고 못 채웠다고 하지도 않는다 (값이 그대로인 칸은 뺀다)
+      for (const [k, v] of Object.entries(s.fill ?? {})) if (told.get(k) > from.filter((l) => l.includes(`[${k}`) && filledLine(l, k, v) === l).length) return { ...made, fault: `채웠는데 남겼다고 함: ${k}` };
     }
     const wrote = h.dirty;
     try { h.save(out); } catch (e) {

@@ -1036,7 +1036,11 @@ export class Hwp {
     if (reuse) return reuse;
     const sec = this.doc.getSectionCount() - 1;
     const last = this.doc.getParagraphCount(sec) - 1;
-    const r = call(this.doc.splitParagraph(sec, last, this.doc.getParagraphLength(sec, last)), '문단 추가');
+    const end = this.doc.getParagraphLength(sec, last);
+    // 누름틀로 끝나는 문단을 나누면 누름틀이 새 문단까지 이어진다
+    const at = (f) => { const x = fieldPlace(f); return x && !x.path && x.sec === sec && x.para === last && f.endCharIdx === end; };
+    if (this.fields().some(at)) { call(this.doc.insertParagraph(sec, last + 1), '문단 추가'); return { sec, para: last + 1 }; }
+    const r = call(this.doc.splitParagraph(sec, last, end), '문단 추가');
     return { sec, para: r.paraIdx };
   }
 

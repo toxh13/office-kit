@@ -132,6 +132,17 @@ test('여러 문단에 걸친 누름틀은 채우지 않았다고 알린다 (메
   assert.deepEqual([plan.fields, plan.unreachable], [['B'], ['A (여러 문단에 걸친 누름틀)']]);
 });
 
+for (const ext of ['hwp', 'hwpx']) {
+  test(`${ext}: 누름틀로 끝나는 문서에 문단을 더해도 누름틀은 제자리에 있다`, async () => {
+    for (const value of ['', t('홍길동')]) {
+      const src = await make(ext, [t('성명: ') + field('A', value)]); const out = tmp.path(`more${++n}.${ext}`);
+      const h = Hwp.open(src);
+      try { h.addParagraph('새 문단'); h.addTable([['가', '나']]); h.save(out); } finally { h.close(); }
+      assert.match(tail(out, src), value ? /^성명: \[A홍길동\]\|새 문단\|T/ : /^성명: \[A\]\|새 문단\|T/);
+    }
+  });
+}
+
 test('무작위 문서: 값은 누름틀 안 제자리에 있거나, 그대로 두고 알린다', { timeout: 120000 }, async () => {
   const seen = { done: 0, refused: 0 };
   for (let seed = 1; seed <= 120; seed++) {
