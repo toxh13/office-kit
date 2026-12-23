@@ -1,5 +1,7 @@
 // MCP 도구 결과 글이 문서의 실제 상태와 맞는지: 본문 밖의 글, 고칠 수 없는 자리, 변경 추적, 병합된 셀
 import { after, before, test } from 'node:test';
+import JSZip from 'jszip';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -46,7 +48,7 @@ test('office_read: 머리말·각주가 있으면 본문만 끝까지 읽었다�
   assert.equal(cli('text', d).trim(), '본문'); // 안내는 표준 오류로
 });
 
-test('개인정보: 머리말·꼬리말·각주·메모까지 찾고 가리고, 남은 것은 남았다고 한다', async () => {
+test('개인정보: 머리말·꼬리말·각주·메모와 머리말 안의 표·숨은 설명까지 찾고 가린다', async () => {
   const src = await makeHwpx(tmp.path('pii.hwpx'), { header: '담당 010-1234-5678', footer: '문의 a@example.com', body: '본문 010-9999-8888', extra: note('footNote', '주 010-2222-3333') });
   assert.equal((await scanDocument(src)).total, 4);
   const r = await maskDocument(src, { output: tmp.path('pii-m.hwpx') });
@@ -55,7 +57,11 @@ test('개인정보: 머리말·꼬리말·각주·메모까지 찾고 가리고,
 
   const stuck = await makeHwpx(tmp.path('pii2.hwpx'), { header: '담당', headerExtra: table(t('010-1234-5678')), extra: hidden('010-1234-5678') });
   const m = await maskDocument(stuck, { output: tmp.path('pii2-m.hwpx') });
-  assert.deepEqual(m.remaining.map((x) => x.value), ['010-1234-5678']);
+  assert.deepEqual(m.remaining, []);
+  const parts = Object.values((await JSZip.loadAsync(readFileSync(tmp.path('pii2-m.hwpx')))).files);
+  const all = (await Promise.all(parts.map((p) => p.async('string')))).join('\n');
+  assert.doesNotMatch(all, /010-1234-5678/);
+  assert.equal(all.match(/010-\*{4}-5678/g)?.length >= 2, true, '글이 지워지지 않고 가려진 채로 있다');
 
   const docx = await docxWithHeader(tmp.path('pii.docx'), '담당 010-1234-5678');
   assert.equal((await scanDocument(docx)).total, 1);
