@@ -6,9 +6,9 @@ import { basename, extname, resolve } from 'node:path';
 import JSZip from 'jszip';
 import { copyFileAtomic, writeFileAtomic } from './atomic.mjs';
 import { decodeBytes, guessSeparator } from './csvtext.mjs';
-import { evenQuotes, setAttr } from './excel-keep.mjs';
+import { evenQuotes, setAttr, spillOf } from './excel-keep.mjs';
 import { cleanText } from './text.mjs';
-import { eachCell, readBook, richText } from './xlsxread.mjs';
+import { areaOf, eachCell, readBook, richText } from './xlsxread.mjs';
 
 const ENT = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" };
 const decode = (s) => s.replace(/&(amp|lt|gt|quot|apos);|&#(\d+);|&#x([0-9a-f]+);/gi,
@@ -417,8 +417,22 @@ async function dropResults(zip, path) {
   for (const s of await xlsxSheets(zip, path)) {
     if (s.kind !== 'worksheet' || !s.part || !zip.file(s.part)) continue;
     const xml = await zip.file(s.part).async('string');
-    const out = xml.replace(/<((?:\w+:)?)c(?=\s)([^>]*)>(\s*<\1f\b(?![^>]*\st="dataTable")[^>]*?(?:\/>|>[\s\S]*?<\/\1f>))\s*<\1v\b[^>]*>[^<]*<\/\1v>/g,
-      (_m, p, attrs, f) => `<${p}c${attrs.replace(/\st="\w+"/, '')}>${f}`);
+    const areas = [];
+    let out = xml.replace(/<((?:\w+:)?)c(?=\s)([^>]*)>(\s*<\1f\b([^>]*?)(?:\/>|>[^<]*<\/\1f>))\s*<\1v\b[^>]*(?:\/>|>[^<]*<\/\1v>)/g, (_m, p, attrs, f, fa) => {
+      const area = spillOf(fa); if (area?.includes(':')) areas.push(areaOf(area));
+      return `<${p}c${attrs.replace(/\st="\w+"/, '')}>${f}`;
+    });
+    // 배열 수식·데이터 표의 결과가 놓인 옆 칸도
+    if (areas.some(Boolean)) {
+      const cuts = [];
+      eachCell(out, ({ r, c, attrs, body, at, end }) => {
+        if (/<(?:\w+:)?f\b/.test(body) || !areas.some((a) => a && r >= a.r1 && r <= a.r2 && c >= a.c1 && c <= a.c2)) return;
+        const tag = /^<(?:\w+:)?c/.exec(out.slice(at, at + 40))[0];
+        cuts.push([at, end, `${tag}${attrs.replace(/\st="\w+"/, '')}/>`]);
+      });
+      let next = ''; let pos = 0; for (const [a, b, t] of cuts) { next += out.slice(pos, a) + t; pos = b; }
+      out = next + out.slice(pos);
+    }
     if (out !== xml) zip.file(s.part, out);
   }
 }

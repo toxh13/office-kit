@@ -14,7 +14,7 @@ import { openZip, parseCsv } from './officefile.mjs';
 import { isoSerial } from './xlsxread.mjs';
 import { assertTrustedForApp, isFromInternet } from './index.mjs';
 import {
-  attrOf, decodeXml, encodeXml, itemsOf, joinSheet, PartCopier, putItem, relsOf, relsPath, restoreSheet, setAttr, splitSheet, staleZeros, stripForExceljs,
+  attrOf, decodeXml, encodeXml, itemsOf, joinSheet, PartCopier, putItem, relsOf, relsPath, restoreSheet, plainBooleans, setAttr, splitSheet, staleZeros, stripForExceljs,
 } from './excel-keep.mjs';
 
 // ── 기본 ─────────────────────────────────────────────────
@@ -1416,6 +1416,9 @@ function placeOf(st, ws) {
   };
 }
 
+// exceljs의 cell.value는 결과가 0·FALSE·빈 글이면 result를 빠뜨린다 → 수식 칸의 값은 이것으로 얻는다
+const formulaValue = (cell) => ({ ...cell.value, result: cell.result ?? undefined });
+
 // 공유 수식은 기준 칸을 고치거나 옮기면 깨지므로 처음부터 칸마다의 수식으로 푼다
 function unshareFormulas(wb) {
   for (const ws of wb.worksheets) {
@@ -1428,19 +1431,20 @@ function unshareFormulas(wb) {
           const mf = master?.value?.formula;
           if (!mf) return;
           const a = parseCell(v.sharedFormula); const b = parseCell(cell.address);
-          cell.value = { formula: slideFormula(mf, b.row - a.row, b.col - a.col), result: v.result };
+          cell.value = { formula: slideFormula(mf, b.row - a.row, b.col - a.col), result: cell.result };
         }
       });
     });
     ws.eachRow({ includeEmpty: false }, (row) => {
       row.eachCell({ includeEmpty: false }, (cell) => {
         const v = cell.value;
-        if (cell.type === VT.Formula && v?.shareType === 'shared') cell.value = { formula: v.formula, result: v.result };
+        if (cell.type === VT.Formula && v?.shareType === 'shared') cell.value = { formula: v.formula, result: cell.result };
       });
     });
   }
 }
 
+const EMPTY_TEXT = '\ue0fd';
 async function loadBook(path) {
   const buf = readFileSync(path);
   let zip;
@@ -1448,6 +1452,7 @@ async function loadBook(path) {
   const raw = await rawBook(zip, path);
   const wb = new ExcelJS.Workbook();
   try { await wb.xlsx.load(await forExceljs(buf)); } catch (e) { throw damaged(path, e); }
+  for (const ws of wb.worksheets) for (const cell of allCells(ws)) if (cell.type === VT.Formula && cell.result === EMPTY_TEXT) cell.value = { ...cell.value, result: '' };
   return { wb, zip, raw };
 }
 
@@ -1466,7 +1471,10 @@ async function forExceljs(buf) {
   const book = await zip.file('xl/workbook.xml')?.async('string') ?? '';
   const d1904 = /<(?:\w+:)?workbookPr\b[^>]*\sdate1904="(?:1|true)"/.test(book); const stale = staleZeros(book);
   for (const part of Object.keys(zip.files).filter((x) => /^xl\/worksheets\/[^/]+\.xml$/.test(x))) {
-    let xml = await zip.file(part).async('string');
+    const src = await zip.file(part).async('string'); let xml = plainBooleans(src);
+    // exceljs는 수식의 빈 글 결과를 버린다 → 표식으로 읽힌 뒤 되돌린다 (loadBook)
+    xml = xml.replace(/(<(?:\w+:)?c\b[^>]*\st="str"[^>]*>\s*<((?:\w+:)?)f\b[^>]*(?:\/>|>[^<]*<\/\2f>)\s*)<\2v\b[^>]*(?:\/>|><\/\2v>)/g, `$1<$2v>${EMPTY_TEXT}</$2v>`);
+    if (xml !== src) zip.file(part, xml);
     // 계산하지 않고 적은 0은 결과가 없는 것으로 읽힌다
     if (stale) { const was = xml; xml = xml.replace(/(<\/(?:\w+:)?f>|<(?:\w+:)?f\b[^>]*\/>)<((?:\w+:)?)v>0(?:\.0*)?<\/\2v>/g, '$1'); if (xml !== was) zip.file(part, xml); }
     if (!/\st="d"/.test(xml)) continue;
@@ -1604,7 +1612,7 @@ function rewriteAllFormulas(st, fn) {
       const v = cell.value;
       if (!v?.formula) continue;
       const nf = fn(v.formula, home);
-      if (nf !== v.formula) cell.value = { ...v, formula: nf };
+      if (nf !== v.formula) cell.value = { ...formulaValue(cell), formula: nf };
     }
     for (const cf of ws.conditionalFormattings ?? []) {
       for (const rule of cf.rules ?? []) if (rule.formulae) rule.formulae = rule.formulae.map((f) => (typeof f === 'string' ? fn(f, home) : f));
@@ -1683,6 +1691,13 @@ const plainFormula = (f) => String(f ?? '').replace(/_xlfn\.(?:_xlws\.)?|_xlpm\.
 // 값이 바뀌어 수식 결과가 낡을 수 있는 작업
 const VALUE_OPS = new Set(['set_cells', 'set_range', 'clear', 'insert_rows', 'delete_rows', 'insert_columns', 'delete_columns',
   'delete_sheet', 'rename_sheet', 'merge', 'named_range', 'add_table']);
+
+// 숨긴 줄이나 시트 순서가 바뀌는 작업: 그것에 따라 달라지는 수식(SUBTOTAL, 여러 시트에 걸친 합계 등)이 있을 때만 옛 결과를 비운다
+const VIEW_OPS = new Set(['autofilter', 'row_height', 'add_sheet', 'move_sheet']);
+function hasViewFormula(wb) {
+  for (const ws of wb.worksheets) for (const cell of allCells(ws)) if (cell.type === VT.Formula && /\b(?:SUBTOTAL|AGGREGATE|SHEETS?)\s*\(|:[^(),!]*!/i.test(cell.formula ?? '')) return true;
+  return false;
+}
 
 function putValue(st, cell, v) {
   if (v === null) { cell.value = null; return; }
@@ -1770,7 +1785,7 @@ function textWidth(t) { let n = 0; for (const ch of String(t)) n += wide(ch) ? 2
 function displayText(cell) {
   const v = cell.value;
   if (v == null) return '';
-  if (cell.type === VT.Formula) return v.result == null ? '' : typeof v.result === 'object' ? String(v.result.error ?? '') : String(v.result);
+  if (cell.type === VT.Formula) { const x = cell.result; return x == null ? '' : typeof x === 'object' ? String(x.error ?? '') : String(x); }
   if (cell.type === VT.RichText) return v.richText.map((r) => r.text).join('');
   if (cell.type === VT.Hyperlink) return String(v.text ?? '');
   if (cell.type === VT.Number) {
@@ -2082,7 +2097,7 @@ function spliceBand(st, ws, axis, at, count, del) {
     for (const cell of allCells(other)) {
       if (cell.type !== VT.Formula || !cell.value?.formula) continue;
       const nf = shiftFormula(cell.value.formula, other.name, target, mv);
-      if (nf !== cell.value.formula) cell.value = { ...cell.value, formula: nf };
+      if (nf !== cell.value.formula) cell.value = { ...formulaValue(cell), formula: nf };
     }
     if (other.conditionalFormattings?.length) other.conditionalFormattings = splitFormats(other.conditionalFormattings, mv, there, true);
   }
@@ -2356,7 +2371,7 @@ function fileOp(st, op) {
       for (let c = a.c1; c <= a.c2; c++) {
         const cell = ws.getCell(a.r1, c);
         // 머리글은 글자여야 한다: 수식은 Excel처럼 저장된 결과를 글자로 남기고, 결과가 없으면 거절
-        if (cell.type === VT.Formula && (cell.value?.result == null || typeof cell.value.result === 'object')) {
+        if (cell.type === VT.Formula && (cell.result == null || typeof cell.result === 'object')) {
           fail(`표 머리글 칸(${cell.address})에 수식이 있습니다 — 값으로 바꾼 뒤 만드세요`);
         }
         let h = displayText(cell).trim() || (typeof cell.value === 'string' ? cell.value : '');
@@ -2572,6 +2587,8 @@ async function postProcess(st, buf) {
   const dn = namesXml(st);
   if (/<definedNames>[\s\S]*?<\/definedNames>|<definedNames\/>/.test(wbXml)) wbXml = wbXml.replace(/<definedNames>[\s\S]*?<\/definedNames>|<definedNames\/>/, dn);
   else if (dn) wbXml = wbXml.replace('</sheets>', `</sheets>${dn}`);
+  // exceljs가 늘 적는 번호 171027은 옛 결과가 남았을 수 있다는 표시로 쓴다 (staleZeros)
+  wbXml = wbXml.replace(/(<calcPr\b[^>]*\scalcId=")171027"/, '$1191029"');
   // 계산 설정(수동 계산·반복 계산 등)
   const calc = /<(?:\w+:)?calcPr\b[^>]*>/.exec(st.raw.wbXml)?.[0];
   if (calc) wbXml = wbXml.replace(/<calcPr\b[^>]*>/, (t) => ['calcMode', 'fullPrecision', 'iterate', 'iterateCount', 'iterateDelta', 'refMode'].reduce((x, k) => (attrOf(calc, k) === undefined ? x : setAttr(x, k, attrOf(calc, k))), t));
@@ -2713,7 +2730,7 @@ async function fileEdit(path, ops, output) {
     try {
       const d = fileOp(st, op);
       syncTableHeaders(st); // 작업마다: 뒤 작업의 수식은 새 열 이름을 쓴다
-      if (VALUE_OPS.has(op.op) && !(op.op === 'clear' && op.what === 'formats')) st.stale = true;
+      if ((VALUE_OPS.has(op.op) && !(op.op === 'clear' && op.what === 'formats')) || (VIEW_OPS.has(op.op) && hasViewFormula(wb))) st.stale = true;
       details.push(d);
     } catch (e) {
       if (e instanceof OpError) throw opError(i + 1, op.op, e.message);
@@ -2733,8 +2750,11 @@ async function fileEdit(path, ops, output) {
     for (const ws of wb.worksheets) {
       for (const cell of allCells(ws)) {
         if (cell.type !== VT.Formula) continue;
-        const v = cell.value;
-        if (v && typeof v === 'object' && v.result !== undefined) { const { result, ...rest } = v; cell.value = rest; st.cleared = true; }
+        const { result, ...rest } = formulaValue(cell);
+        if (result !== undefined) { cell.value = rest; st.cleared = true; }
+        // 배열 수식의 결과가 놓인 옆 칸
+        const spill = rest.shareType === 'array' && parseArea(rest.ref ?? '');
+        if (spill) for (const x of cellsOf(ws, spill, { create: false })) if (x.type !== VT.Formula && x.value !== null) { x.value = null; st.cleared = true; }
       }
     }
   }

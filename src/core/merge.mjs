@@ -9,7 +9,8 @@ import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
 import { convertDocument, convertHwpBuiltIn, extOf, fillFields, Hwp, isHwp, listFields, unreachedNote } from './index.mjs';
 import { decodeText, parseCsv, PLACEHOLDER } from './officefile.mjs';
-import { evenQuotes, staleZeros } from './excel-keep.mjs';
+import { attrOf, evenQuotes, plainBooleans, spillOf, staleZeros } from './excel-keep.mjs';
+import { areaOf } from './xlsxread.mjs';
 import { cleanDocName, fileNameProblem } from './create.mjs';
 import { BUILTIN_FORMATS, showValue } from './cellshow.mjs';
 
@@ -39,26 +40,29 @@ const EMPTY_ROW = /<(?:\w+:)?row(?=\s)(?=[^>]*\sr=)[^>]*?(?:\/>|>\s*<\/(?:\w+:)?
 const IGNORED_NODES = ['dataValidations', 'conditionalFormatting', 'extLst', 'hyperlinks', 'headerFooter', 'rowBreaks',
   'pageMargins', 'pageSetup', 'printOptions', 'picture', 'drawing', 'tableParts', 'autoFilter', 'sheetProtection'];
 
-// 결과가 저장돼 있지 않은 수식 칸에는 표식을 넣어 읽힌다 (stale: 계산하지 않고 0을 적어 둔 통합 문서). 글 결과(t="str")는 비어 있어도 결과다
+// 결과가 저장돼 있지 않은 수식 칸에는 표식을 넣어 읽힌다 (stale: 계산하지 않고 0을 적어 둔 통합 문서). 글 결과(t="str")는 비어 있어도 결과다.
+// 배열 수식이면 결과가 놓일 범위를 spills에 적는다
 const PENDING = '\ue0fe';
 const VALUE_CELL = /<((?:\w+:)?)c(?=\s)([^>]*?)>([\s\S]*?)<\/\1c>/g;
-function markPending(xml, stale) {
+function markPending(xml, stale, spills) {
   if (!/<(?:\w+:)?f[\s/>]/.test(xml)) return xml;
   return xml.replace(VALUE_CELL, (cell, p, attrs, body) => {
-    if (!/<(?:\w+:)?f[\s/>]/.test(body) || /\st="(?!n")/.test(attrs)) return cell;
-    const v = /<(?:\w+:)?v\b[^>]*>([^<]*)</.exec(body)?.[1].trim() ?? '';
-    if (v && !(stale && Number(v) === 0)) return cell;
-    return `<${p}c${attrs.replace(/\st="n"/, '')} t="str">${body.replace(/<((?:\w+:)?)v\b[^>]*?(?:\/>|>[^<]*<\/\1v>)/, '')}<${p}v>${PENDING}</${p}v></${p}c>`;
+    const f = /<(?:\w+:)?f(?=[\s/>])([^>]*)>/.exec(body);
+    if (!f) return cell;
+    const type = /\st="(\w+)"/.exec(attrs)?.[1] ?? 'n'; const v = /<(?:\w+:)?v\b[^>]*?(?:\/>|>([^<]*)<)/.exec(body);
+    if (v && (type === 'str' || (v[1]?.trim() && !(stale && (type === 'n' || type === 'b') && Number(v[1]) === 0)))) return cell;
+    const area = spillOf(f[1]); if (area) spills.push(area);
+    return `<${p}c${attrs.replace(/\st="\w+"/, '')} t="str">${body.replace(/<((?:\w+:)?)v\b[^>]*?(?:\/>|>[^<]*<\/\1v>)/, '')}<${p}v>${PENDING}</${p}v></${p}c>`;
   });
 }
 
 // 시트 XML을 조각으로 풀면서 빈 칸·줄을 뺀다 (통째로 풀면 메모리를 몇 GB 쓴다)
-function slimSheet(file, stale) {
+function slimSheet(file, stale, spills) {
   return new Promise((done, failed) => {
     const decoder = new StringDecoder('utf8');
     const out = [];
     let rest = ''; let rowTag = null;
-    const keep = (xml) => out.push(markPending(evenQuotes(xml).replace(EMPTY_CELL, '').replace(EMPTY_ROW, ''), stale));
+    const keep = (xml) => out.push(markPending(plainBooleans(evenQuotes(xml)).replace(EMPTY_CELL, '').replace(EMPTY_ROW, ''), stale, spills));
     file.nodeStream('nodebuffer')
       .on('data', (chunk) => {
         rest += decoder.write(chunk);
@@ -101,14 +105,20 @@ async function loadWorkbook(path) {
   // 인쇄 영역·거르기 범위 이름도 칸마다 펼치므로 뺀다
   if (book) zip.file('xl/workbook.xml', book.replace(/<((?:\w+:)?)definedNames>[\s\S]*?<\/\1definedNames>/, ''));
   const stale = staleZeros(book);
-  for (const f of zip.file(/^xl\/worksheets\/[^/]+\.xml$/)) zip.file(f.name, await slimSheet(f, stale));
+  const spills = new Map(); // 부품 → 계산되지 않은 배열 수식의 범위들
+  for (const f of zip.file(/^xl\/worksheets\/[^/]+\.xml$/)) { const list = []; zip.file(f.name, await slimSheet(f, stale, list)); if (list.length) spills.set(f.name, list); }
+  const waits = new Map(); // 시트 이름 → 범위들
+  if (spills.size) {
+    const to = new Map([...evenQuotes(await zip.file('xl/_rels/workbook.xml.rels').async('string')).matchAll(/<Relationship\b[^>]*>/g)].map(([t]) => [attrOf(t, 'Id'), (attrOf(t, 'Target') ?? '').replace(/^\/?(?:xl\/)?/, 'xl/')]));
+    for (const [t] of book.matchAll(/<(?:\w+:)?sheet\s[^>]*>/g)) waits.set(attrOf(t, 'name'), (spills.get(to.get(attrOf(t, '\\w+:id'))) ?? []).map(areaOf).filter(Boolean));
+  }
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(await zip.generateAsync({ type: 'nodebuffer' }), { ignoreNodes: IGNORED_NODES });
   const codeOf = (numFmt) => {
     const id = /^"ok:(\d+)"$/.exec(numFmt ?? '')?.[1];
     return id ? custom[id] ?? BUILTIN_FORMATS[id] : numFmt;
   };
-  return { wb, date1904, codeOf };
+  return { wb, date1904, codeOf, waits };
 }
 
 function shownCell(cell, { date1904, codeOf }) {
@@ -149,6 +159,14 @@ async function xlsxGrid(path, sheet) {
     grid[r - 1] = values;
     if (row.hidden) hiddenRows.add(r);
   });
+  // 계산되지 않은 배열 수식이 채울 칸: 남은 값은 옛 결과이고, 빈 칸도 빈 값이 아니다
+  for (const a of book.waits.get(ws.name) ?? []) {
+    for (let r = a.r1; r <= Math.min(a.r2, Math.max(grid.length, a.r1 + 10000)); r++) {
+      const here = pending.get(r) ?? []; const values = grid[r - 1] ??= [];
+      for (let c = a.c1; c <= Math.min(a.c2, a.c1 + 1000); c++) if (!here.some((x) => x.c === c)) { values[c - 1] = ''; here.push({ c, cell: `${letter(c)}${r}` }); width = Math.max(width, c); }
+      pending.set(r, here);
+    }
+  }
   return { grid, hiddenRows, pending, width, sheet: ws.name, sheets: all.map((w) => w.name) };
 }
 

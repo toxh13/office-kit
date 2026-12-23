@@ -11,11 +11,16 @@ export const encodeXml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '
 const SINGLE = /<[\w:.-]+(?:\s+[^\s=<>/]+\s*=\s*(?:"[^"]*"|'[^']*'))+\s*\/?>/g;
 /** 작은따옴표로 적은 속성(<c r='A1'>)을 큰따옴표로. 이 폴더의 정규식은 큰따옴표만 본다 */
 export const evenQuotes = (xml) => (xml.includes("='") || /=\s+'/.test(xml) ? xml.replace(SINGLE, (tag) => (tag.includes("'") ? tag.replace(/"[^"]*"|\s*=\s*'([^']*)'/g, (m, v) => (v === undefined ? m : `="${v.replace(/"/g, '&quot;')}"`)) : tag)) : xml);
-/** 저장된 결과를 믿을 수 없는 통합 문서: 계산하지 않는 프로그램(XlsxWriter 등)은 수식의 결과를 0으로 적고 열 때 다시 계산하라고 해 둔다. Excel이 저장했던 것은 calcId가 더 크다 */
+/** 저장된 결과를 믿을 수 없는 통합 문서: 계산하지 않는 프로그램(XlsxWriter 등)은 수식의 결과를 0으로 적고 열 때 다시 계산하라고 해 둔다. Excel이 저장했던 것은 calcId가 더 크다.
+ * 171027은 exceljs가 늘 적는 번호이기도 하다: 0.2까지의 파일 엔진은 이 번호로 저장하면서 옛 결과 0·FALSE를 남겼다 (지금은 191029로 적는다) */
 export function staleZeros(workbookXml) {
   const calc = /<(?:\w+:)?calcPr\b[^>]*>/.exec(workbookXml ?? '')?.[0] ?? '';
-  return /\sfullCalcOnLoad="(?:1|true)"/.test(calc) && !(Number(attrOf(calc, 'calcId')) > 125000);
+  return /\sfullCalcOnLoad="(?:1|true)"/.test(calc) && !(Number(attrOf(calc, 'calcId')) > 125000 && attrOf(calc, 'calcId') !== '171027');
 }
+/** <v>false</v>로 적은 참·거짓 칸을 0·1로 (exceljs는 1로 읽는다) */
+export const plainBooleans = (xml) => (/>\s*(?:true|false)\s*<\//.test(xml) ? xml.replace(/(<(?:\w+:)?c\b[^>]*\st="b"[^>]*>(?:(?!<\/(?:\w+:)?c>)[\s\S])*?<(?:\w+:)?v\b[^>]*>)\s*(true|false)\s*</g, (_m, a, v) => `${a}${v === 'true' ? 1 : 0}<`) : xml);
+/** 결과가 여러 칸에 놓이는 수식(배열·데이터 표)의 범위 글 | undefined. attrs: <f>의 속성 */
+export const spillOf = (attrs) => (/\st="(?:array|dataTable)"/.test(attrs) ? /\sref="([^"]*)"/.exec(attrs)?.[1] : undefined);
 export const attrOf = (tag, name) => { const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag); return m ? decodeXml(m[1]) : undefined; };
 /** 태그의 속성 하나 바꾸기 (null이면 빼기, 없으면 넣기) */
 export function setAttr(tag, name, value) {

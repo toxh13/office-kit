@@ -1,6 +1,6 @@
 // xlsxread.mjs — xlsx 읽기 (XML에서 바로). exceljs는 칸마다 객체를 만들어 2만 행이면 몇 분이 걸리고,
 // 날짜·오류 값을 보이는 글로 주지 않는다. 여기서는 Excel에 보이는 글에 가깝게: 날짜는 2026-01-30 18:00, 오류는 #DIV/0!, 앞자리 0 서식은 채워서.
-import { attrOf, decodeXml, relsOf, splitSheet, staleZeros } from './excel-keep.mjs';
+import { attrOf, decodeXml, relsOf, spillOf, splitSheet, staleZeros } from './excel-keep.mjs';
 
 export const colNum = (letters) => [...letters].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
 export const colName = (n) => { let s = ''; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
@@ -165,7 +165,7 @@ export async function readBook(zip, { details = false } = {}) {
     const covered = coveredBy(merges);
     const cells = []; const hidden = [];
     const masters = new Map(); // 함께 쓰는 수식: 번호 → { r, c, f }
-    const slides = [];
+    const slides = []; const waits = []; // waits: 결과가 없는 배열 수식의 범위
     eachCell(item('sheetData'), ({ r, c, attrs, body }) => {
       const type = /\st="(\w+)"/.exec(attrs)?.[1] ?? 'n';
       const v = /<(?:\w+:)?v\b[^>]*>([\s\S]*?)<\/(?:\w+:)?v>/.exec(body)?.[1];
@@ -184,14 +184,17 @@ export async function readBook(zip, { details = false } = {}) {
         number = Number.isFinite(n); if (number) value = n;
         shown = number ? show[Number(/\ss="(\d+)"/.exec(attrs)?.[1] ?? 0)]?.(n, d1904) ?? String(n) : unescapeText(v);
       }
-      if (f && stale && value === 0) { shown = undefined; value = undefined; } // 계산하지 않고 적은 0
+      if (f && stale && (value === 0 || shown === 'false')) { shown = undefined; value = undefined; } // 계산하지 않고 적은 0
       const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown, ...(value === undefined ? {} : { value }), ...(type === 'str' && !f ? { arrayed: true } : {}) };
       if (f) {
+        const spill = shown === undefined && spillOf(f[1]); if (spill) waits.push(areaOf(spill));
         const si = /\ssi="(\d+)"/.exec(f[1])?.[1];
         if (f[2]) { cell.formula = decodeXml(f[2]); if (si) masters.set(si, { r, c, f: cell.formula }); } else if (si) slides.push([cell, si]);
       }
       (covered(r, c) ? hidden : cells).push(cell);
     });
+    // 배열 수식이 계산되지 않았으면 옆 칸에 남은 값은 옛 결과다
+    for (const x of waits.some(Boolean) ? cells : []) if (x.formula === null && waits.some((a) => a && x.r >= a.r1 && x.r <= a.r2 && x.c >= a.c1 && x.c <= a.c2)) Object.assign(x, { text: '', number: false, result: undefined, value: undefined });
     if (slides.length && (details || slides.some(([x]) => x.result === undefined))) {
       const { _formula } = await import('./excel.mjs');
       for (const [x, si] of slides) { const m = masters.get(si); if (m) x.formula = _formula.slideFormula(m.f, x.r - m.r, x.c - m.c); }
