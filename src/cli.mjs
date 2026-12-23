@@ -583,6 +583,7 @@ const COMMANDS = {
       r = await m.rotatePages(fileArg(rest[0]), rest[1], opt.pages ?? '', out);
     } else throw new Error(`알 수 없는 PDF 작업: ${action} (merge, extract, delete, rotate)`);
     print(`저장: ${r.output} (${r.pages}쪽)`);
+    for (const n of r.notes) print(`참고: ${n}`);
   },
 
   async convert([input, output]) {

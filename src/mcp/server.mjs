@@ -610,7 +610,7 @@ export function createServer() {
       : action === 'extract' ? await m.extractPages(files[0], pages, out)
         : action === 'delete' ? await m.deletePages(files[0], pages, out)
           : await m.rotatePages(files[0], degrees, pages, out);
-    return text(`저장: ${r.output} (${r.pages}쪽)`);
+    return text([`저장: ${r.output} (${r.pages}쪽)`, ...r.notes.map((n) => `참고: ${n}`)].join('\n'));
   }));
 
   // 형식별 전용 도구 (src/mcp/tools/*.mjs)

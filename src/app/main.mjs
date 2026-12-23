@@ -661,7 +661,8 @@ async function start() {
     if (action !== 'merge') {
       let total;
       try { total = await m.pdfPageCount(first); } catch (err) { throw fail(err.message); }
-      if (action !== 'rotate' || spec.trim()) { try { m.parsePages(spec, total); } catch (err) { throw fail(err.message, 'BAD_PAGES'); } }
+      if (action !== 'rotate' && !spec.trim()) throw fail('쪽을 하나 이상 골라 주세요', 'BAD_PAGES');
+      if (spec.trim()) { try { m.parsePages(spec, total); } catch (err) { throw fail(err.message, 'BAD_PAGES'); } }
     }
     const r = SMOKE && process.env.OFFICEKIT_SMOKE_PDFTOOLS_OUT ? { canceled: false, filePath: resolve(process.env.OFFICEKIT_SMOKE_PDFTOOLS_OUT) }
       : await dialog.showSaveDialog(winOf(hub), { title: '결과 PDF 저장', defaultPath: suggest, filters: [{ name: 'PDF 문서', extensions: ['pdf'] }] });

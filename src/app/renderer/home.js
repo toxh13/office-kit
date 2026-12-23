@@ -771,7 +771,7 @@
     try {
       const r = await call(K.pdftools.run({ action: pdft.action, inputs: pdft.action === 'merge' ? files : files.slice(0, 1), pages: $('#pdf-pages').value, degrees: $('#pdf-degrees').value }));
       if (r?.canceled) return;
-      $('#pdf-note').textContent = `저장했어요: ${baseName(r.output)} (${r.pages}쪽)`;
+      $('#pdf-note').textContent = [`저장했어요: ${baseName(r.output)} (${r.pages}쪽)`, ...(r.notes ?? [])].join(' · ');
       toast(`PDF를 저장했어요: ${baseName(r.output)} (${r.pages}쪽)`, { type: 'success', action: { label: '열기', run: () => { $('#dlg-pdf').close(); openPath(r.output); } } });
     } catch (err) { showError(err); } finally {
       pdft.busy = false;
