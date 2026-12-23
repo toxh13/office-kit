@@ -44,15 +44,22 @@ export function makeFakeElectron({ userData, documents, version = '0.0.0-test', 
     }
     send(channel, data) {
       this.sent.push({ channel, data });
-      // 편집 창 host 흉내: 닫기 전 질문에 답한다 (fake.replies: webContents id → 저장 안 한 내용 있음?)
+      // 편집 창 host 흉내: 닫기 전 질문에 답한다 (fake.replies: webContents id → 저장 안 한 내용 있음? 배열이면 물을 때마다 하나씩)
       if (channel === 'editor:request-close') {
-        setImmediate(() => emit('editor:reply', this, { id: data.id, value: fake.replies.get(this.id) ?? false }));
+        const r = fake.replies.get(this.id);
+        const value = (Array.isArray(r) ? r.shift() : r) ?? false;
+        setImmediate(() => emit('editor:reply', this, { id: data.id, value }));
       }
       // 명령: 늘 기록하고, commandAnswer가 있을 때만 그 값으로 답한다
       if (channel === 'editor:command') {
         fake.commands.push(data.command);
         if (fake.commandAnswer) {
-          setImmediate(async () => emit('editor:reply', this, { id: data.id, value: await fake.commandAnswer(this, data.command) }));
+          setImmediate(async () => {
+            const value = await fake.commandAnswer(this, data.command);
+            // 저장했으면 '바뀜 없음'이 된다
+            if (data.command === 'save' && value === true && fake.replies.get(this.id) === true) fake.replies.set(this.id, false);
+            emit('editor:reply', this, { id: data.id, value });
+          });
         }
       }
     }

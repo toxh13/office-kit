@@ -463,3 +463,27 @@ test('복구한 뒤 자동 저장·저장하면 그 사본은 지우고, 답하�
   assert.equal(left.length, 1);
   assert.equal(await hasPart(left[0].file, 'a.txt'), true);
 });
+
+test('닫기 확인창에서 저장하는 동안 고친 내용이 있으면 다시 묻는다', async (t) => {
+  const { docs, fake, mgr, open } = await rig(t);
+  const p = join(docs, '메모.docx');
+  await createBlankDocument(p);
+  const base = new Uint8Array(readFileSync(p));
+  const { wc } = await open(p);
+  let saves = 0;
+  fake.commandAnswer = async (w) => {
+    saves += 1;
+    return (await fake.invoke(w, 'editor:save', await withPart(base, `save${saves}.txt`, '1'), { reason: 'user' })).ok;
+  };
+  // 저장 → 그 사이 고침 → 취소: 닫지 않는다
+  fake.replies.set(wc.id, [true, true]);
+  fake.dialogAnswers.push(0, 2);
+  assert.equal(await mgr.close(p), false);
+  assert.equal(mgr.isOpen(p), true, '고친 내용이 있는 창을 닫지 않는다');
+  // 저장 → 그 사이 고침 → 다시 저장 → 닫힘
+  fake.replies.set(wc.id, [true, true, false]);
+  fake.dialogAnswers.push(0, 0);
+  assert.equal(await mgr.close(p), true);
+  assert.equal(saves, 3);
+  assert.equal(await hasPart(p, 'save3.txt'), true);
+});

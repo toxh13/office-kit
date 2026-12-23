@@ -1406,9 +1406,11 @@ export function createEditorManager({
     if (!alive(entry)) return true;
     if (entry.closing) return entry.closing;
     entry.closing = (async () => {
-      const answer = await ask(entry, 'editor:request-close');
-      const dirty = answer ?? entry.dirty;
-      if (dirty || convertedChanged(entry)) {
+      for (;;) {
+        const answer = await ask(entry, 'editor:request-close');
+        const dirty = answer ?? entry.dirty;
+        if (!alive(entry)) return true;
+        if (!dirty && !convertedChanged(entry)) break;
         focus(entry);
         const { response } = await dialog.showMessageBox(parentOf(entry), {
           type: 'warning', title: labelOfEntry(entry),
@@ -1417,9 +1419,12 @@ export function createEditorManager({
           buttons: ['저장', '저장 안 함', '취소'], defaultId: 0, cancelId: 2, noLink: true,
         });
         if (response === 2) return false;
-        if (response === 0) {
-          if (!(await saveForClose(entry, dirty))) return false;
-        } else if (dirty) { removeDraftFile(entry.restored); entry.restored = null; } // 복구한 내용을 버리기로 했다
+        if (response !== 0) {
+          if (dirty) { removeDraftFile(entry.restored); entry.restored = null; } // 복구한 내용을 버리기로 했다
+          break;
+        }
+        // 저장하는 동안 고친 내용은 그 파일에 없다 → 저장한 뒤 한 번 더 확인한다
+        if (!(await saveForClose(entry, dirty))) return false;
       }
       if (!alive(entry)) return true;
       const closed = new Promise((r) => entry.wc.once('destroyed', () => r(true)));

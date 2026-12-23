@@ -1235,6 +1235,8 @@ function startPage() {
       if (state.failed) return false;
       try { await bridge.closeRequest(); } catch {}
       while (state.saving > 0) await sleep(100);
+      // 저장 직후에는 앱의 '바뀜 없음'이 늦게 온다 → 저장한 것을 다시 묻지 않게 기다린다. 저장하는 동안 고친 것은 그대로 '바뀜'이다
+      while (state.appDirty && Date.now() - state.savedAt < SAVED_GRACE_MS) await sleep(100);
       return dirtyNow();
     });
 
