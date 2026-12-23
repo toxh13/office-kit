@@ -1,9 +1,9 @@
 // store.mjs — 앱 설정(JSON), 최근 파일, 원본 백업. Electron 없이도 동작하도록 폴더를 주입받는다.
 import { createHash } from 'node:crypto';
 import {
-  copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
+  closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { copyFileAtomic } from '../core/atomic.mjs';
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -15,10 +15,12 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lang: 'system',          // 화면 언어 'system'(Windows 언어) | 'ko' | 'en' | 'ja'
   chatWidth: 400,
   chatCollapsed: false,
+  tabGroups: false,        // 탭을 형식별로 묶기 (한글 → Word → Excel → PowerPoint → PDF → 기타)
   window: null,            // { x, y, width, height, maximized }
   recent: [],              // [{ path, openedAt }]
   tabSession: null,        // 지금 세션 (모양은 tab-session.mjs)
   lastTabSession: null,    // 지난 세션 (모양은 tab-session.mjs)
+  update: Object.freeze({ auto: true, lastCheck: 0, skip: '' }), // 새 버전 알림: 저절로 확인, 마지막으로 확인한 때, 건너뛴 버전
   officeEditor: { settings: {} }, // 문서·표·슬라이드 편집기가 보관하는 설정 (편집기의 state.get/set, 값마다 8KB)
 });
 
@@ -48,7 +50,9 @@ export const samePath = (a, b) => process.platform === 'win32'
 /** 임시 파일에 쓴 뒤 바꿔치기 (쓰다 끊겨도 원본이 깨지지 않게) */
 export function writeJsonAtomic(path, data) {
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  // 이름을 바꾸기 전에 디스크까지 쓴다 (전원이 끊겨도 빈 파일로 바뀌지 않게)
+  const fd = openSync(tmp, 'w');
+  try { writeFileSync(fd, JSON.stringify(data, null, 2), 'utf8'); try { fsyncSync(fd); } catch {} } finally { closeSync(fd); }
   // 백신 등이 잠깐 잡고 있으면 실패하므로 몇 번 다시 시도
   for (let i = 0; ; i++) {
     try { renameSync(tmp, path); return; } catch (err) {
@@ -58,8 +62,40 @@ export function writeJsonAtomic(path, data) {
   }
 }
 
-function readJson(path, fallback) {
-  try { return JSON.parse(readFileSync(path, 'utf8').replace(/^﻿/, '')); } catch { return fallback; }
+/**
+ * JSON 읽기. 없으면 fallback. 깨졌거나 모양(배열·객체)이 fallback과 다르면 <파일>.bad로 남기고
+ * salvage(원문) 또는 fallback — 그대로 두면 다음 저장이 덮어써 되살릴 수 없다.
+ * 잠겨서 못 읽는 것은 몇 번 다시 해 보고 strict면 던진다 (빈 것으로 알고 덮어쓰지 않게)
+ */
+function readJson(path, fallback, { salvage, strict = false } = {}) {
+  let raw;
+  for (let i = 0; ; i++) {
+    try { raw = readFileSync(path, 'utf8').replace(/^\uFEFF/, ''); break; } catch (err) {
+      if (err?.code === 'ENOENT') return fallback;
+      if (i >= 4) { if (strict) throw err; return fallback; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30 * (i + 1));
+    }
+  }
+  try {
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object' && Array.isArray(data) === Array.isArray(fallback)) return data;
+  } catch { /* 아래에서 남긴다 */ }
+  try { renameSync(path, `${path}.bad`); } catch { /* 못 남겨도 계속 */ }
+  return salvage ? salvage(raw) : fallback;
+}
+
+/** 깨진 목록 파일에서 온전한 항목({ … }, 속에 다른 묶음이 없는 것)만 되살린다 */
+function salvageEntries(raw) {
+  const out = [];
+  for (const m of raw.matchAll(/\{(?:[^{}"]|"(?:[^"\\]|\\.)*")*\}/g)) { try { out.push(JSON.parse(m[0])); } catch { /* 이 항목은 버린다 */ } }
+  return out;
+}
+
+/** 파일 이름을 max자로 줄인다 (확장자는 지키고, 두 자리 글자를 반으로 자르지 않게) */
+function shortName(name, max) {
+  if (name.length <= max) return name;
+  const ext = extname(name).slice(0, 20);
+  return name.slice(0, max - ext.length).replace(/[\uD800-\uDBFF]$/, '') + ext;
 }
 
 /** 모델 이름으로 어느 AI 것인지 짐작 (모르면 null) */
@@ -82,9 +118,21 @@ function migrate(data) {
   }
   delete data.model;
   data.models = models;
-  if (!Array.isArray(data.recent)) data.recent = [];
+  data.recent = Array.isArray(data.recent) ? data.recent.filter((r) => r && typeof r.path === 'string' && r.path) : [];
+  if (typeof data.tabGroups !== 'boolean') data.tabGroups = false; // "false" 같은 글자가 켬으로 읽히지 않게
+  data.update = cleanUpdate(data.update);
   data.officeEditor = { settings: cleanOfficeState(data.officeEditor?.settings) };
   return data;
+}
+
+/** 새 버전 알림 설정: 모양이 틀린 값은 기본값으로 */
+function cleanUpdate(raw) {
+  const base = DEFAULT_SETTINGS.update;
+  return {
+    auto: typeof raw?.auto === 'boolean' ? raw.auto : base.auto,
+    lastCheck: Number.isFinite(raw?.lastCheck) && raw.lastCheck >= 0 ? raw.lastCheck : base.lastCheck,
+    skip: typeof raw?.skip === 'string' && /^\d+\.\d+\.\d+$/.test(raw.skip) ? raw.skip : base.skip,
+  };
 }
 
 /** 저장된 Office 편집기 설정 걸러 내기 (이름 규칙·크기에 맞는 것만, 자기 속성으로) */
@@ -191,7 +239,11 @@ export function hashFile(path) { return createHash('sha1').update(readFileSync(p
 export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_BYTES } = {}) {
   mkdirSync(dir, { recursive: true });
   const indexFile = join(dir, 'index.json');
-  const load = () => readJson(indexFile, []).filter((e) => e && e.file && e.source && existsSync(join(dir, e.file)));
+  // 색인을 잃으면 '원래대로'·버전 목록이 모두 사라지므로 깨진 것은 살리고, 못 읽은 것은 덮어쓰지 않는다 (strict)
+  const load = () => {
+    const raw = readJson(indexFile, [], { salvage: (text) => { const list = salvageEntries(text); if (list.length) store(list); return list; }, strict: true });
+    return raw.filter((e) => e && typeof e.file === 'string' && e.file && typeof e.source === 'string' && e.source && existsSync(join(dir, e.file)));
+  };
   const store = (list) => writeJsonAtomic(indexFile, list);
 
   // 마지막으로 쓴 시각 (같은 내용이라 다시 쓴 백업은 usedAt이 새로워진다)
@@ -219,8 +271,9 @@ export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_B
         // 다시 쓴 백업은 가장 최근 것으로 쳐서 정리 순서에서 뒤로 보낸다
         entry.usedAt = now.getTime();
       } else {
-        let file = `${stamp(now)}-${basename(source)}`;
-        for (let i = 2; existsSync(join(dir, file)); i++) file = `${stamp(now)}-${i}-${basename(source)}`;
+        const name = shortName(basename(source), 220); // 앞에 붙는 시각·번호까지 255자를 넘지 않게
+        let file = `${stamp(now)}-${name}`;
+        for (let i = 2; existsSync(join(dir, file)); i++) file = `${stamp(now)}-${i}-${name}`;
         copyFileSync(source, join(dir, file));
         entry = { file, source, time: now.getTime(), hash, size: statSync(source).size, ...(BACKUP_REASONS.includes(reason) ? { reason } : {}) };
         list.push(entry);

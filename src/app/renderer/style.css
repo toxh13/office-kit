@@ -301,7 +301,9 @@ kbd {
 .diff-table td.old { color: var(--danger); text-decoration: line-through; }
 .diff-table td.new { color: var(--success); font-weight: 600; }
 .diff-msg { padding: 28px 8px; text-align: center; color: var(--muted); }
-.diff-foot-note { margin-right: auto; align-self: center; font-size: 12px; color: var(--muted); }
+/* 자리가 모자라면(좁은 AI 패널) 안내 글이 한 줄을 다 쓰고 단추는 아래 줄로 */
+.diff-foot-note { flex: 1 1 200px; align-self: center; font-size: 12px; color: var(--muted); }
+@media (max-width: 520px) { .diff-foot-note { flex-basis: 100%; } .diff-foot-note:empty { display: none; } }
 /* 도구 메뉴 */
 .popover.tools-pop { width: 320px; padding: 6px; }
 .tool-item { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-radius: var(--radius); background: none; color: var(--text); text-align: left; cursor: pointer; font: inherit; }
@@ -396,6 +398,30 @@ body[data-view="panel"] .chat { position: relative; }
 .zone3-bar > svg.i { width: 16px; height: 16px; flex: none; }
 .zone3-bar .z3-text { flex: 1; min-width: 0; word-break: keep-all; overflow-wrap: anywhere; user-select: text; }
 .zone3-bar .btn { flex: none; }
+
+/* 새 버전 띠 (홈 탭 위) */
+.workspace:has(> .update-bar:not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
+.update-bar {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  padding: 8px 14px; border-bottom: 1px solid var(--border);
+  background: var(--accent-soft); color: var(--text); font-size: 12.5px; line-height: 1.5;
+}
+.update-bar > svg.i { width: 16px; height: 16px; flex: none; color: var(--accent-text); }
+.update-bar .up-text { flex: 1 1 200px; min-width: 0; word-break: keep-all; overflow-wrap: anywhere; font-weight: 600; user-select: text; }
+.up-progress { flex: 0 1 180px; height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.up-fill { height: 100%; width: 0; background: var(--accent); }
+.up-percent { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+.up-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.update-notes { white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(50vh, 420px); overflow: auto; user-select: text; }
+.update-check-row { align-items: center; margin-top: 8px; }
+/* 설정의 설명은 낮은 창에서도 보인다 (새 문서 창만 접는다 — 무엇을 보내는지 적은 글이 숨지 않게) */
+.settings .check-desc { display: block; }
+/* 화면 읽기 프로그램에만 읽히는 글 */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+@media (forced-colors: active) {
+  .up-progress { border: 1px solid CanvasText; }
+  .up-fill { background: Highlight; forced-color-adjust: none; }
+}
 
 .viewer {
   position: relative;
@@ -956,7 +982,7 @@ button.st { border: 0; background: none; font: inherit; color: inherit; cursor: 
 .confirm-body ul { margin: 0 0 8px; padding-left: 1.2em; }
 .confirm-body li { margin: 3px 0; }
 .confirm-body code { font: 12px var(--mono); background: var(--code-bg); padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border); overflow-wrap: anywhere; }
-.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 22px 20px; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 14px 22px 20px; }
 
 /* 새 문서 */
 .dialog.newdoc { width: 620px; }

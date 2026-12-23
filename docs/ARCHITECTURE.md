@@ -289,6 +289,23 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
 - ESM 진입 파일에서 `await app.whenReady()`를 최상위에서 기다리면 멈춘다 → `start()`를 기다리지 않고 부른다.
 - 정리(감시 끄기·AI 대화 멈춤·미리보기 PDF 지우기)는 `will-quit`에서 한다. '끝내기'가 편집 창의 저장 확인에서 **취소**될 수 있어서 `before-quit`에서는 하지 않는다.
 
+### 새 버전 알림 (src/app/updater.mjs)
+```js
+newerThan(a, b)                                       // x.y.z 숫자만, 아니면 false
+createUpdater({ version, dir, fetch, now })           // dir = userData/updates
+  → { check() → { version, notes, asset: { name, size, sha256, url } } | null, download(release, { onProgress, signal }) → 경로,
+      recheck(release, file), clean(), due(설정 update) }
+runInstaller(file, { spawn })                         // --updated /S --force-run, 앱과 떨어뜨려
+```
+- 확인: `api.github.com/repos/toxh13/office-kit/releases/latest`만 (Node의 `fetch` — Chromium 이름 막기와 상관없음). 버전·문서·사용 정보는 보내지 않는다.
+  시작 10초 뒤와 그 뒤 한 시간마다 때를 보고 **24시간에 한 번만** 확인한다 (실패도 한 번으로 센다). 설정 `update: { auto, lastCheck, skip }`. 개발 실행·확인용 캡처는 확인하지 않는다.
+- 받기: 이름·주소가 정확히 이 저장소 릴리스의 `OfficeKit-Setup-<버전>.exe`이고 `sha256:` digest가 있어야 한다 (아니면 `BAD_RELEASE`). 넘어가는 주소는 https의
+  `github.com`·`*.githubusercontent.com`만. `.part`로 흘려 쓰며 크기·해시를 재고 맞을 때만 이름을 바꾼다 (아니면 지우고 `BAD_FILE`).
+- 채널: `update:check`·`update:download`·`update:cancel`·`update:install`·`update:skip`, 상태는 `update:state`(홈 탭에만)와 `app:init`의 `update`.
+- 설치 차례: 확인 창 → 파일 다시 확인 → `app.quit()` → `quitInOrder`(AI 확인·저장 확인·세션 확정·창 닫기)가 끝나면 `startInstaller`가 **한 번 더 확인하고** 띄운 뒤 끝낸다.
+  끝내기를 취소하면 설치도 취소한다. 못 띄우면 파일 자리를 알린다. 받은 파일은 다음 시작 때 지운다.
+- NSIS(electron-builder)는 설치 폴더에서 도는 프로세스를 **모두 강제로** 끝낸다 (이 앱, 같은 exe를 Node로 띄운 MCP 서버, rhwp.exe) → 확인 창에 적어 둔다.
+
 ### 화면 언어 (src/app/i18n)
 - 원문은 소스 안 한국어 글 그대로다. 번역은 `en.json`·`ja.json` 사전 { 한국어: 번역 } 하나로 한다 (키를 따로 두지 않는다).
 - `translate.js` (의존성 없음, 일반 스크립트·ESM 둘 다): `compile(dict, lang)` → `t(글)`. 그대로 맞추기 → 앞뒤 빈칸·줄바꿈 정리 → 틀(`{0}` 자리가 있는 키, 한국어 고정 글이 긴 것부터). 자리 글도 다시 번역한다.
@@ -326,7 +343,7 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
 - **새 창·링크**: `window.open`은 늘 거절하고 주소만 본다. 이 PC·사설망 주소(편집기 서버 포함)는 열지 않고, 바깥 http(s)·mailto는 "기본 브라우저로 열까요?"를 물은 뒤 `shell.openExternal`.
   studio의 문서 링크는 `window.open('about:blank')` 뒤 주소를 바꾸므로, `about:blank`만 숨긴 창(스크립트 끔, 같은 세션)으로 열어 주소를 바꾸려는 순간(`will-navigate`) 가로채 같은 확인을 거친 뒤 창을 없앤다.
 - **IPC** (편집 창 host의 최상위 틀에서만, 경로를 받지 않음 — 그 창이 연 파일에만 작용):
-  `editor:get-document`, `editor:save`, `editor:save-as`(main의 저장 대화상자) / `editor:dirty`, `editor:log`, `editor:close`, `editor:reply` / main → host `editor:external-change`, `editor:request-close`, `editor:command`.
+  `editor:get-document`, `editor:save`, `editor:save-as`(main의 저장 대화상자) / `editor:dirty`, `editor:log`, `editor:close`, `editor:reply`, `editor:save-start`(Office: '저장' 단추를 누름) / main → host `editor:external-change`, `editor:request-close`, `editor:command`(`save`·`save-as`·`print`·`autosave`).
 - **저장**: host가 원래 형식으로 내보냄(hwp·hwt → `exportHwp`, hwpx → `exportHwpx`) → main이 형식 서명(OLE/ZIP)·512MB·읽기 전용을 확인 → 덮어쓰기 전 백업(`getBackups` = 버전 '직접 편집 저장 전', 문서마다 최근 30개) →
   같은 폴더 임시 파일에 쓰고 fsync → 있는 파일이면 내용만 덮어 복사(파일의 ACL·하드 링크가 그대로), 새 파일이면 이름 바꾸기 (`atomicWrite`) → `onSaved(path)`.
   단축키는 `before-input-event`로 받는다 (Ctrl+S, Ctrl+Shift+S, Ctrl+W). 다른 이름으로 저장에서 확장자를 붙인 이름이 이미 있으면 다시 묻는다.
@@ -380,7 +397,9 @@ docx·xlsx·pptx를 앱 안에서 고치는 창. 한글 편집 창과 같은 틀
 - **저장**: Ctrl+S → host가 앱에 `{hid, request:'save'}` → 앱이 x2t로 원래 형식 바이트 → `file.save{reason:'user'}` → `editor:save` →
   main이 형식 확인(ZIP·`[Content_Types].xml`·주 부분) → `src/core/ooxml-fixups.mjs`(pptx 노트 테마 분리 — **필수**, xlsx 남는 테마, docx 혼자 있는 `vMerge`) →
   백업 → `atomicWrite` → `onSaved`. 고치기가 실패하면 원래 바이트를 저장하고 로그만 남긴다.
+  디스크 내용이 편집 창이 아는 것과 다르면 첫 저장은 쓰지 않고 `{canceled, conflict}`와 `editor:external-change`를 보낸다 (다시 저장하면 덮어쓴다).
 - **자동 저장**: filex 앱이 스스로 부르는 `file.save{reason:'auto'}`는 원본에 쓰지 않고 `userData/office-drafts/<경로 sha1>.<ext>`에 복구 사본만 둔다.
+  사본은 저장하거나 '버리기'·'저장 안 함'을 고를 때만 지운다. Windows를 끝낼 때(`query-session-end`)도 `saveDrafts()`가 이 사본을 남긴다.
 - **보안**: 한글 편집 창과 같은 네트워크 차단(webRequest·죽은 프록시·`disable_non_proxied_udp`·맞춤법 사전 주소) + 편집기 HTML에 CSP `sandbox allow-scripts`
   (`'unsafe-eval'`은 ONLYOFFICE가 꼭 쓰므로 네트워크 없는 opaque origin 틀 안에 가둔다). host는 편집기 틀 안에 스크립트를 넣지 않는다. 매크로·플러그인 없음.
 - **이름**: 창 제목·메뉴·기능 이름에 'ONLYOFFICE'를 쓰지 않는다. 편집기 안 로고·'정보'·filex의 아래쪽 법적 고지 줄은 그대로 둔다.

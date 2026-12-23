@@ -457,6 +457,10 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     await createBlankDocument(x, { title: 'AI 대화 전 내용' });
     await createBlankDocument(y, { title: 'AI가 고친 내용' });
     writeFileSync(docPath, readFileSync(w));
+    // 바깥에서 바뀐 뒤 첫 저장은 덮어쓰지 않고 알린다 → 다시 저장하면 덮어쓴다
+    const told = await hostCall('editor:save', new Uint8Array(readFileSync(x)));
+    assert.deepEqual(told.value, { canceled: true, conflict: true });
+    assert.equal(sha(docPath), sha(w));
     // 편집 창 저장 = 덮어쓰기 전 상태를 버전으로
     const saved = await hostCall('editor:save', new Uint8Array(readFileSync(x)));
     assert.equal(saved.ok, true, saved.error);
@@ -514,6 +518,22 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
       writeFileSync(docPath, original);
     }
     assert.equal(sha(docPath), before);
+  });
+
+  await t.test('설정 파일을 쓰지 못해도 문서는 열린다 (최근 목록만 못 남긴다)', async () => {
+    const block = join(ud, `settings.json.${process.pid}.tmp`);
+    mkdirSync(block);
+    try {
+      const r = await call('doc:open', docPath);
+      assert.equal(r.ok, true, r.error);
+      const other = join(base, '설정 잠김.hwpx');
+      await createBlankDocument(other, { title: '설정 잠김' });
+      const r2 = await call('doc:open', other);
+      assert.equal(r2.ok, true, r2.error);
+      assert.ok(await until(() => tabList().tabs.some((x) => x.path === other)));
+      for (const x of tabList().tabs.filter((y) => y.path === other)) await callAs('tabstrip', 'tabs:close', x.id);
+    } finally { rmSync(block, { recursive: true, force: true }); }
+    assert.equal((await call('doc:open', docPath)).ok, true);
   });
 
   await t.test('원래대로: 문서가 다른 프로그램에 잠겨 버전을 남기지 못하면 "열려 있어" 안내 (BACKUP_FAILED 아님)', { skip: process.platform !== 'win32' && 'Windows 전용 (파일 잠금)' }, async () => {
@@ -1419,8 +1439,15 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     await sleep(200);
     assert.equal(editorViews().length, nViews);
     assert.equal(tabList().tabs.length, nTabs);
-    const temp = (await import('node:path')).dirname(join(ud, 'converted'));
-    void temp;
+    // AI에게는 임시 사본을 고치게 하되, 새로 만드는 파일은 원본 폴더에 두게 한다 (임시 폴더는 곧 지워진다)
+    const sent = await call('ai:send', { prompt: '고쳐줘', editorOk: true });
+    assert.equal(sent.ok, true, sent.error);
+    assert.ok(await until(() => lastSent('ai:event', (e) => e.type === 'end')));
+    const tg = globalThis.__okTargets.at(-1);
+    assert.ok(tg.edit.startsWith(join(ud, 'converted')), tg.edit);
+    assert.equal(tg.outDir, docs);
+    assert.equal(tg.zone3, false);
+    assert.equal(globalThis.__okChats.at(-1).outDir, docs);
     // 첫 저장: 원본 옆 '명단.xlsx'를 고르게 하고, 그 파일을 편집하는 창이 된다
     const target = join(docs, '명단.xlsx');
     fake.saveDialogAnswers.push({ canceled: false, filePath: target });

@@ -291,7 +291,7 @@ export function createBridge({ getDoc, getTheme = () => 'light', version = '', a
     const doc = getDoc();
     if ((params.index ?? 0) !== 0) return refuse(p, id, 'not_found', '그런 파일이 없습니다');
     // reason은 filex 패치(W2)로 온다. 없으면: host가 부탁한 저장 중이면 'user', 아니면 'auto' (사용자 파일을 몰래 덮어쓰지 않는다)
-    const reason = params.reason === 'auto' || params.reason === 'user' ? params.reason : intent && !intent.consumed ? 'user' : 'auto';
+    const reason = intent?.auto ? 'auto' : params.reason === 'auto' || params.reason === 'user' ? params.reason : intent && !intent.consumed ? 'user' : 'auto';
     const it = reason === 'user' && intent && !intent.consumed && intent.port === p ? intent : null;
     if (it) it.consumed = true;
     const failWith = (code, message) => {
@@ -309,6 +309,7 @@ export function createBridge({ getDoc, getTheme = () => 'light', version = '', a
       // 복구용 사본만 (userData/office-drafts). 문서 파일은 그대로
       try {
         const r = await api.save(bytes, { reason: 'auto' });
+        if (intent?.auto && intent.port === p) { intent.wrote = true; intent.result = r; }
         if (p === port) tell('onAutoSaved', r);
         return reply(p, id, { saved: true, size: bytes.byteLength });
       } catch (err) {
@@ -382,12 +383,13 @@ export function createBridge({ getDoc, getTheme = () => 'light', version = '', a
   /**
    * 저장 부탁 (Ctrl+S, 막대 '저장', 닫기 확인창의 '저장'): 앱이 file.save로 바이트를 넘기고 {hid, result}로 답한다.
    * as: 다른 이름으로 저장 (같은 형식만, main의 저장 대화상자)
+   * auto: 복구용 사본으로만 (Windows를 끝낼 때. 문서 파일은 그대로)
    * → { ok:true, result, as } | { ok:false, canceled:true } | { ok:false, nothing:true } | { ok:false, error, shown }
    *   shown: 저장 실패를 이미 onSaveEnd로 알렸음 (화면이 두 번 알리지 않게)
    */
-  function requestSave({ as = false } = {}) {
+  function requestSave({ as = false, auto = false } = {}) {
     if (saving) return saving;
-    const it = { as: !!as, consumed: false, wrote: false, result: null, error: null, canceled: false, port };
+    const it = { as: !!as, auto: !!auto, consumed: false, wrote: false, result: null, error: null, canceled: false, port };
     intent = it;
     saving = (async () => {
       try {
@@ -1168,7 +1170,7 @@ function startPage() {
   // ── 버튼 · 단축키 ──
 
   function wireUi() {
-    $('btn-save').addEventListener('click', () => { void save(); });
+    $('btn-save').addEventListener('click', () => { try { api?.saveStart(); } catch {} void save(); });
     $('btn-about').addEventListener('click', () => openAbout());
     $('btn-panel')?.addEventListener('click', () => api?.panel?.());
     $('about-close').addEventListener('click', () => $('about').close());
@@ -1223,6 +1225,10 @@ function startPage() {
     api.onCommand(async (command) => {
       if (command === 'save') return save();
       if (command === 'save-as') return save({ as: true });
+      if (command === 'autosave') { // Windows를 끝낼 때: 묻지 않고 복구 사본만 남긴다
+        if (!state.connected || state.failed || !dirtyNow()) return false;
+        return (await bridge.requestSave({ auto: true })).ok === true;
+      }
       return false;
     });
   }

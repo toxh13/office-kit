@@ -30,9 +30,9 @@ test('표: 모든 줄의 call·kinds가 올바르고, tabstrip은 탭 줄 채널
     send: ['tabs:list'],
   });
   // 홈·패널 send 9개 (옆 창 'panel' 대신 탭 창 중계 'view:called'·AI 대상 'ai:target'), 편집 창 send 3개
-  assert.deepEqual(channelsFor(HUB_KINDS).send, ['ai:event', 'ai:target', 'batch:progress', 'doc:changed', 'doc:editor', 'doc:opened', 'menu', 'toast', 'view:called']);
+  assert.deepEqual(channelsFor(HUB_KINDS).send, ['ai:event', 'ai:target', 'batch:progress', 'doc:changed', 'doc:editor', 'doc:opened', 'menu', 'toast', 'update:state', 'view:called']);
   assert.deepEqual(channelsFor(['hwp']).send, ['editor:command', 'editor:external-change', 'editor:request-close']);
-  assert.deepEqual(channelsFor(['office']).on, ['editor:close', 'editor:dirty', 'editor:i18n', 'editor:log', 'editor:panel', 'editor:reply']);
+  assert.deepEqual(channelsFor(['office']).on, ['editor:close', 'editor:dirty', 'editor:i18n', 'editor:log', 'editor:panel', 'editor:reply', 'editor:save-start']);
   const hub = channelsFor(HUB_KINDS);
   assert.deepEqual(hub.on, ['i18n:get', 'smoke:ready', 'view:call']);
   assert.deepEqual(hub.invoke, [...hub.invoke].sort(), '정렬');

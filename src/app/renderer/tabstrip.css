@@ -14,6 +14,12 @@
   --accent-soft: #e4eaff;
   --focus: #3b5bdb;
   --warn: #b7700a;
+  /* 형식 배지 색 (style.css와 같다) */
+  --k-hwp: #1a73e8;
+  --k-word: #2b5aa8;
+  --k-ppt: #cf4a21;
+  --k-xls: #1d7a45;
+  --k-pdf: #c62828;
   --font: "Pretendard", "Pretendard Variable", "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
 }
 
@@ -31,6 +37,11 @@
     --accent-soft: #263156;
     --focus: #8ba3ff;
     --warn: #f0b35a;
+    --k-hwp: #5aa2ff;
+    --k-word: #7aa2ec;
+    --k-ppt: #f08a62;
+    --k-xls: #4fbf7f;
+    --k-pdf: #ef6b6b;
   }
 }
 
@@ -68,7 +79,8 @@ html, body {
   position: relative;
   display: flex;
   flex: 0 1 200px;
-  min-width: 72px;
+  /* 형식 배지가 있어도 이름이 몇 글자는 보이게 (넘치면 가로 스크롤) */
+  min-width: 100px;
 }
 
 .tab {
@@ -77,7 +89,7 @@ html, body {
   gap: 4px;
   width: 100%;
   min-width: 0;
-  padding: 0 28px 0 10px;
+  padding: 0 32px 0 10px;
   border: 1px solid transparent;
   border-bottom: none;
   border-radius: 6px 6px 0 0;
@@ -111,6 +123,36 @@ html, body {
 
 .dirty-dot { color: var(--warn); font-size: 10px; }
 
+/* 형식 배지 (홈 최근 목록과 같은 색, 작게) */
+.tab-kind {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--kc);
+  background: color-mix(in srgb, var(--kc) 14%, transparent);
+}
+.k-hwp { --kc: var(--k-hwp); }
+.k-word { --kc: var(--k-word); }
+.k-ppt { --kc: var(--k-ppt); }
+.k-xls { --kc: var(--k-xls); }
+.k-pdf { --kc: var(--k-pdf); }
+
+/* 형식별 묶기의 구분선 */
+.tab-sep {
+  flex: none;
+  align-self: center;
+  width: 1px;
+  height: 18px;
+  margin: 4px 4px 0;
+  background: var(--border);
+}
+
 .tab.zone3::after {
   content: "";
   flex: none;
@@ -127,15 +169,16 @@ html, body {
   position: absolute;
   top: 50%;
   right: 4px;
-  width: 20px;
-  height: 20px;
-  margin-top: -10px;
+  /* 누르는 자리 24×24px (WCAG 2.5.8) */
+  width: 24px;
+  height: 24px;
+  margin-top: -12px;
   padding: 0;
   border: none;
   border-radius: 4px;
   background: transparent;
   color: var(--muted);
-  font: 16px/20px var(--font);
+  font: 16px/24px var(--font);
   cursor: default;
 }
 
@@ -176,5 +219,7 @@ html, body {
 
 @media (forced-colors: active) {
   .tab.active { border-color: Highlight; }
+  .tab-kind { border: 1px solid CanvasText; background: Canvas; color: CanvasText; }
+  .tab-sep { background: CanvasText; }
   :focus-visible { outline-color: Highlight; }
 }

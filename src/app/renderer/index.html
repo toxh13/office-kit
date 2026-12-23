@@ -114,6 +114,20 @@
         <span class="z3-text">인터넷에서 받은 파일이에요. 편집하려면 파일 속성에서 차단을 해제한 뒤 다시 여세요.</span>
         <button class="btn" id="zone3-openapp"><svg class="i"><use href="#i-external"/></svg><span class="lbl">Windows 프로그램으로 열기</span></button>
       </div>
+      <!-- 새 버전 (홈 탭에만). 읽어 주는 글(update-live)은 띠가 숨어 있어도 있어야 바뀔 때 읽힌다. 진행률은 25%마다만 -->
+      <div class="update-bar" id="update-bar" role="group" aria-label="새 버전" hidden>
+        <svg class="i" aria-hidden="true"><use href="#i-info"/></svg>
+        <span class="up-text" id="update-text"></span>
+        <div class="up-progress" id="update-progress" role="progressbar" aria-label="설치 파일 받기" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><div class="up-fill" id="update-fill"></div></div>
+        <span class="up-percent" id="update-percent" aria-hidden="true" hidden></span>
+        <div class="up-actions">
+          <button class="btn sm" id="update-notes" aria-haspopup="dialog">바뀐 내용</button>
+          <button class="btn sm primary" id="update-get">받아서 설치</button>
+          <button class="btn sm" id="update-skip">이 버전 건너뛰기</button>
+          <button class="btn sm" id="update-cancel" hidden>취소</button>
+        </div>
+      </div>
+      <p class="sr-only" id="update-live" role="status" aria-live="polite"></p>
       <section class="viewer" id="viewer" aria-label="문서 미리보기">
         <div class="empty" id="empty">
           <div class="empty-inner">
@@ -414,6 +428,8 @@
             <button role="radio" data-theme="light">밝게</button>
             <button role="radio" data-theme="dark">어둡게</button>
           </div>
+          <h3>탭</h3>
+          <label class="check-row"><input type="checkbox" id="opt-tab-groups"><span class="check-text"><span class="check-title">탭을 형식별로 묶기</span><span class="check-desc">한글 → Word → Excel → PowerPoint → PDF 차례로 모으고 사이에 구분선을 넣어요. 새로 연 문서는 자기 형식 끝에 들어가요.</span></span></label>
           <h3>화면 언어</h3>
           <div class="segmented" id="lang-seg" role="radiogroup" aria-label="화면 언어">
             <button role="radio" data-lang="system">Windows 언어</button>
@@ -423,6 +439,9 @@
           </div>
           <p class="help">바꾸면 Office Kit를 다시 시작해야 적용돼요. AI도 고른 언어로 답해요. 편집기 안 메뉴는 한국어·영어만 있어서 일본어를 고르면 영어로 보여요.</p>
           <div class="btn-row" id="lang-restart" hidden><button class="btn sm primary" id="btn-lang-restart">지금 다시 시작</button></div>
+          <h3>새 버전</h3>
+          <label class="check-row"><input type="checkbox" id="opt-update-auto"><span class="check-text"><span class="check-title">새 버전 알림</span><span class="check-desc">하루 한 번 GitHub에서 새 버전이 나왔는지 확인해 홈 위에 알려요. 문서나 사용 정보는 보내지 않고, 저절로 설치하지 않아요.</span></span></label>
+          <div class="btn-row update-check-row"><button class="btn sm" id="btn-update-check"><svg class="i"><use href="#i-refresh"/></svg>지금 확인</button><span class="help small" id="update-check-result" role="status"></span></div>
           <h3>원본 백업</h3>
           <p class="help" data-i18n-rich>문서를 열 때·편집 창에서 저장하기 전·AI 대화 전·되돌리기 전 상태를 자동으로 복사해 둡니다 (문서마다 최근 30개). 상단의 <b>원래대로</b>(▾ 버전 목록)로 되돌릴 수 있어요.</p>
           <button class="btn sm" id="btn-open-backups"><svg class="i"><use href="#i-folder"/></svg>백업 폴더 열기</button>

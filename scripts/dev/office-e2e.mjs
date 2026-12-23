@@ -187,13 +187,29 @@ class Tracker {
 
 // ── 앱 ──────────────────────────────────────────────────
 
-/** 틀 주소 (주 창, Office host, filex 앱, 편집기) */
+/** 틀 주소 (탭 창의 홈·AI 패널·탭 줄, Office host, filex 앱, 편집기) */
 export const RE = {
-  main: /\/src\/app\/renderer\/index\.html/,
+  main: /\/src\/app\/renderer\/index\.html/, // 홈·문서 탭·AI 패널이 같은 파일
+  home: /\/src\/app\/renderer\/index\.html\?view=home/,
+  panel: /\/src\/app\/renderer\/index\.html\?view=panel/,
+  strip: /\/src\/app\/renderer\/tabstrip\.html/,
   host: /\/office-host\/host\.html/,
   app: /^http:\/\/127\.0\.0\.\d+:\d+\/office\/[^/]+\/index\.html/,
   editor: /\/office\/[^/]+\/editor\/web-apps\/apps\/\w+\/main\/index\.html/,
 };
+
+/** 가짜 AI: 실제 Claude·Codex를 절대 실행하지 않는다 (보낸 적이 있으면 로그에 남아 확인에서 걸린다) */
+export const FAKE_AI = `// office-e2e: fake AI module (never starts a real CLI)
+export async function detectProviders() { return [{ id: 'claude', name: 'Claude (e2e)', available: true, version: '0', hint: '' }]; }
+export function defaultWorkspace() { return process.env.OFFICEKIT_USER_DATA; }
+export function aiMcpEnv() { return {}; }
+export function startChat({ onEvent }) {
+  console.log('[e2e-ai] startChat');
+  const r = { sessionId: null, text: '', status: 'ok' };
+  const done = new Promise((ok) => setImmediate(() => { try { onEvent?.({ type: 'end', ...r }); } catch {} ok(r); }));
+  return { cancel: () => done, done };
+}
+`;
 
 /** 실제 앱 하나 (electron . + remote debugging, CDP 한 연결). 손으로 쓰는 확인 스크립트도 쓴다 */
 export class App {
@@ -203,7 +219,9 @@ export class App {
     const electron = (await import('electron')).default;
     this.port = await freePort();
     const env = { ...process.env, OFFICEKIT_USER_DATA: ud, OFFICEKIT_EDITOR_TEST: '1' };
-    for (const k of ['ELECTRON_RUN_AS_NODE', 'OFFICEKIT_SMOKE', 'OFFICEKIT_SMOKE_EDITOR', 'OFFICEKIT_EDITOR_VENDOR', 'OFFICEKIT_OFFICE_FONTS_MODULE', 'OFFICEKIT_AI_MODULE']) delete env[k];
+    for (const k of ['ELECTRON_RUN_AS_NODE', 'OFFICEKIT_SMOKE', 'OFFICEKIT_SMOKE_EDITOR', 'OFFICEKIT_EDITOR_VENDOR', 'OFFICEKIT_OFFICE_FONTS_MODULE']) delete env[k];
+    env.OFFICEKIT_AI_MODULE = join(ud, 'e2e-fake-ai.mjs');
+    writeFileSync(env.OFFICEKIT_AI_MODULE, FAKE_AI, 'utf8');
     // 가려진 창도 계속 그리고 타이머를 늦추지 않게 (사람이 다른 창을 써도 시험이 흔들리지 않게)
     const args = ['.', `--remote-debugging-port=${this.port}`, '--disable-features=CalculateNativeWinOcclusion', '--disable-renderer-backgrounding', '--disable-background-timer-throttling'];
     // DNS 조회 기록 (보안 7장: 이 PC 밖 이름은 풀지 않는다 — main.mjs host-resolver-rules). 끝에 netlogDns()로 본다
@@ -230,20 +248,26 @@ export class App {
       if (ti.attached || ti.type !== 'page') continue;
       await this.cdp.send('Target.attachToTarget', { targetId: ti.targetId, flatten: true }).catch(() => null);
     }
-    const main = await waitFor(() => this.t.page(RE.main) && this.t.frame(RE.main), 30_000);
-    if (!main) throw new Error('주 창을 찾지 못했습니다');
-    await waitFor(() => this.main('typeof window.officeKit?.doc?.open === "function" && document.readyState === "complete"'), 30_000);
+    const main = await waitFor(() => [RE.home, RE.panel, RE.strip].every((re) => this.t.page(re) && this.t.frame(re)), 30_000);
+    if (!main) throw new Error('탭 창(홈·AI 패널·탭 줄)을 찾지 못했습니다');
+    for (const re of [RE.home, RE.panel]) await waitFor(() => this.view(re, 'typeof window.officeKit?.doc?.open === "function" && document.readyState === "complete"'), 30_000);
     await sleep(800);
   }
 
-  main(expr) { return this.t.evalIn(RE.main, expr, { root: this.t.page(RE.main)?.sid }); }
-  /** 주 창 preload API 부르기 → value (실패면 { error, code }를 담은 Error) */
+  /** 탭 창의 뷰 하나(RE.home·RE.panel·RE.strip)에서 계산 */
+  view(re, expr) { return this.t.evalIn(re, expr, { root: this.t.page(re)?.sid }); }
+  /** 홈 preload API 부르기 → value (실패면 { error, code }를 담은 Error) */
   async api(path, ...args) {
-    const r = await this.main(`window.officeKit.${path}(...${JSON.stringify(args)})`);
+    const r = await this.view(RE.home, `window.officeKit.${path}(...${JSON.stringify(args)})`);
     if (!r?.ok) throw Object.assign(new Error(r?.error ?? `${path} 실패`), { code: r?.code ?? null });
     return r.value;
   }
-  async apiRaw(path, ...args) { return this.main(`window.officeKit.${path}(...${JSON.stringify(args)})`); }
+  /** AI 패널 preload API 부르기 → { ok, value | error, code } (ai.*와 활성 탭 문서의 버전·원래대로) */
+  panelApi(path, ...args) { return this.view(RE.panel, `window.officeKit.${path}(...${JSON.stringify(args)})`); }
+  /** 탭 줄에 보이는 그대로 → [{ name, active, dirty }] (첫째는 홈) */
+  tabs() {
+    return this.view(RE.strip, `[...document.querySelectorAll('#tabs [role="tab"]')].map((b) => ({ name: b.querySelector('.tab-name, .tab-home')?.textContent ?? '', active: b.getAttribute('aria-selected') === 'true', dirty: b.classList.contains('dirty') }))`);
+  }
 
   /** 편집 창 PowerShell 도우미 (UIA: 창 제목, 확인창 글·단추) */
   ps(action, arg = '', timeoutMs = 15_000) {
@@ -877,7 +901,9 @@ export async function runOfficeE2E(opts = {}) {
         await create.createDocument(spec.path, JUDGE_MD);
         spec.anchor = '이바다';
       } else if (method === 'blank') {
-        spec.path = join(docsDir, `새 문서.${ext}`); // 앱의 '새 문서'(doc:new edit:true)가 만든다
+        spec.path = join(docsDir, `새 문서.${ext}`);
+        rmSync(spec.path, { force: true }); // 같은 --out으로 다시 돌릴 때 지난번 파일이 남아 있지 않게
+        // 앱의 '새 문서'(doc:new edit:true)가 만든다
       } else {
         spec.path = join(docsDir, `office.${ext}`);
         spec.anchor = '최유진';
@@ -907,7 +933,7 @@ export async function runOfficeE2E(opts = {}) {
   rmSync(ud, { recursive: true, force: true });
   mkdirSync(ud, { recursive: true });
   // 주 창 미리보기는 글자만 (Word·PowerPoint를 띄우지 않게 → COM 엄격 열기와 겹치지 않음)
-  writeFileSync(join(ud, 'settings.json'), JSON.stringify({ previewMode: 'text' }));
+  writeFileSync(join(ud, 'settings.json'), JSON.stringify({ previewMode: 'text', openAction: 'edit', lang: 'ko' })); // 확인하는 글이 한국어다
 
   const app = new App({ out, log });
   report.app = { started: false };
@@ -918,7 +944,7 @@ export async function runOfficeE2E(opts = {}) {
     const init = await app.api('init');
     check('app', 'app:init: Office 편집 창 사용 가능', init?.editor?.kinds?.office?.available === true, init?.editor?.kinds?.office);
 
-    /** 문서를 주 창에 열고 편집 창을 띄운다 → Editor */
+    /** 홈에서 문서를 연다 → 편집 탭 (설정 '문서를 열면: 편집') → Editor */
     const openEditor = async (spec) => {
       const before = new Set(app.t.pages(RE.host).map((p) => p.sid));
       let r;
@@ -928,8 +954,8 @@ export async function runOfficeE2E(opts = {}) {
         if (!r?.editor) throw new Error(`새 문서 편집 창을 열지 못했습니다: ${JSON.stringify(r?.editorError)}`);
         r = r.editor;
       } else {
-        await app.api('doc.open', spec.path);
-        r = await app.api('doc.edit');
+        r = await app.api('doc.open', spec.path);
+        if (r?.mode !== 'editor') throw new Error(`편집 탭으로 열리지 않았습니다: ${JSON.stringify(r)}`);
       }
       const page = await waitFor(() => app.t.pages(RE.host).find((p) => !before.has(p.sid)), 30_000);
       if (!page) throw new Error(`편집 창(host 페이지)이 뜨지 않았습니다: ${JSON.stringify([...app.t.sessions.values()].map((x) => [x.type, x.url]))}`);
@@ -984,10 +1010,11 @@ export async function runOfficeE2E(opts = {}) {
         const titles = app.ps('titles')?.titles ?? [];
         const winTitle = titles.find((x) => x.includes(`${basename(spec.path)} - ${LABEL[spec.ext]}`)); // 주 창('<파일> - Office Kit')은 빼고
         check(g, "창 제목: '* <파일> - " + LABEL[spec.ext] + " (Office Kit)'", winTitle === `* ${basename(spec.path)} - ${LABEL[spec.ext]} (Office Kit)`, winTitle ?? titles);
-        const ai = await app.apiRaw('ai.send', { prompt: '시험: 보내지 않아야 함' });
+        const ai = await app.panelApi('ai.send', { prompt: '시험: 보내지 않아야 함' });
         check(g, 'AI 보내기 막힘 (EDITOR_DIRTY)', ai?.ok === false && ai?.code === 'EDITOR_DIRTY', ai);
-        const stEditor = await app.main('document.getElementById("st-editor")?.textContent ?? ""');
-        check(g, '주 창 상태 막대: 편집 창 열림 · 저장 안 됨', stEditor.includes(`${LABEL[spec.ext]} 창 열림 · 저장 안 됨`), stEditor);
+        const tabs1 = await app.tabs();
+        const mine = tabs1.find((x) => x.name === basename(spec.path));
+        check(g, '탭 줄: 그 문서 탭이 활성이고 저장 안 됨 점', mine?.active === true && mine.dirty === true, tabs1);
 
         // Ctrl+S
         const draft = draftPathFor(ud, spec.path);
@@ -998,6 +1025,9 @@ export async function runOfficeE2E(opts = {}) {
         d.shots.saved = await e.shot(`${g}-3-saved`);
         const titles2 = app.ps('titles')?.titles ?? [];
         check(g, '저장 뒤 창 제목에 * 없음', titles2.includes(`${basename(spec.path)} - ${LABEL[spec.ext]} (Office Kit)`), titles2);
+
+        const tabs2 = await app.tabs();
+        check(g, '저장 뒤 탭에 저장 안 됨 점 없음', tabs2.find((x) => x.name === basename(spec.path))?.dirty === false, tabs2);
 
         // readDocument(engine:'file')
         const read = await core.readDocument(spec.path);
@@ -1095,6 +1125,9 @@ export async function runOfficeE2E(opts = {}) {
 
     // 3) 흐름 (자동 저장·바깥 변경·멈춤 뒤 복구·원래대로·닫기 확인)
     if (opts.flows !== false) await runFlows({ app, report, check, ud, core, create, draftPathFor, openEditor });
+
+    // AI는 어디서도 시작되지 않았어야 한다 (가짜 AI 모듈의 로그)
+    check('app', 'AI가 시작된 적 없음', !app.stdout.includes('[e2e-ai] startChat'));
 
     // 4) 모든 편집 창 요청 모아 보기
     const all = app.t.requests.filter((r) => RE.host.test(r.rootUrl ?? '') && !r.url.includes(OUT_PROBE_MARK));
@@ -1247,24 +1280,24 @@ async function runFlows({ app, report, check, ud, core, create, draftPathFor, op
       check(g, '멈춤 뒤 복구 흐름', false, String(err?.message ?? err));
     }
 
-    // 원래대로 (주 창) — 고친 것 없을 때: 편집 창이 저절로 다시 불러옴, 파일은 처음 연 상태 버전 (버전 목록에서 고름)
+    // 원래대로 (AI 패널) — 고친 것 없을 때: 편집 창이 저절로 다시 불러옴, 파일은 처음 연 상태 버전 (버전 목록에서 고름)
     const appCtx2 = app.t.frame(RE.app, e.sid)?.ctx;
-    const openedVersion = async () => (await app.apiRaw('doc.versions'))?.value?.versions?.find((v) => v.reason === 'open')?.file;
-    const rr = await app.apiRaw('doc.restore', { file: await openedVersion() });
+    const openedVersion = async () => (await app.panelApi('doc.versions', { path }))?.value?.versions?.find((v) => v.reason === 'open')?.file;
+    const rr = await app.panelApi('doc.restore', { path, file: await openedVersion() });
     const back = await waitFor(async () => {
       const ctx = app.t.frame(RE.app, e.sid)?.ctx;
       if (!ctx || ctx === appCtx2) return false;
       return (await e.appFrame('document.documentElement.dataset.fxPhase || ""')) === 'ready' && app.t.frame(RE.editor, e.sid) && await has('처음 문단입니다');
     }, 60_000, 400);
     f.restore = { result: rr, reloaded: !!back, same: sha(path) === original };
-    check(g, "주 창 '원래대로' → 파일이 처음 내용, 편집 창이 다시 불러옴", rr?.ok && rr.value?.editorNotified === true && f.restore.same && !!back, f.restore);
+    check(g, "'원래대로' → 파일이 처음 내용, 편집 창이 다시 불러옴", rr?.ok && rr.value?.editorNotified === true && f.restore.same && !!back, f.restore);
     await sleep(1000);
     await e.closeTips();
 
     // 원래대로 — 고친 것 있을 때: 띠
     await typeAtEnd('되돌리기 전 편집');
     await e.waitDirty(true);
-    const rr2 = await app.apiRaw('doc.restore', { file: await openedVersion() });
+    const rr2 = await app.panelApi('doc.restore', { path, file: await openedVersion() });
     const b2 = await waitFor(async () => { const s = await e.state(); return s.banner === 'changed' ? s : null; }, 15_000);
     check(g, "고친 뒤 '원래대로' → 띠 '주 창에서 문서를 원래대로 되돌렸습니다'", rr2?.ok && !!b2 && b2.bannerText.includes('원래대로 되돌렸습니다'), b2?.bannerText ?? rr2);
     await e.host('window.__officeTest.bannerAction("다시 불러오기")');
@@ -1305,8 +1338,8 @@ async function runFlows({ app, report, check, ud, core, create, draftPathFor, op
     const c3 = app.ps('dialog', '저장 안 함', 15_000);
     const closed3 = await e.waitClosed(30_000);
     check(g, "'저장 안 함' → 닫히고 파일 그대로", c3?.clicked === '저장 안 함' && closed3 && sha(path) === before3, { clicked: c3?.clicked, closed: closed3 });
-    const st = await app.main('document.getElementById("st-editor")?.hidden');
-    check(g, '편집 창을 닫으면 주 창 상태 막대에서 사라짐', st === true, st);
+    const tabs = await app.tabs();
+    check(g, '편집 탭을 닫으면 탭 줄에서 사라지고 홈이 보임', tabs.length === 1 && tabs[0].active && tabs[0].name === '홈', tabs);
   } catch (err) {
     f.error = String(err?.stack ?? err);
     check(g, '흐름이 끝까지 돎', false, f.error.slice(0, 600));

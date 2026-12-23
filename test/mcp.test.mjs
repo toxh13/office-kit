@@ -3,6 +3,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PDFDocument } from 'pdf-lib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { MANUSCRIPT, COM_TESTS, ROOT, tempDir, isPng, pngSize } from './helpers/fixtures.mjs';
@@ -502,6 +503,26 @@ describe('HWPX 일괄 변환도 읽기 제한·네트워크 경로 차단을 지
     await fails('office_hwpx_batch', { paths: [dir], report: csv }, /이미 있는 파일/);
     assert.equal(readFileSync(csv, 'utf8'), '원래 내용');
   });
+
+  test('hwpx_batch: 제한 모드에서 결과가 이미 있는 것은 건너뛰고 나머지는 바꾼다 (전체를 막지 않는다)', async () => {
+    const root = tmp.path('batch-partial');
+    mkdirSync(root, { recursive: true });
+    copyFileSync(sample, join(root, '하나.hwp'));
+    copyFileSync(sample, join(root, '둘.hwp'));
+    writeFileSync(join(root, '하나.hwpx'), '있던 결과', 'utf8');
+    const { client: c } = await connect([SERVER], {
+      OFFICEKIT_WRITE_ROOTS: JSON.stringify([root]), OFFICEKIT_READ_ROOTS: JSON.stringify([root]),
+      OFFICEKIT_EDIT_FILES: JSON.stringify([join(root, '열린.hwpx')]),
+    });
+    let r;
+    try {
+      r = await c.callTool({ name: 'office_hwpx_batch', arguments: { paths: [root] } }, undefined, { timeout: 120_000 });
+    } finally { await c.close(); }
+    assert.ok(!r.isError, textOf(r));
+    assert.match(textOf(r), /건너뜀 1/);
+    assert.ok(existsSync(join(root, '둘.hwpx')));
+    assert.equal(readFileSync(join(root, '하나.hwpx'), 'utf8'), '있던 결과');
+  });
 });
 
 describe('앱 안 AI 대화: 읽기 재료(OFFICEKIT_READ_FILES)', () => {
@@ -526,6 +547,49 @@ describe('앱 안 AI 대화: 읽기 재료(OFFICEKIT_READ_FILES)', () => {
     const run = (name, args) => c.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
     try { return await fn(run); } finally { await c.close(); }
   }
+
+  test('EDIT_FILES의 문서는 저장 폴더 밖(바꿔 연 임시 사본)이어도 고치고, 그 폴더의 다른 파일은 거절', async () => {
+    const tempDir = join(base, 'converted'); mkdirSync(tempDir, { recursive: true });
+    const copy = join(tempDir, '사본.docx');
+    await ok('office_create', { output: copy, markdown: '# 제목\n\n본문', overwrite: true });
+    await withEnv({ OFFICEKIT_WRITE_ROOTS: J([editDir]), OFFICEKIT_READ_ROOTS: J([editDir]), OFFICEKIT_EDIT_FILES: J([copy]), OFFICEKIT_READ_FILES: J([copy]) }, async (run) => {
+      let r = await run('office_replace', { path: copy, replacements: [{ find: '본문', replace: '고침' }], engine: 'file' });
+      assert.ok(!r.isError, textOf(r));
+      r = await run('office_create', { output: join(tempDir, '새.docx'), markdown: '# 새' });
+      assert.equal(r.isError, true);
+      assert.match(textOf(r), /폴더 안에만 저장/);
+      r = await run('office_create', { output: join(editDir, '원본 옆 새 문서.docx'), markdown: '# 새' });
+      assert.ok(!r.isError, textOf(r));
+    });
+  });
+
+  test('실패한 도구가 쓰려던 이름은 만든 파일로 치지 않는다 (나중에 생긴 남의 파일을 덮어쓰지 않게)', async () => {
+    const later = join(editDir, '나중.pdf');
+    await withEnv({ OFFICEKIT_WRITE_ROOTS: J([editDir]), OFFICEKIT_READ_ROOTS: J([editDir]), OFFICEKIT_EDIT_FILES: J([공문]) }, async (run) => {
+      let r = await run('office_pdf_tools', { action: 'extract', paths: [공문], pages: '1', output: later });
+      assert.equal(r.isError, true, textOf(r));
+      const pdf = await PDFDocument.create(); pdf.addPage();
+      const mine = Buffer.from(await pdf.save());
+      writeFileSync(later, mine); // 그 사이 사용자가 같은 이름으로 만든 파일
+      const src = join(editDir, '원본.pdf'); writeFileSync(src, mine);
+      r = await run('office_pdf_tools', { action: 'extract', paths: [src], pages: '1', output: later, overwrite: true });
+      assert.equal(r.isError, true, '덮어쓰지 않는다');
+      assert.match(textOf(r), /열린 문서와 이번에 새로 만든 파일만/);
+      assert.deepEqual(readFileSync(later), mine);
+    });
+  });
+
+  test("'..'으로 시작하는 폴더 이름도 허용 폴더 안으로 본다", async () => {
+    const dir = join(editDir, '..메모'); mkdirSync(dir, { recursive: true });
+    const f = join(dir, '메모.docx');
+    await ok('office_create', { output: f, markdown: '# 메모', overwrite: true });
+    await withEnv({ OFFICEKIT_WRITE_ROOTS: J([editDir]), OFFICEKIT_READ_ROOTS: J([editDir]), OFFICEKIT_EDIT_FILES: J([공문]) }, async (run) => {
+      let r = await run('office_read', { path: f });
+      assert.ok(!r.isError, textOf(r));
+      r = await run('office_read', { path: join(editDir, '..', 'mat', '비밀.docx') });
+      assert.equal(r.isError, true, '진짜 바깥은 그대로 거절');
+    });
+  });
 
   test('READ_FILES: 다른 폴더의 재료 파일은 읽고, 그 폴더의 다른 파일은 거절', async () => {
     await withEnv({ OFFICEKIT_WRITE_ROOTS: J([editDir]), OFFICEKIT_READ_ROOTS: J([editDir]), OFFICEKIT_EDIT_FILES: J([공문]), OFFICEKIT_READ_FILES: J([공문, 명단]) }, async (run) => {

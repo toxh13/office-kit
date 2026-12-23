@@ -425,3 +425,77 @@ test('previewFiles: 다른 탭이 만드는 중인 PDF(주인 없음)는 실행 
   assert.deepEqual(readdirSync(dir), [], '시작·끝낼 때는 남은 것까지 모두 지운다');
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('설정: 깨진 settings.json은 지우지 않고 settings.json.bad로 남긴다', () => {
+  const dir = tmp();
+  writeFileSync(join(dir, 'settings.json'), '{ "theme": "dark", 깨짐');
+  const s = createSettings(dir);
+  assert.equal(s.get('theme'), DEFAULT_SETTINGS.theme);
+  s.set({ chatWidth: 500 });
+  assert.equal(readFileSync(join(dir, 'settings.json.bad'), 'utf8'), '{ "theme": "dark", 깨짐');
+  assert.equal(createSettings(dir).get('chatWidth'), 500);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('설정: 모양이 이상한 최근 파일 항목은 거른다', () => {
+  const dir = tmp();
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ recent: [null, 3, {}, { path: 5 }, { path: '' }, { path: join(dir, 'a.docx'), openedAt: 1 }] }));
+  const s = createSettings(dir);
+  assert.deepEqual(s.get('recent').map((r) => r.path), [join(dir, 'a.docx')]);
+  s.addRecent(join(dir, 'b.docx'));
+  assert.equal(s.get('recent').length, 2);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('백업: 색인이 깨져도 읽을 수 있는 항목을 살리고, 깨진 파일은 .bad로 남긴다', () => {
+  const dir = tmp();
+  const a = join(dir, 'a.docx'); const b = join(dir, 'b.docx');
+  writeFileSync(a, 'A1'); writeFileSync(b, 'B1');
+  const bdir = join(dir, 'backups');
+  let store = createBackups(bdir);
+  store.backup(a, new Date(2026, 0, 1), { reason: 'open' });
+  store.backup(b, new Date(2026, 0, 2));
+  const index = join(bdir, 'index.json');
+  const raw = readFileSync(index, 'utf8');
+  writeFileSync(index, raw.slice(0, raw.lastIndexOf('}') - 20)); // 쓰다 끊긴 파일: 마지막 항목만 못 읽는다
+  store = createBackups(bdir);
+  assert.equal(store.list(a).length, 1, '앞 항목은 살아 있다');
+  writeFileSync(a, 'A2');
+  store.backup(a, new Date(2026, 0, 3));
+  assert.equal(createBackups(bdir).list(a).length, 2);
+  assert.ok(existsSync(`${index}.bad`));
+  // 배열이 아닌 색인
+  writeFileSync(index, '{}');
+  assert.deepEqual(createBackups(bdir).list(a), []);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('백업: 긴 파일 이름도 백업하고 확장자를 지킨다', () => {
+  const dir = tmp();
+  const src = join(dir, `${'가'.repeat(120)}${'😀'.repeat(60)}.docx`); // 이름 245자
+  writeFileSync(src, 'x');
+  const store = createBackups(join(dir, 'backups'));
+  const e1 = store.backup(src, new Date(2026, 0, 1));
+  writeFileSync(src, 'y');
+  const e2 = store.backup(src, new Date(2026, 0, 1));
+  assert.notEqual(e1.file, e2.file);
+  for (const e of [e1, e2]) {
+    assert.ok(e.file.length <= 255, String(e.file.length));
+    assert.match(e.file, /\.docx$/);
+    assert.ok(e.file.isWellFormed(), '그림 글자를 반으로 자르지 않는다');
+    assert.ok(existsSync(join(dir, 'backups', e.file)));
+  }
+  assert.equal(store.list(src).length, 2);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+
+// Regression: settings.json의 tabGroups가 "false" 같은 문자열이면 !!로 켜짐 (ship review 2026-12-06)
+test('설정: tabGroups는 불러올 때 true/false가 아니면 꺼짐', () => {
+  for (const [saved, want] of [['false', false], ['true', false], [1, false], [null, false], [true, true], [false, false]]) {
+    const dir = tmp();
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ tabGroups: saved }));
+    assert.equal(createSettings(dir).get('tabGroups'), want, JSON.stringify(saved));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
