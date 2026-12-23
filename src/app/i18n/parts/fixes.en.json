@@ -94,5 +94,15 @@
  "새 쪽 번호": "New page number",
  "숨은 설명": "Hidden comment",
  "쪽 번호": "Page number",
- "책갈피": "Bookmark"
+ "책갈피": "Bookmark",
+ "\n(멀리 떨어진 칸 — {0})": "\n(Far-away cells — {0})",
+ "--- 시트 {0} ---{1}\n{2}{3}": "--- Sheet {0} ---{1}\n{2}{3}",
+ "가리지 못하고 남은 것이 있어요. 시트 이름이나 안에 든 개체처럼 가릴 수 없는 곳이에요. 사본을 열어 직접 고쳐 주세요.": "Some items could not be masked. They are in places Office Kit can't change, such as sheet names or embedded objects. Open the copy and fix them yourself.",
+ "머리글·바닥글": "Header and footer",
+ "본문": "Body text",
+ "슬라이드 {0}: {1}": "Slide {0}: {1}",
+ "슬라이드 노트": "Slide notes",
+ "원본의 입력 칸(양식)은 결과에서 채울 수 없습니다. 적혀 있던 값은 그대로 보입니다": "Form fields from the original can't be filled in the result. Values already entered are still shown",
+ "원본의 책갈피(목차)는 결과에 넣지 못했습니다": "Bookmarks (outline) from the original were not carried over to the result",
+ "원본의 첨부 파일은 결과에 넣지 못했습니다": "Attachments from the original were not carried over to the result"
 }

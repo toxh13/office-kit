@@ -105,7 +105,7 @@ const inDecimal = (m, text) => /^\d+$/.test(m[0]) && /\d\.$/.test(text.slice(Mat
 const TAIL = '(?!\\d|-\\d)';
 const rx = (body, flags = 'g') => new RegExp(body, flags);
 const AREA = '(?:2|[3-6][1-5]|70|50\\d)';
-const REGIONS = '(?:서울|부산|대구|인천|광주|대전|울산|세종|경기(?:남부|북부)?|강원|충북|충남|전북|전남|경북|경남|제주)';
+const REGIONS = /(?<![가-힣])(?:서울|부산|대구|인천|광주|대전|울산|세종|경기(?:남부|북부)?|강원|충북|충남|전북|전남|경북|경남|제주)/.source;
 
 // 각 규칙: re(전역), type(값 → 종류|null), mask(값 → 가린 글)
 const RULES = [
@@ -145,7 +145,7 @@ const RULES = [
     mask: maskPassport,
   },
   { // 운전면허 11-12-123456-12 / 서울 12-123456-12
-    re: rx(`(?:${HEAD}(?:1[1-9]|2[0-8])-|(?<![가-힣])${REGIONS}${W}?-?${W}?)\\d{2}-\\d{6}-\\d{2}${TAIL}`),
+    re: rx(`(?:${HEAD}(?:1[1-9]|2[0-8])-|${REGIONS}${W}?-?${W}?)\\d{2}-\\d{6}-\\d{2}${TAIL}`),
     type: () => 'license',
     mask: (v) => (/^\d/.test(v) ? maskDigits(v, 4, 2) : maskDigits(v, 2, 2)),
   },
