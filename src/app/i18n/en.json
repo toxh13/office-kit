@@ -382,6 +382,8 @@
  "놓으면 바로 열어요": "Drop to open",
  "누름틀": "Field",
  "누름틀 삽입": "Insert field",
+ "누름틀 자리를 지키며 바꿀 수 없어 저장하지 않았습니다. 찾을 글이 누름틀 하나 안에 들어가게 나누어 바꾸거나, 누름틀 채우기를 쓰세요": "Not saved, because the text could not be replaced without moving a form field. Split the search text so that it stays inside one field, or fill the fields instead",
+ "누름틀 채우기": "Filling form fields",
  "누름틀·필드": "Fields",
  "눌러서 {0} 보기": "Click to view {0}",
  "다룰": "handle",

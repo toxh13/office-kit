@@ -39,3 +39,23 @@ export const captioned = (cell, cap) => table(cell).replace('<hp:inMargin', `${c
 export const autoNum = (type = 'TABLE') => `<hp:ctrl><hp:autoNum num="1" numType="${type}"><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar="" supscript="0"/></hp:autoNum></hp:ctrl>`;
 export const memo = (text, on) => '<hp:ctrl><hp:fieldBegin id="31" type="MEMO" name="" editable="0" dirty="0" zorder="-1" fieldid="32"><hp:parameters cnt="1" name=""><hp:stringParam name="Author">홍</hp:stringParam></hp:parameters>'
   + `${sub(p(t(text)))}</hp:fieldBegin></hp:ctrl>${t(on)}<hp:ctrl><hp:fieldEnd beginIDRef="31" fieldid="32"/></hp:ctrl>`;
+let fieldNo = 100;
+/** 누름틀 (type을 바꾸면 하이퍼링크 등) */
+export const field = (name, inner, type = 'CLICK_HERE', command = `Clickhere:set:44:Direction:wstring:2:${name} HelpState:wstring:0:  `) => {
+  const id = ++fieldNo;
+  return `<hp:ctrl><hp:fieldBegin id="${id}" type="${type}" name="${name}" editable="1" dirty="0" zorder="-1" fieldid="${id}"><hp:parameters cnt="2" name=""><hp:integerParam name="Prop">9</hp:integerParam><hp:stringParam name="Command">${command}</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl>`
+    + `${inner}<hp:ctrl><hp:fieldEnd beginIDRef="${id}" fieldid="${id}"/></hp:ctrl>`;
+};
+/** 구역 끝에 문단들을 붙이는 edit */
+export const append = (...paras) => (xml) => xml.replace('</hs:sec>', () => `${paras.join('')}</hs:sec>`);
+/** 구역 XML들의 글: 누름틀 시작 '[' 끝 ']', 자동 번호 '#', 문단 끝 '|' */
+export const flowOf = (xmls) => {
+  let out = ''; let inText = false;
+  for (const [, close, tag, empty, chars] of xmls.join('').matchAll(/<(\/?)hp:(\w+)[^>]*?(\/?)>|<[^>]*>|([^<]+)/g)) {
+    if (tag === 't') inText = !close && !empty;
+    else if (chars) out += inText ? chars : '';
+    else if (close) out += tag === 'p' ? '|' : '';
+    else out += { autoNum: '#', fieldBegin: '[', fieldEnd: ']', lineBreak: '\n', tab: '\t' }[tag] ?? '';
+  }
+  return out;
+};
