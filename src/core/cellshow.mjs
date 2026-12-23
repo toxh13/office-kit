@@ -25,7 +25,7 @@ function parse(code) {
   const sections = [{ tokens: [], cond: null, locale: '' }];
   let s = sections[0];
   const push = (t, v) => s.tokens.push({ t, v });
-  const re = /"([^"]*)"?|\\(.)|_(.)|\*(.)|\[([^\]]*)\]|(;)|(General)|(AM\/PM|A\/P|오전\/오후)|(y+|m+|d+|a{3,}|h+|s+)|((?<=[0#?.,])E[+-])|(e+|g+)|([0#?])|([.,%@/])|([\s\S])/giu;
+  const re = /"([^"]*)"?|\\(.)|_(.)|\*(.)|\[([^\]]*)\]|(;)|(General|G\/표준)|(AM\/PM|A\/P|오전\/오후)|(y+|m+|d+|a{3,}|h+|s+|b{2,4})|((?<=[0#?.,])E[+-])|(e+|g+)|([0#?])|([.,%@/])|([\s\S])/giu;
   for (const m of String(code).matchAll(re)) {
     const [, quoted, escaped, space, fill, bracket, semi, general, ampm, date, sci, era, digit, mark, other] = m;
     if (quoted !== undefined) push('lit', quoted);
@@ -71,6 +71,8 @@ function pick(sections, n) {
     const hit = list.find((s) => s.cond && COMPARE[s.cond.op](n, s.cond.n)) ?? list.find((s) => !s.cond) ?? list[list.length - 1];
     // 음수만 받는 조건([<0], [<=-1], [=-5])이면 서식이 부호를 대신 나타낸다
     const { op, n: at } = hit.cond ?? {};
+    // 첫 조건이 0 이상(초과)이면 조건 없는 둘째 구획은 음수 구획이다: [>=0]0;(0)
+    if (hit === list[1] && !hit.cond && /^>=?$/.test(list[0].cond?.op) && list[0].cond.n === 0) return { section: hit, minus: false };
     return { section: hit, minus: n < 0 && !(op === '<' ? at <= 0 : (op === '<=' || op === '=') && at < 0) };
   }
   if (n < 0 && list[1]) return { section: list[1], minus: false };
@@ -121,6 +123,7 @@ function dateText(serial, { tokens, locale }, date1904) {
       else out += v.length === 3 ? (pm ? v[2] : v[0]) : pm ? 'PM' : 'AM';
     } else if (t === 'era') out += v[0] === 'e' ? String(y) : ''; // e는 해, g는 연호 (한국어에서는 비어 있다)
     else if (t !== 'date') out += v;
+    else if (v[0] === 'b') out += v.length > 2 ? String(y + 543) : pad((y + 543) % 100, 2); // 불기
     else if (v[0] === 'y') out += v.length > 2 ? String(y) : pad(y % 100, 2);
     else if (v[0] === 'h') out += pad(half ? H % 12 || 12 : H, Math.min(v.length, 2));
     else if (v[0] === 's') out += pad(S, Math.min(v.length, 2));
@@ -240,7 +243,7 @@ function numberText(n, { tokens }) {
 export function showValue(value, code, { date1904 = false } = {}) {
   if (value === null || value === undefined) return '';
   if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
-  const plain = !code || /^(general|@)$/i.test(code);
+  const plain = !code || /^(general|G\/표준|@)$/i.test(code);
   if (typeof value !== 'number') {
     if (plain) return String(value);
     const sections = parse(code);
@@ -250,7 +253,7 @@ export function showValue(value, code, { date1904 = false } = {}) {
   if (plain) return general(value);
   const sections = parse(code);
   const { section, minus } = pick(sections, value);
-  if (section.tokens.some((t) => t.t === 'date' || t.t === 'elapsed' || t.t === 'ampm') || /^F[48]00$/.test(section.locale)) {
+  if (section.tokens.some((t) => t.t === 'date' || t.t === 'elapsed' || t.t === 'ampm' || (t.t === 'era' && !section.tokens.some((x) => x.t === 'digit'))) || /^F[48]00$/.test(section.locale)) {
     return value < 0 || value >= (date1904 ? 2957004 : 2958466) ? general(value) : dateText(value, section, date1904).trim();
   }
   if (section.tokens.some((t) => is(t, '@'))) return general(value); // 글 서식("No."@)은 숫자에 쓰지 않는다
