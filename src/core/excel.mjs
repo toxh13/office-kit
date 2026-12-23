@@ -228,7 +228,8 @@ export function scanRefs(f) {
     }
     if (WORDCH.test(ch) || ch === '\\') {
       RE_SHEET.lastIndex = i;
-      const s = RE_SHEET.exec(f);
+      let s = RE_SHEET.exec(f);
+      if (s && /^[A-Za-z]{1,3}\d{1,7}:/.test(s[1])) s = null; // A2:시트!B5는 여러 시트가 아니라 칸 주소로 시작한다 (그런 시트 이름은 따옴표로 적는다)
       if (s) {
         const r = matchRef(f, RE_SHEET.lastIndex);
         if (r) { out.push({ start: i, prefixEnd: RE_SHEET.lastIndex, end: r.end, sheet: s[1], ref: r.ref }); i = r.end; continue; }
@@ -243,14 +244,14 @@ export function scanRefs(f) {
   }
   return joinSpans(f, out);
 }
-/** 시트1!A2:시트1!B5 → 범위 하나로 (따로 옮기면 가장자리를 지울 때 한쪽만 #REF!가 된다) */
+/** 시트1!A2:시트1!B5, A2:시트1!B5 → 범위 하나로 (따로 옮기면 가장자리를 지울 때 한쪽만 #REF!가 된다). tail: 뒤 주소에만 적힌 시트 */
 function joinSpans(f, toks) {
   const out = [];
   for (const t of toks) {
     const p = out.at(-1);
-    if (p && t.sheet !== null && !t.external && p.end === t.start - 1 && f[p.end] === ':' && p.ref.single && t.ref.single && p.ref.kind === 'area' && sameName(p.sheet, t.sheet)
+    if (p && t.sheet !== null && !t.external && p.end === t.start - 1 && f[p.end] === ':' && p.ref.single && t.ref.single && p.ref.kind === 'area' && (p.sheet === null || sameName(p.sheet, t.sheet))
       && p.ref.r1 <= t.ref.r1 && p.ref.c1 <= t.ref.c1) {
-      out[out.length - 1] = { ...p, end: t.end, ref: { ...p.ref, c2: t.ref.c1, r2: t.ref.r1, single: false, a: [p.ref.a[0], p.ref.a[1], t.ref.a[0], t.ref.a[1]] } };
+      out[out.length - 1] = { ...p, end: t.end, ...(p.sheet === null ? { tail: t.sheet, tailText: f.slice(t.start, t.prefixEnd) } : {}), ref: { ...p.ref, c2: t.ref.c1, r2: t.ref.r1, single: false, a: [p.ref.a[0], p.ref.a[1], t.ref.a[0], t.ref.a[1]] } };
     } else out.push(t);
   }
   return out;
@@ -265,6 +266,8 @@ function refText(r) {
 }
 
 /** 참조마다 fn(token) → 새 참조 글자(문자열) | undefined(그대로) 로 바꾼 수식 */
+/** 옮긴 범위 하나의 글 (뒤 주소에 적힌 시트 이름은 그대로) */
+const spanText = (t, r) => (t.tailText ? refText(r).replace(':', () => `:${t.tailText}`) : refText(r));
 function mapRefs(f, fn) {
   if (typeof f !== 'string' || !f) return f;
   const toks = scanRefs(f);
@@ -319,10 +322,10 @@ function moveRef(r, mv) {
 /** target 시트의 행·열이 바뀔 때 수식 고치기 (home: 수식이 있는 시트 — 시트 이름 없는 참조의 주인) */
 function shiftFormula(f, home, target, mv) {
   return mapRefs(f, (t) => {
-    if (!sameName(t.sheet ?? home, target)) return undefined;
+    if (!sameName(t.sheet ?? home, target) || (t.tail && !sameName(t.tail, target))) return undefined;
     const nr = moveRef(t.ref, mv);
     const prefix = f.slice(t.start, t.prefixEnd);
-    return nr ? prefix + refText(nr) : `${prefix}#REF!`;
+    return nr ? prefix + spanText(t, nr) : `${prefix}#REF!`;
   });
 }
 
@@ -335,7 +338,7 @@ function slideFormula(f, dr, dc) {
     if (r.kind !== 'cols') { if (!r.a[1]) r.r1 += dr; if (!r.a[3]) r.r2 += dr; }
     const bad = (r.kind !== 'rows' && (r.c1 < 1 || r.c2 < 1 || r.c1 > MAX_COL || r.c2 > MAX_COL))
       || (r.kind !== 'cols' && (r.r1 < 1 || r.r2 < 1 || r.r1 > MAX_ROW || r.r2 > MAX_ROW));
-    return f.slice(t.start, t.prefixEnd) + (bad ? '#REF!' : refText(r));
+    return f.slice(t.start, t.prefixEnd) + (bad ? '#REF!' : spanText(t, r));
   });
 }
 
@@ -573,7 +576,7 @@ function sheetRef(v) {
 // 표·이름 정의에 쓰는 이름
 function definedNameOk(s) {
   return s.length <= 255 && /^[A-Za-z_\\\u00A0-\uFFFF][\w.\\\u00A0-\uFFFF]*$/.test(s)
-    && !/^[A-Za-z]{1,3}\d{1,7}$/.test(s) && !/^[RrCc]$/.test(s) && !/^[Rr]\d*[Cc]\d*$/.test(s);
+    && !/^[A-Za-z]{1,3}\d{1,7}$/.test(s) && !/^(?:[RrCc]|true|false)$/i.test(s) && !/^[Rr]\d*[Cc]\d*$/.test(s);
 }
 function areaArg(v, what = 'range', { single = false, multi = false } = {}) {
   const a = parseArea(v);
@@ -1810,14 +1813,95 @@ function moveArea(a, mv) {
   return out;
 }
 
-/** 규칙(조건부 서식·입력 제한) 수식은 범위의 왼쪽 위 칸 기준이다 → 그 칸이 지워지면 남은 첫 칸 기준으로 다시 맞춘 뒤 옮긴다 */
-function ruleMover(before, after, mv, shift) {
-  const key = mv.axis === 'row' ? 'r1' : 'c1';
-  const from = Math.min(...before.map((a) => a[key])); const to = Math.min(...after.map((a) => a[key]));
-  const cell = !mv.del ? from : to < mv.at ? to : to + mv.count; // 남는 칸의 원래 자리
-  const slide = (f, n) => (mv.axis === 'row' ? slideFormula(f, n, 0) : slideFormula(f, 0, n));
-  return (f) => slide(shift(slide(f, cell - from)), to - mv.idx(cell));
+/**
+ * 규칙(조건부 서식·입력 제한)을 칸마다 옮긴 결과대로 가른다: 보던 칸이 지워진 셀만 따로 빼고 나머지는 규칙이 산다 (Excel과 같다).
+ * 수식은 범위의 왼쪽 위 칸 기준이다. areas: 옮기기 전 범위, fs: 수식들, shift: 수식의 참조 옮기기, stay: 규칙은 다른 시트에 있어 움직이지 않는다
+ * → [{ areas, fs }] (남은 칸이 없으면 [])
+ */
+function splitRule(areas, fs, mv, shift, stay = false) {
+  const [k1, k2, x1, x2, end] = mv.axis === 'row' ? ['r1', 'r2', 'c1', 'c2', MAX_ROW] : ['c1', 'c2', 'r1', 'r2', MAX_COL];
+  const slide = (f, along, cross = 0) => (mv.axis === 'row' ? slideFormula(f, along, cross) : slideFormula(f, cross, along));
+  const base = Math.min(...areas.map((a) => a[k1])); const cross = Math.min(...areas.map((a) => a[x1]));
+  const idx = stay ? (i) => i : mv.idx; const { at, count } = mv;
+  // 옮긴 결과가 달라질 수 있는 자리에서만 나눈다
+  const cuts = new Set(stay ? [] : [at, at + count]);
+  const [n1, n2] = mv.axis === 'row' ? [1, 3] : [0, 2];
+  for (const f of fs) {
+    for (const { ref } of scanRefs(f)) {
+      if (ref.kind === (mv.axis === 'row' ? 'cols' : 'rows')) continue;
+      for (const [v, fixed] of [[ref[k1], ref.a[n1]], [ref[k2], ref.a[n2]]]) {
+        if (fixed || !v) continue;
+        const d = v - base;
+        for (const p of [at - d, at + count - d, 1 - d, end + 1 - d]) cuts.add(p);
+        // 범위의 끝이 지운 자리에 걸리면 줄어드는 만큼이 칸마다 다르다
+        if (mv.del && !ref.single && count <= 200) for (let i = at - d; i < at + count - d; i++) cuts.add(i);
+      }
+    }
+  }
+  const points = [...cuts].sort((a, b) => a - b);
+  const segs = [];
+  areas.forEach((a, n) => {
+    const starts = [a[k1], ...points.filter((p) => p > a[k1] && p <= a[k2])];
+    starts.forEach((from, i) => {
+      const to = (starts[i + 1] ?? a[k2] + 1) - 1; const j1 = idx(from);
+      if (j1 === null || j1 > end) return;
+      const whole = a[k1] === 1 && a[k2] === end && to === end;
+      segs.push({ n, from, j1, j2: whole ? end : Math.min(idx(to), end) });
+    });
+  });
+  segs.sort((a, b) => a.from - b.from || a.n - b.n);
+  const groups = [];
+  for (const s of segs) {
+    const forms = fs.map((f) => shift(slide(f, s.from - base)));
+    const g = groups.find((x) => forms.every((f, i) => slide(x.fs[i], s.j1 - x.from) === f));
+    if (g) g.parts.push(s); else groups.push({ from: s.j1, fs: forms, parts: [s] });
+  }
+  if (!groups.length) return [];
+  const lead = (g, to) => { // 무리의 첫 칸을 to로 → 되는가
+    const fs2 = g.fs.map((f) => slide(f, to - g.from));
+    if (fs2.some((f, i) => f.split('#REF!').length > g.fs[i].split('#REF!').length)) return false;
+    g.fs = fs2; g.from = to; return true;
+  };
+  // 사이에 넣은 줄은 가장 큰 무리에
+  if (!mv.del && !stay) {
+    const size = (g) => g.parts.reduce((n, s) => n + s.j2 - s.j1 + 1, 0);
+    const main = groups.reduce((a, b) => (size(b) > size(a) ? b : a));
+    areas.forEach((a, n) => { if ((a[k1] < at || (at === 1 && a[k1] === 1 && a[k2] === end)) && a[k2] >= at && (main.from <= at || lead(main, at))) main.parts.push({ n, j1: at, j2: Math.min(at + count - 1, end) }); });
+  }
+  return groups.map((g) => {
+    const out = [];
+    for (const s of g.parts.sort((a, b) => a.n - b.n || a.j1 - b.j1)) {
+      const p = out.at(-1);
+      if (p?.n === s.n && s.j1 <= p[k2] + 1) p[k2] = Math.max(p[k2], s.j2); else out.push({ n: s.n, [k1]: s.j1, [k2]: s.j2, [x1]: areas[s.n][x1], [x2]: areas[s.n][x2] });
+    }
+    const list = groups.length === 1 && !stay ? areas.map((a) => moveArea(a, mv)).filter(Boolean) : groups.length === 1 ? areas : out.map(({ n, ...a }) => a);
+    const first = Math.min(...list.map((a) => a[k1])); if (first !== g.from) lead(g, first);
+    const over = Math.min(...list.map((a) => a[x1])) - cross;
+    return { areas: list, fs: over ? g.fs.map((f) => slide(f, 0, over)) : g.fs };
+  });
 }
+/** 시트의 조건부 서식을 옮긴다. 갈라진 규칙은 범위가 다른 새 묶음이 된다 */
+function splitFormats(list, mv, shift, stay = false) {
+  return (list ?? []).flatMap((cf) => {
+    const areas = String(cf.ref ?? '').split(/\s+/).map(parseArea).filter(Boolean); const ref = stay ? cf.ref : moveSqref(cf.ref, mv);
+    if (!areas.length) return ref ? [{ ...cf, ref }] : [];
+    const kept = []; const split = [];
+    for (const rule of cf.rules ?? []) {
+      const at = (rule.formulae ?? []).flatMap((f, i) => (typeof f === 'string' ? [i] : []));
+      const groups = at.length ? splitRule(areas, at.map((i) => rule.formulae[i]), mv, shift, stay) : null;
+      const made = (g) => { const formulae = [...rule.formulae]; at.forEach((i, k) => { formulae[i] = g.fs[k]; }); return { ...rule, formulae }; };
+      if (!groups) kept.push(rule); else if (groups.length === 1) kept.push(made(groups[0]));
+      else for (const g of groups) split.push({ ...cf, ref: g.areas.map(areaText).join(' '), rules: [made(g)] });
+    }
+    return [...(ref && kept.length ? [{ ...cf, ref, rules: kept }] : []), ...split];
+  });
+}
+/** 입력 제한 규칙들도 같게 */
+const splitChecks = (rules, mv, shift, stay = false) => rules.flatMap((rule) => {
+  const at = rule.f.flatMap((f, i) => (f === null ? [] : [i]));
+  if (!at.length || !rule.areas.length) return [stay ? rule : { ...rule, areas: rule.areas.map((a) => moveArea(a, mv)).filter(Boolean) }];
+  return splitRule(rule.areas, at.map((i) => rule.f[i]), mv, shift, stay).map((g) => { const f = [...rule.f]; at.forEach((i, k) => { f[i] = g.fs[k]; }); return { ...rule, areas: g.areas, f }; });
+});
 
 /** 배열 수식은 한 덩어리라 일부만 지우거나 사이에 넣을 수 없다 (Excel도 거절한다) */
 function checkArrays(ws, axis, at, count, del) {
@@ -1835,19 +1919,14 @@ function spliceSheet(st, ws, axis, at, count, del) {
   checkArrays(ws, axis, at, count, del);
   // 데이터 행을 모두 지운 표에는 Excel처럼 빈 행 하나를 남긴다 (머리글뿐인 표가 든 파일은 Excel이 열지 못한다)
   const hollow = !del || axis !== 'row' ? [] : tablesOf(ws).filter(({ m, area }) => area && m.headerRow !== false && at === area.r1 + 1 && at + count - 1 >= area.r2 - (m.totalsRow ? 1 : 0) && (!m.totalsRow || at + count - 1 < area.r2));
-  const styles = new Map();
-  for (const { area } of hollow) for (let c = area.c1; c <= area.c2; c++) styles.set(c, ws.findCell(at, c)?.style ?? {});
-  spliceBand(st, ws, axis, at, count, del);
-  if (!hollow.length) return [];
-  spliceBand(st, ws, 'row', at, 1, false);
-  const names = hollow.map((x) => x.m.name);
-  for (const { m } of tablesOf(ws)) {
-    if (!names.includes(m.name) || m.totalsRow) continue;
-    for (const key of ['tableRef', 'autoFilterRef']) if (m[key]) { const a = parseArea(m[key]); m[key] = areaText({ ...a, r2: a.r2 + 1 }); }
-  }
-  ws.getRow(at).eachCell({ includeEmpty: true }, (cell, c) => { cell.style = styles.get(c) ?? {}; });
-  for (const [c, style] of styles) ws.getCell(at, c).style = style;
-  return names;
+  if (!hollow.length) { spliceBand(st, ws, axis, at, count, del); return []; }
+  // 한 줄 덜 지우고 남은 첫 줄은 내용만 비운다 → 그 줄에 걸린 서식·규칙·필터와 바깥 수식이 산다
+  const band = { r1: at, r2: at + count - 1, c1: 1, c2: MAX_COL };
+  for (const cell of cellsOf(ws, band, { create: false })) if (!(cell.isMerged && cell.master !== cell)) cell.value = null;
+  st.logOf(ws).push({ clear: { ...band, r2: at }, what: 'contents' });
+  if (count > 1) spliceBand(st, ws, 'row', at + 1, count - 1, true);
+  st.touched.add(ws);
+  return hollow.map((x) => x.m.name);
 }
 
 function spliceBand(st, ws, axis, at, count, del) {
@@ -1920,13 +1999,7 @@ function spliceBand(st, ws, axis, at, count, del) {
     m.cols = per.sort((x, y) => x.min - y.min);
   }
   m.mergeCells = (m.merges ?? []).map((s) => { const a = parseArea(s); const r = a && moveArea(a, mv); return r && cellsIn(r) > 1 ? areaText(r) : null; }).filter(Boolean);
-  const areasIn = (sqref) => String(sqref ?? '').split(/\s+/).map(parseArea).filter(Boolean);
-  m.conditionalFormattings = (m.conditionalFormattings ?? []).map((cf) => {
-    const ref = moveSqref(cf.ref, mv); const before = areasIn(cf.ref); const after = areasIn(ref);
-    if (!after.length) return { ...cf, ref };
-    const fix = ruleMover(before, after, mv, sheetFormula);
-    return { ...cf, ref, rules: cf.rules.map((rule) => (rule.formulae ? { ...rule, formulae: rule.formulae.map((f) => (typeof f === 'string' ? fix(f) : f)) } : rule)) };
-  }).filter((cf) => cf.ref);
+  m.conditionalFormattings = splitFormats(m.conditionalFormattings, mv, sheetFormula);
   const af = filterRef(m.autoFilter);
   if (af) { const a = parseArea(af); const r = a && moveArea(a, mv); m.autoFilter = r ? areaText(r) : null; }
   m.tables = (m.tables ?? []).filter((t) => !tableFix.some((f) => f.drop && f.m.name === t.name)).map((t) => {
@@ -2000,21 +2073,18 @@ function spliceBand(st, ws, axis, at, count, del) {
   // 입력 제한: 범위와 수식
   const dv = st.dv.get(ws);
   const here = (f) => shiftFormula(f, target, target, mv);
-  for (const rule of dv?.rules ?? []) {
-    const areas = rule.areas.map((a) => moveArea(a, mv)).filter(Boolean);
-    const fix = areas.length ? ruleMover(rule.areas, areas, mv, here) : here;
-    rule.areas = areas; rule.f = rule.f.map((f) => (f === null ? f : fix(f)));
-  }
+  if (dv?.rules) dv.rules = splitChecks(dv.rules, mv, here);
   // 다른 시트 수식·조건부 서식·입력 제한과 이름 정의
   for (const other of st.wb.worksheets) {
     if (other === ws) continue;
-    for (const rule of st.dv.get(other)?.rules ?? []) rule.f = rule.f.map((f) => (f === null ? f : shiftFormula(f, other.name, target, mv)));
+    const there = (f) => shiftFormula(f, other.name, target, mv); const odv = st.dv.get(other);
+    if (odv?.rules) odv.rules = splitChecks(odv.rules, mv, there, true);
     for (const cell of allCells(other)) {
       if (cell.type !== VT.Formula || !cell.value?.formula) continue;
       const nf = shiftFormula(cell.value.formula, other.name, target, mv);
       if (nf !== cell.value.formula) cell.value = { ...cell.value, formula: nf };
     }
-    for (const cf of other.conditionalFormattings ?? []) for (const rule of cf.rules ?? []) if (rule.formulae) rule.formulae = rule.formulae.map((f) => (typeof f === 'string' ? shiftFormula(f, other.name, target, mv) : f));
+    if (other.conditionalFormattings?.length) other.conditionalFormattings = splitFormats(other.conditionalFormattings, mv, there, true);
   }
   for (const n of st.names) n.text = shiftFormula(n.text, null, target, mv);
   // 없어진 표와 표 열을 가리키던 구조적 참조는 #REF! (Excel과 같음)

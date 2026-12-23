@@ -149,3 +149,84 @@ test('병합한 칸의 첫 행·첫 열을 지워도 값과 서식이 남는다'
 test('_xlfn. 접두사: NETWORKDAYS.INTL·WORKDAY.INTL에는 붙이지 않는다', () => {
   assert.equal(fileFormula('NETWORKDAYS.INTL(A1,B1)+WORKDAY.INTL(A1,3)+XLOOKUP(1,A:A,B:B)'), 'NETWORKDAYS.INTL(A1,B1)+WORKDAY.INTL(A1,3)+_xlfn.XLOOKUP(1,A:A,B:B)');
 });
+
+// 실제 Excel이 저장한 것 (행). 열은 같은 뜻으로 옮긴 것
+const flip = (s) => s.replace(/(\$?)([A-Z]+)(\$?)(\d+)/g, (_m, a, c, b, r) => `${b}${'ABCDEFGHIJKLMN'[r - 1]}${a}${'ABCDEFGHIJKLMN'.indexOf(c) + 1}`);
+const N3 = [
+  ['delete', 1, 1, ['C2:C9 $A1<>$A2', 'C1 #REF!<>$A1'], ['E2:E9 E2>E1', 'E1 E1>#REF!']],
+  ['delete', 2, 1, ['C3:C9 $A2<>$A3', 'C2 #REF!<>$A2'], ['E3:E9 E3>E2', 'E2 E2>#REF!']],
+  ['delete', 3, 1, ['C2 C4:C9 $A1<>$A2', 'C3 #REF!<>$A3'], ['E2 E4:E9 E2>E1', 'E3 E3>#REF!']],
+  ['delete', 2, 2, ['C3:C8 $A2<>$A3', 'C2 #REF!<>$A2'], ['E3:E8 E3>E2', 'E2 E2>#REF!']],
+  ['insert', 2, 1, ['C4:C11 $A3<>$A4', 'C3 $A1<>$A3'], ['E4:E11 E4>E3', 'E3 E3>E1']],
+];
+const esc = (s) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;'); const unesc = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+const cfOf = (x) => [...x.matchAll(/<conditionalFormatting[^>]*sqref="([^"]*)"[^>]*>([\s\S]*?)<\/conditionalFormatting>/g)].flatMap((m) => [...m[2].matchAll(/<formula>([^<]*)</g)].map((f) => `${m[1]} ${unesc(f[1])}`)).sort();
+const dvOf = (x) => [...x.matchAll(/<dataValidation [^>]*sqref="([^"]*)"[^>]*>\s*<formula1>([^<]*)</g)].map((m) => `${m[1]} ${unesc(m[2])}`).sort();
+const ruled = (cf, dv, data = rows(12, (r) => row(r, ...'ABCDEFGHIJKL'.split('').map((c) => num(`${c}${r}`, r))))) => book([{ name: 'S', data,
+  after: cf.map(([ref, f], i) => `<conditionalFormatting sqref="${ref}"><cfRule type="expression" priority="${i + 1}"><formula>${esc(f)}</formula></cfRule></conditionalFormatting>`).join('')
+    + (dv.length ? `<dataValidations count="${dv.length}">${dv.map(([ref, f]) => `<dataValidation type="custom" sqref="${ref}"><formula1>${esc(f)}</formula1></dataValidation>`).join('')}</dataValidations>` : '') }]);
+
+test('조건부 서식·입력 제한이 옆 칸을 볼 때: 그 칸이 없어진 셀만 갈라내고 나머지 규칙은 산다 (Excel과 같다)', async () => {
+  for (const [op, at, count, cf, dv] of N3) {
+    let e = await edit(await ruled([['C2:C10', '$A1<>$A2']], [['E2:E10', 'E2>E1']]), { op: `${op}_rows`, at, count });
+    assert.deepEqual([cfOf(e.sheet), dvOf(e.sheet)], [[...cf].sort(), [...dv].sort()], `${op} 행 ${at} ${count}`);
+    e = await edit(await ruled([[flip('C2:C10'), flip('$A1<>$A2')]], [[flip('E2:E10'), flip('E2>E1')]]), { op: `${op}_columns`, at: 'ABC'[at - 1], count });
+    assert.deepEqual([cfOf(e.sheet), dvOf(e.sheet)], [cf.map(flip).sort(), dv.map(flip).sort()], `${op} 열 ${at} ${count}`);
+  }
+});
+
+test('갈라진 규칙: 여러 범위·전체 열·범위 참조·고정 주소, 다른 시트를 보는 규칙', async () => {
+  // 떨어진 범위 둘, 두 규칙 가운데 하나만 갈라진다
+  let e = await edit(await ruled([['C2:C5 F7:G9', '$A1<>$A2'], ['C2:C5 F7:G9', 'C2>3']], []), del(4));
+  assert.deepEqual(cfOf(e.sheet), ['C2:C3 F6:G8 $A1<>$A2', 'C2:C4 F6:G8 C2>3', 'C4 #REF!<>$A4']);
+  // 왼쪽 위 칸이 다른 무리로 갈라져도 열 기준이 맞는다
+  e = await edit(await ruled([['C2:C3 F3:F6', 'C1<>C2']], []), del(2));
+  assert.deepEqual(cfOf(e.sheet), ['C2 F2 #REF!<>C2', 'F3:F5 F2<>F3']);
+  // 열 전체: 끝까지 남는다
+  e = await edit(await ruled([['A1:A1048576', 'A1=$C$3']], [['B2:B1048576', 'B2<>B1']]), del(3));
+  assert.deepEqual([cfOf(e.sheet), dvOf(e.sheet)], [['A1:A1048576 A1=#REF!'], ['B2 B4:B1048575 B2<>B1', 'B3 B3<>#REF!']]);
+  e = await edit(await ruled([['A1:A1048576', '$C1>$C2']], []), ins(1));
+  assert.deepEqual(cfOf(e.sheet), ['A1:A1048576 $C1>$C2']);
+  // 범위 참조는 줄어들 뿐이고, 위에서부터 더하는 꼴은 칸마다 맞다
+  e = await edit(await ruled([['C2:C10', 'SUM($A$1:$A1)>5'], ['D4:D10', 'SUM(A2:A4)>5']], []), del(5));
+  const cf = cfOf(e.sheet); const at = (c, col) => { for (const x of cf) { const [, refs, f] = /^((?:[A-Z]+\d+(?::[A-Z]+\d+)? )+)(.*)$/.exec(x); const areas = refs.trim().split(' ').map((a) => /([A-Z]+)(\d+)(?::[A-Z]+(\d+))?/.exec(a)); const hit = areas.find((a) => a[1] === col && c >= Number(a[2]) && c <= Number(a[3] ?? a[2])); if (hit) return _formula.slideFormula(f, c - Math.min(...areas.map((a) => Number(a[2]))), 0); } return null; };
+  assert.deepEqual([2, 4, 5, 9].map((r) => at(r, 'C')), ['SUM($A$1:$A1)>5', 'SUM($A$1:$A3)>5', 'SUM($A$1:$A4)>5', 'SUM($A$1:$A8)>5']);
+  assert.deepEqual([4, 5, 6, 7, 9].map((r) => at(r, 'D')), ['SUM(A2:A4)>5', 'SUM(A4:A5)>5', 'SUM(A5:A6)>5', 'SUM(A5:A7)>5', 'SUM(A7:A9)>5']);
+  // 다른 시트의 규칙이 이 시트의 같은 줄을 볼 때
+  const two = await book([{ name: 'S', data: rows(8, (r) => row(r, num(`A${r}`, r))) }, { name: 'T', data: rows(8, (r) => row(r, num(`A${r}`, r))), after: '<conditionalFormatting sqref="A2:A8"><cfRule type="expression" priority="1"><formula>S!A2&gt;3</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="B2:B8"><formula1>S!A2&gt;3</formula1></dataValidation></dataValidations>' }]);
+  e = await edit(two, { ...del(4), sheet: 'S' }); const t = await e.part('xl/worksheets/sheet2.xml');
+  assert.deepEqual([cfOf(t), dvOf(t)], [['A2:A3 S!A2>3', 'A4 S!#REF!>3', 'A5:A8 S!A4>3'], ['B2:B3 S!A2>3', 'B4 S!#REF!>3', 'B5:B8 S!A4>3']]);
+});
+
+test('수식: 시트 이름이 뒤 주소에만 있는 범위 (A2:S!B5)', () => {
+  const f = (x, op) => _formula.shiftFormula(x, 'S', 'S', op);
+  assert.equal(f('SUM(A2:S!B5)', _formula.mover('row', 1, 2, false)), 'SUM(A4:S!B7)');
+  assert.equal(f('SUM(A2:S!B5)', _formula.mover('row', 2, 1, true)), 'SUM(A2:S!B4)');
+  assert.equal(f('SUM($A$2:S!$B$5)+Q1:Sheet3!A1', _formula.mover('row', 5, 1, true)), 'SUM($A$2:S!$B$4)+Q1:Sheet3!A1');
+  assert.equal(f('SUM(Jan:S!B5)', _formula.mover('row', 1, 1, false)), 'SUM(Jan:S!B5)', '여러 시트에 걸친 범위는 그대로');
+});
+
+test('표의 데이터 행을 모두 지울 때: 한 줄은 남겨 내용만 비운다 → 필터·규칙·바깥 수식이 산다', async () => {
+  const data = row(1, str('A1', '이름'), str('B1', '값'), str('D1', '옆')) + rows(3, (r) => row(r + 1, str(`A${r + 1}`, `n${r}`), num(`B${r + 1}`, r, 4), num(`D${r + 1}`, r)));
+  const after = '<conditionalFormatting sqref="B2:B4"><cfRule type="expression" priority="1"><formula>B2&gt;1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="A2:A4"><formula1>LEN(A2)&gt;0</formula1></dataValidation></dataValidations>';
+  const e = await edit(await book([{ name: 'S', data: data + row(6, fml('B6', 'SUM(B2:B4)'), fml('C6', 'A2')), after, tables: [table(1, '표1', 'A1:B4', ['이름', '값'])] }]), del(2, 3));
+  assert.match(await e.part('xl/tables/table1.xml'), /ref="A1:B2"[\s\S]*<autoFilter ref="A1:B2"/);
+  assert.deepEqual([cfOf(e.sheet), dvOf(e.sheet)], [['B2 B2>1'], ['A2 LEN(A2)>0']]);
+  assert.match(e.sheet, /<c r="B4"[^>]*><f>SUM\(B2\)<\/f>|<c r="B4"[^>]*><f>SUM\(B2:B2\)<\/f>/); assert.match(e.sheet, /<c r="C4"[^>]*><f>A2<\/f>/);
+  assert.doesNotMatch(e.sheet, /<c r="[ABD]2"[^>]*[^/]>(?!<\/c>)/, '내용은 비운다');
+  // 요약 행이 있는 표
+  const total = table(1, '표1', 'A1:B5', ['이름', '값']).replace('totalsRowShown="0"', 'totalsRowCount="1"').replace('autoFilter ref="A1:B5"', 'autoFilter ref="A1:B4"');
+  for (const [d, n] of [[data, 3]]) {
+    const t = await edit(await book([{ name: 'S', data: d + row(5, str('A5', '합계')), after, tables: [total] }]), del(2, n));
+    assert.match(await t.part('xl/tables/table1.xml'), /ref="A1:B3"[\s\S]*<autoFilter ref="A1:B2"/); assert.deepEqual(cfOf(t.sheet), ['B2 B2>1']);
+  }
+  // 한 줄뿐인 표, 그 줄에 걸린 배열 수식
+  const one = await edit(await book([{ name: 'S', data: row(1, str('A1', '이름'), str('B1', '값')) + row(2, str('A2', 'n'), fml('B2', '1+1', 2, ' t="array" ref="B2"')), tables: [table(1, '표1', 'A1:B2', ['이름', '값'])] }]), del(2));
+  assert.match(await one.part('xl/tables/table1.xml'), /ref="A1:B2"/); assert.doesNotMatch(one.sheet, /<f/);
+});
+
+test('add_table: TRUE·FALSE는 표 이름으로 쓸 수 없다', async () => {
+  const src = await book([{ name: 'S', data: row(1, str('A1', 'a')) + row(2, num('A2', 1)) }]);
+  for (const name of ['TRUE', 'false', 'True']) await refused(src, { op: 'add_table', range: 'A1:A2', name }, /표 이름으로 쓸 수 없습니다/);
+  await edit(src, { op: 'add_table', range: 'A1:A2', name: 'TRUE1a' });
+});
