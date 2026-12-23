@@ -79,7 +79,11 @@ async function boot({ packaged = true, explorer = false, update, openNext, ai = 
   fake.app.removeAllListeners();
   fake.ipcMain.handlers.clear(); fake.ipcMain.listeners.clear();
   for (const k of ['windows', 'views', 'dialogs', 'dialogAnswers', 'opened']) fake[k].length = 0;
-  Object.assign(fake.app, { quitCalls: 0, isPackaged: packaged && !ai, relaunches: [], relaunch(o) { this.relaunches.push(o); } });
+  Object.assign(fake.app, { quitCalls: 0, relaunches: [], relaunch(o) { this.relaunches.push(o); } });
+  // 설치본은 시험용 편집기 폴더(OFFICEKIT_EDITOR_VENDOR)를 쓰지 않는다. 진짜 묶음이 없는 곳(CI)에서도 편집 탭이 열리게,
+  // 편집기 폴더를 정하는 동안, 곧 탭 창이 뜨기 전까지만 개발 실행으로 보인다
+  let opening = true; let installed = packaged && !ai;
+  Object.defineProperty(fake.app, 'isPackaged', { configurable: true, enumerable: true, get: () => installed && !(opening && !fake.windows.length), set: (v) => { opening = false; installed = v; } });
   fake.quitDone = 0;
   const ud = join(base, `ud${boots}`);
   const docs = join(base, `문서${boots}`);
