@@ -340,5 +340,7 @@
  "누름틀 자리를 지키며 바꿀 수 없어 저장하지 않았습니다. 찾을 글이 누름틀 하나 안에 들어가게 나누어 바꾸거나, 누름틀 채우기를 쓰세요": "Not saved, because the text could not be replaced without moving a form field. Split the search text so that it stays inside one field, or fill the fields instead",
  "누름틀 채우기": "Filling form fields",
  "열어 보지 못한 개체 {0}개는 확인하지 못했습니다: {1}{2}": "Could not open {0} embedded objects, so they were not checked: {1}{2}",
- "명단의 수식 {0}칸은 아직 계산되지 않아 값을 알 수 없어요 ({1}). Excel에서 열어 저장한 뒤 다시 하세요": "{0} formula cells in the list have not been calculated yet, so their values are unknown ({1}). Open and save the list in Excel, then try again"
+ "명단의 수식 {0}칸은 아직 계산되지 않아 값을 알 수 없어요 ({1}). Excel에서 열어 저장한 뒤 다시 하세요": "{0} formula cells in the list have not been calculated yet, so their values are unknown ({1}). Open and save the list in Excel, then try again",
+ "압축을 풀면 너무 커서 열지 않았습니다: {0}": "Not opened because it is too large when unpacked: {0}",
+ "가릴 개인정보를 찾지 못했지만, 열어 보지 못한 개체 {0}개는 확인하지 못했습니다: {1}": "No personal info was found to mask, but {0} objects could not be opened and were not checked: {1}"
 }

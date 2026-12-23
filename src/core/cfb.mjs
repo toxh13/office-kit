@@ -50,9 +50,13 @@ export function readCfb(buf) {
     walk.push([e.left, at], [e.right, at]);
     if (e.type === 1) walk.push([e.child, `${e.path}/`]);
   }
-  const mini = big(root.start);
+  const mini = big(root.start); let left = buf.length * 2; // 스트림들은 겹치지 않는다: 모두 더해도 파일보다 크면 깨진(또는 부풀린) 것
   for (const e of entries) {
-    if (e.type === 2) e.data = Buffer.from(e.size >= CUTOFF ? big(e.start).subarray(0, e.size) : chain(e.start, miniFat, (n) => mini.subarray(n * MINI, (n + 1) * MINI), miniFat.length).subarray(0, e.size));
+    if (e.type === 2) {
+      const all = e.size >= CUTOFF ? big(e.start) : chain(e.start, miniFat, (n) => mini.subarray(n * MINI, (n + 1) * MINI), miniFat.length);
+      if ((left -= all.length) < 0) throw bad();
+      e.data = Buffer.from(all.subarray(0, e.size));
+    }
     if (!e.path) e.path = e.name;
     for (const k of ['start', 'size', 'left', 'right', 'child']) delete e[k];
   }

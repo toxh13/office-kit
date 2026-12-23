@@ -1,15 +1,17 @@
 // ooxmlmask.mjs — docx·pptx·xlsx·hwpx 꾸러미의 모든 부품에서 글을 읽고, 고른 값을 가리고, 남은 곳을 찾는다 (개인정보 가리기용).
 //   본문 읽기에 나오지 않는 곳: 링크 주소, 지운 글, 필드, 메모와 쓴 사람, 문서 속성, 차트·피벗에 저장된 값, 바탕 슬라이드, 안에 든 문서 파일 …
 //   부품을 하나하나 아는 대신, 글이 든 요소와 이름 있는 속성을 모두 훑는다. 문서 안의 문서·개체·글 파일도 내용으로 알아보고 연다 (partkind.mjs, hwpmask.mjs).
+//   압축을 풀면 한도(unpack.mjs)를 넘거나 너무 깊이 든 것은 열지 않고 이름만 알린다.
 //   시트 이름은 가리지 못한다 (남은 곳으로 알린다). 열지 못한 부품(xlsb·pdf·암호가 걸린 것 …)은 확인하지 못한 것으로 알린다.
 import { readFileSync } from 'node:fs';
 import { attrOf, decodeXml, encodeXml, relsOf, setAttr } from './excel-keep.mjs';
 import { isCfb, readCfb, writeCfb } from './cfb.mjs';
 import { utf16Text } from './csvtext.mjs';
-import { checkCfb, cutPreview, maskCfb, scanCfb } from './hwpmask.mjs';
-import { decodeText, hasOpaque, kindOf, linesOf, starBytes, starEdits, tailOf, viewsOf } from './partkind.mjs';
+import { cfbFits, checkCfb, cutPreview, maskCfb, scanCfb } from './hwpmask.mjs';
+import { hasOpaque, kindOf, linesOf, starBytes, starEdits, tailOf, utf8Xml, viewsOf } from './partkind.mjs';
 import { makeFinder, sciNumbers, unescapeUrl } from './piifind.mjs';
 import { blockTexts, loadZip, openZip, recalcBook, scanRuns, sharedRefs, syncTables, writeDocument, writeRuns } from './officefile.mjs';
+import { Budget } from './unpack.mjs';
 import { areaOf, eachCell, readBook } from './xlsxread.mjs';
 
 export const PACKAGE_EXTS = new Set(['docx', 'docm', 'pptx', 'pptm', 'xlsx', 'xlsm', 'hwpx']);
@@ -46,25 +48,52 @@ const worthIt = (s) => s.includes('@') || /\d{2}/.test(s);
 const isExternal = (attrs) => /\sTargetMode\s*=\s*["']External["']/.test(attrs);
 const targetOf = (attrs) => /\sTarget\s*=\s*("[^"]*"|'[^']*')/.exec(attrs)?.[1].slice(1, -1);
 
-async function open(buf) {
-  try { return await openZip(buf); } catch { return null; } // 암호가 걸렸거나 꾸러미가 아닌 것
+async function open(buf, budget) {
+  try { const zip = await openZip(buf, budget); zip.lenient = true; return zip; } catch { return null; } // 암호가 걸렸거나 꾸러미가 아닌 것
 }
-const files = (zip) => Object.values(zip.files).filter((f) => !f.dir);
-const bytes = (f) => f.async('nodebuffer');
+const files = (zip) => Object.values(zip.files).filter((f) => !f.dir && !zip.shut.has(f.name));
+/** XML이 아닌 부품의 내용 | null(한도를 넘김) */
+async function bytes(f, budget) {
+  try { return await budget.read(f); } catch (e) { if (e.code !== 'TOO_BIG') throw e; return null; }
+}
+const addAll = (to, list) => { for (const x of list) to.push(x); }; // push(...list)는 수십만 개면 멈춘다
+/** 문서 전체를 한도 안에서 풀 수 있는가. 다른 엔진(rhwp)에 넘기기 전에 본다: 엔진에는 한도가 없다 */
+export async function fitsLimits(path) {
+  const buf = readFileSync(path); const budget = new Budget(buf.length);
+  if (isCfb(buf)) return cfbFits(readCfb(buf), budget);
+  if (kindOf(buf).kind !== 'zip') return true;
+  const zip = await open(buf, budget); if (!zip) return true; // 깨진 파일은 엔진이 알린다
+  if (zip.shut.size) return false;
+  for (const f of files(zip)) if (!isXmlPart(f.name) && !await bytes(f, budget)) return false;
+  return true;
+}
 const HWPX_SECTION = /^Contents\/(?:section|masterpage)\d*\.xml$/i;
 // 칸이 많은 부품: 글은 SPLIT으로 충분하고, 전체를 펼치면 느리다
 const BIG = /^xl\/(?:worksheets\/[^/]+|sharedStrings|calcChain)\.xml$/i;
-/** XML 부품의 글. 선언에 적힌 인코딩(UTF-16·EUC-KR)도 읽는다 */
-const xmlText = (buf) => decodeText(buf)?.text ?? buf.toString('utf8');
+const isXmlPart = (name) => XML_PART.test(name) || /\.rels$/i.test(name);
 /** xlsb: 칸이 이진으로 들어 있어 읽지 못한다 */
 const isXlsb = (zip) => !!zip.file('xl/workbook.bin');
+
+const PIECE = 4 << 20;
+/** 큰 XML을 문단·줄(가장 바깥 것)이 끝나는 곳에서 나눈다: 조각 하나씩 보면 메모리가 파일 크기만큼만 든다. 이어 붙이면 원래 글이다 */
+function* piecesOf(xml, part) {
+  if (xml.length <= PIECE * 2 || !/<(?:w:p|hp:p|a:p|row)[\s>]/.test(xml) || /\/(?:charts|diagrams)\/|^xl\/(?!worksheets\/)/.test(part)) { yield xml; return; }
+  const el = /<(w:p|hp:p|a:p|row)[\s>]/.exec(xml)[1];
+  let from = 0; let depth = 0;
+  for (const m of xml.matchAll(new RegExp(`<(/?)${el}(?=[\\s>/])(?:"[^"]*"|[^">])*>`, 'g'))) {
+    if (!m[1]) { if (!m[0].endsWith('/>')) depth++; continue; }
+    const end = m.index + m[0].length;
+    if (--depth === 0 && end - from > PIECE) { yield xml.slice(from, end); from = end; }
+  }
+  yield xml.slice(from);
+}
 
 // ── 찾기 ──
 
 /** 부품마다 든 글 → { texts: [{ part, text, extra?: 펼쳐서 이은 글 }], unread: Set(열지 못한 부품) }. 조각은 줄로 나뉜다 (서로 이어 읽지 않게 탭을 붙인다) */
 export async function scanFile(path) {
-  const out = { texts: [], unread: new Set() }; const buf = readFileSync(path);
-  if (isCfb(buf)) await scanCfb(readCfb(buf), '', out); else await scanZip(await loadZip(path), out);
+  const buf = readFileSync(path); const out = { texts: [], unread: new Set(), budget: new Budget(buf.length) };
+  if (isCfb(buf)) await scanCfb(readCfb(buf), '', out); else { const zip = await loadZip(path, out.budget); zip.lenient = true; await scanZip(zip, out); }
   return out;
 }
 
@@ -72,48 +101,58 @@ export async function scanFile(path) {
 export async function scanAny(name, buf, out, file = name) {
   const k = kindOf(buf, file);
   if (k.kind === 'zip') {
-    const z = await open(buf.subarray(k.skip));
-    if (!z || isXlsb(z)) out.unread.add(name);
-    if (z) await scanZip(z, out, `${name}/`, isXlsb(z));
+    try {
+      await out.budget.box(async () => {
+        const z = await open(buf.subarray(k.skip), out.budget);
+        if (!z || isXlsb(z)) out.unread.add(name);
+        if (z) await scanZip(z, out, `${name}/`, isXlsb(z));
+      });
+    } catch (e) { if (e.code !== 'TOO_BIG') throw e; out.unread.add(name); }
   } else if (k.kind === 'cfb') {
-    try { await scanCfb(readCfb(buf.subarray(k.skip)), name, out); } catch { out.unread.add(name); }
+    try { await out.budget.box(() => scanCfb(readCfb(buf.subarray(k.skip)), name, out)); } catch { out.unread.add(name); }
   } else if (k.text !== undefined) {
     if (hasOpaque(k)) out.unread.add(name);
-    const text = linesOf(k).filter(worthIt).join('\t\n');
+    const text = linesOf(k, worthIt).join('\t\n');
     if (text) out.texts.push({ part: name, text });
   } else if (k.kind === 'binary') {
     out.unread.add(name);
-    const tail = tailOf(buf); if (tail) await scanAny(name, tail, { texts: out.texts, unread: new Set() }, '');
+    const tail = tailOf(buf); if (tail) await scanAny(name, tail, { ...out, unread: new Set() }, '');
   }
 }
 
 async function scanZip(zip, all, at = '', quiet = false) {
   const out = all.texts;
+  for (const n of zip.shut) all.unread.add(at + n);
   for (const f of files(zip)) {
     const lines = []; const extra = [];
-    if (!/\.rels$/i.test(f.name) && !PREVIEW.test(f.name) && !XML_PART.test(f.name)) { if (!THUMBNAIL.test(f.name)) await scanAny(at + f.name, await bytes(f), quiet ? { texts: out, unread: new Set() } : all); continue; }
+    if (!isXmlPart(f.name)) {
+      if (THUMBNAIL.test(f.name)) continue;
+      const b = await bytes(f, all.budget);
+      if (!b) { all.unread.add(at + f.name); continue; }
+      if (!PREVIEW.test(f.name)) { await scanAny(at + f.name, b, quiet ? { ...all, unread: new Set() } : all); continue; }
+      const t = b.toString('utf8');
+      addAll(lines, t.split(/\r?\n/).slice(0, t.length >= 1000 ? -1 : undefined)); // 글 중간에서 끊기므로 마지막 줄은 믿지 않는다
+    }
     if (/\.rels$/i.test(f.name)) {
-      for (const m of xmlText(await bytes(f)).matchAll(TAG)) if (isExternal(m[3])) lines.push(unescapeUrl(decodeXml(targetOf(m[3]) ?? '')));
-    } else if (PREVIEW.test(f.name)) {
-      const t = await f.async('string');
-      lines.push(...t.split(/\r?\n/).slice(0, t.length >= 1000 ? -1 : undefined)); // 글 중간에서 끊기므로 마지막 줄은 믿지 않는다
+      for (const m of (await f.async('string')).matchAll(TAG)) if (isExternal(m[3])) lines.push(unescapeUrl(decodeXml(targetOf(m[3]) ?? '')));
     } else if (XML_PART.test(f.name) && !NO_TEXT.test(f.name)) {
-      const xml = xmlText(await bytes(f));
-      const flat = BIG.test(f.name) ? [] : linesOf({ kind: 'xml', text: xml }).filter((l) => worthIt(l) && !plainNumber(l) && !/^\s*\{[\w-]+\}\s*$/.test(l));
-      (HWPX_SECTION.test(f.name) ? lines : extra).push(...flat);
-      for (const s of specsOf(xml)) lines.push(...blockTexts(xml, s));
-      for (const m of xml.matchAll(TAG)) {
-        const [, close, name, attrs, , raw] = m;
-        if (attrs && worthIt(attrs)) {
-          for (const a of attrs.matchAll(ATTR)) {
-            const v = decodeXml(a[3].slice(1, -1));
-            if (TEXT_ATTR.has(local(a[1])) && worthIt(v) && !plainNumber(v)) lines.push(v);
+      for (const xml of piecesOf(await f.async('string'), f.name)) {
+        const flat = BIG.test(f.name) ? [] : linesOf({ kind: 'xml', text: xml }, (l) => worthIt(l) && !plainNumber(l) && !/^\s*\{[\w-]+\}\s*$/.test(l));
+        addAll(HWPX_SECTION.test(f.name) ? lines : extra, flat);
+        for (const s of specsOf(xml)) addAll(lines, blockTexts(xml, s));
+        for (const m of xml.matchAll(TAG)) {
+          const [, close, name, attrs, , raw] = m;
+          if (attrs && worthIt(attrs)) {
+            for (const a of attrs.matchAll(ATTR)) {
+              const v = decodeXml(a[3].slice(1, -1));
+              if (TEXT_ATTR.has(local(a[1])) && worthIt(v) && !plainNumber(v)) lines.push(v);
+            }
           }
+          if (!raw || !worthIt(raw) || (!close && SPLIT_TEXT.has(name))) continue;
+          const v = decodeXml(raw);
+          if (!close && isFormula(name)) addAll(lines, v.match(LITERAL) ?? []);
+          else if (!plainNumber(v) && !/^\s*\{[\w-]+\}\s*$/.test(v)) lines.push(v);
         }
-        if (!raw || !worthIt(raw) || (!close && SPLIT_TEXT.has(name))) continue;
-        const v = decodeXml(raw);
-        if (!close && isFormula(name)) lines.push(...(v.match(LITERAL) ?? []));
-        else if (!plainNumber(v) && !/^\s*\{[\w-]+\}\s*$/.test(v)) lines.push(v);
       }
     }
     for (const l of lines.filter((x) => /%[2-7][0-9a-f]/i.test(x))) extra.push(unescapeUrl(l));
@@ -140,11 +179,11 @@ async function bookOf(zip) {
  * → { counts: Map(값 → 바꾼 수), formulas: 가린 글로 바꾼 수식 칸 수, unknown: 저장된 결과가 없어 확인하지 못한 수식 칸 수 }
  */
 export async function maskFile(path, pairs, output) {
-  const job = { masked: new Map(pairs), find: makeFinder(pairs), counts: new Map(), formulas: 0, unknown: 0 };
-  job.hit = (value, n = 1) => count(job, value, n);
   const buf = readFileSync(path);
+  const job = { masked: new Map(pairs), find: makeFinder(pairs), counts: new Map(), formulas: 0, unknown: 0, budget: new Budget(buf.length) };
+  job.hit = (value, n = 1) => count(job, value, n);
   if (isCfb(buf)) { const cfb = readCfb(buf); await maskCfb(cfb, '', job); writeDocument(writeCfb(cfb), output); } else {
-    const zip = await loadZip(path);
+    const zip = await loadZip(path, job.budget); zip.lenient = true;
     await maskZip(zip, job);
     writeDocument(await pack(zip), output);
   }
@@ -152,24 +191,31 @@ export async function maskFile(path, pairs, output) {
 }
 async function pack(zip) {
   // 한글 파일은 형식 이름을 압축하지 않은 첫 부품으로 둔다
-  if (zip.file('mimetype')) zip.file('mimetype', await bytes(zip.file('mimetype')), { compression: 'STORE' });
+  if (zip.file('mimetype')) zip.file('mimetype', await zip.file('mimetype').async('nodebuffer'), { compression: 'STORE' });
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 const count = (job, value, n = 1) => job.counts.set(value, (job.counts.get(value) ?? 0) + n);
 
-/** 부품 하나를 가린다 → 새 바이트 | null(바꿀 것이 없거나 열 수 없음) */
+/** 부품 하나를 가린다 → 새 바이트 | null(바꿀 것이 없거나 열 수 없음. 열지 못한 것의 이름은 checkFile이 알린다) */
 export async function maskAny(file, buf, job) {
   const k = kindOf(buf, file); const inside = buf.subarray(k.skip ?? 0);
   // 앞에 붙은 4바이트가 길이면 새 길이로
   const wrap = (b) => { if (!k.skip) return b; const h = Buffer.from(buf.subarray(0, 4)); if (h.readUInt32LE(0) === inside.length) h.writeUInt32LE(b.length, 0); return Buffer.concat([h, b]); };
-  if (k.kind === 'zip') { const z = await open(inside); return z && await maskZip(z, job) ? wrap(await pack(z)) : null; }
-  if (k.kind === 'cfb') { let cfb; try { cfb = readCfb(inside); } catch { return null; } return await maskCfb(cfb, '', job) ? wrap(writeCfb(cfb)) : null; }
+  if (k.kind === 'zip' || k.kind === 'cfb') {
+    try {
+      return await job.budget.box(async () => {
+        if (k.kind === 'zip') { const z = await open(inside, job.budget); return z && await maskZip(z, job) ? wrap(await pack(z)) : null; }
+        let cfb; try { cfb = readCfb(inside); } catch { return null; }
+        return await maskCfb(cfb, '', job) ? wrap(writeCfb(cfb)) : null;
+      });
+    } catch (e) { if (e.code !== 'TOO_BIG') throw e; return null; }
+  }
   if (k.kind === 'xml') { const r = maskXml(k.text, job, file); return r.xml === k.text ? null : encodeXmlPart(r.xml, k); }
   return k.text === undefined ? null : starBytes(buf, k, job.find, job.hit);
 }
 /** 가린 XML → 바이트. UTF-8이 아니던 것은 UTF-8로 적고 선언도 고친다 */
 function encodeXmlPart(xml, { encoding, bom }) {
-  if (encoding !== 'utf8') xml = xml.replace(/^(\s*<\?xml[^>]*\sencoding=)(["'])[^"']*\2/, '$1$2UTF-8$2');
+  xml = utf8Xml(xml, { encoding });
   return Buffer.from((encoding === 'utf8' && bom) || encoding === 'utf8bom' ? `\ufeff${xml}` : xml, 'utf8');
 }
 
@@ -184,13 +230,6 @@ function swap(text, job) {
 }
 
 async function maskZip(zip, job) {
-  // 다른 인코딩으로 적은 XML은 UTF-8로 바꿔 놓고 본다
-  for (const f of files(zip)) {
-    if (!XML_PART.test(f.name) && !/\.rels$/i.test(f.name)) continue;
-    const b = await bytes(f);
-    if (b[0] < 0xfe && b[1] !== 0 && !/^\s*<\?xml[^>]*\sencoding=["'](?!utf-?8|us-ascii)/i.test(b.subarray(0, 200).toString('latin1'))) continue;
-    const k = decodeText(b); if (k && !k.encoding.startsWith('utf8')) zip.file(f.name, encodeXmlPart(k.text, k));
-  }
   let changed = await maskNumbers(zip, job);
   let recalc = changed;
   for (const f of files(zip)) if (THUMBNAIL.test(f.name)) { await dropThumbnail(zip, f.name); changed = true; } // 첫 쪽이 그림으로 찍혀 있다
@@ -198,20 +237,20 @@ async function maskZip(zip, job) {
   for (const f of files(zip)) {
     const rels = /\.rels$/i.test(f.name);
     if (PREVIEW.test(f.name)) {
-      const was = await f.async('string'); const k = { kind: 'text', text: was };
+      const was = (await bytes(f, job.budget))?.toString('utf8'); if (was === undefined) continue; const k = { kind: 'text', text: was };
       const next = cutPreview(starText(was, starEdits(viewsOf(k), job.find, () => {})));
       if (next !== was) { zip.file(f.name, next); changed = true; }
       continue;
     }
     if (!rels && !XML_PART.test(f.name)) {
-      const next = await maskAny(f.name, await bytes(f), job);
+      const b = await bytes(f, job.budget); const next = b && await maskAny(f.name, b, job);
       if (next) { zip.file(f.name, next); changed = true; }
       continue;
     }
     const xml = await f.async('string');
     // 공유 문자열은 그것을 쓰는 칸 수로 센다
     const refs = f.name === 'xl/sharedStrings.xml' ? sharedRefs(await Promise.all(files(zip).filter((x) => /^xl\/worksheets\/[^/]+\.xml$/.test(x.name)).map((x) => x.async('string')))) : null;
-    const r = rels ? { xml: maskRels(xml, job) } : maskXml(xml, job, f.name, refs ? (n) => refs.get(n) || 1 : undefined);
+    const r = rels ? { xml: maskRels(xml, job) } : maskPieces(xml, job, f.name, refs ? (n) => refs.get(n) || 1 : undefined);
     if (r.xml === xml) continue;
     zip.file(f.name, r.xml);
     changed = true; recalc ||= !!r.recalc;
@@ -235,6 +274,11 @@ function maskRels(xml, job) {
   });
 }
 
+function maskPieces(xml, job, part, weight) {
+  const out = []; let recalc = false;
+  for (const p of piecesOf(xml, part)) { const r = maskXml(p, job, part, weight); out.push(r.xml); recalc ||= r.recalc; }
+  return { xml: out.join(''), recalc };
+}
 function maskXml(xml, job, part, weight = () => 1) {
   let formula = false;
   // 조각으로 나뉜 글은 문단째 찾아, 가린 글은 첫 조각에 넣고 뒤 조각에서는 그 부분만 뺀다
@@ -446,10 +490,10 @@ async function dropThumbnail(zip, name) {
  */
 export async function checkFile(path, pairs) {
   const found = new Map(); const buf = readFileSync(path);
-  const ctx = { find: makeFinder(pairs), unread: new Set(), left: (value, part) => { if (!found.has(value)) found.set(value, new Set()); found.get(value).add(part); } };
+  const ctx = { find: makeFinder(pairs), unread: new Set(), budget: new Budget(buf.length), left: (value, part) => { if (!found.has(value)) found.set(value, new Set()); found.get(value).add(part); } };
   if (isCfb(buf)) await checkCfb(readCfb(buf), '', ctx, { top: true });
   else {
-    const zip = kindOf(buf).kind === 'zip' && await open(buf);
+    const zip = kindOf(buf).kind === 'zip' && await open(buf, ctx.budget);
     if (zip) await checkZip(zip, ctx); else await checkAny('본문', buf, ctx, path);
   }
   return { left: new Map([...found].map(([v, set]) => [v, [...set]])), unread: [...ctx.unread] };
@@ -460,11 +504,15 @@ export async function checkAny(name, buf, ctx, file = name) {
   const k = kindOf(buf, file);
   const look = (text) => { for (const { value } of ctx.find(text)) ctx.left(value, name); };
   if (k.kind === 'zip') {
-    const z = await open(buf.subarray(k.skip)); const shut = !z || isXlsb(z);
-    if (shut) ctx.unread.add(name);
-    if (z) await checkZip(z, shut ? { ...ctx, unread: new Set() } : ctx, `${name}/`);
+    try {
+      await ctx.budget.box(async () => {
+        const z = await open(buf.subarray(k.skip), ctx.budget); const shut = !z || isXlsb(z);
+        if (shut) ctx.unread.add(name);
+        if (z) await checkZip(z, shut ? { ...ctx, unread: new Set() } : ctx, `${name}/`);
+      });
+    } catch (e) { if (e.code !== 'TOO_BIG') throw e; ctx.unread.add(name); }
   } else if (k.kind === 'cfb') {
-    try { await checkCfb(readCfb(buf.subarray(k.skip)), name, ctx); } catch { ctx.unread.add(name); }
+    try { await ctx.budget.box(() => checkCfb(readCfb(buf.subarray(k.skip)), name, ctx)); } catch { ctx.unread.add(name); }
   } else if (k.text !== undefined) {
     look(k.kind === 'xml' ? decodeXml(k.text) : k.text);
     for (const v of viewsOf(k)) look(v.text);
@@ -481,17 +529,20 @@ export async function checkAny(name, buf, ctx, file = name) {
 }
 
 async function checkZip(zip, ctx, at = '') {
+  for (const n of zip.shut) { ctx.unread.add(at + n); for (const { value } of ctx.find(n)) ctx.left(value, at + n); }
   for (const f of files(zip)) {
     const name = at + f.name;
     const look = (text) => { for (const { value } of ctx.find(text)) ctx.left(value, name); };
     look(f.name);
     const rels = /\.rels$/i.test(f.name);
-    if (!rels && !XML_PART.test(f.name)) { await checkAny(name, await bytes(f), ctx); continue; }
-    const xml = xmlText(await bytes(f)); const text = decodeXml(xml);
-    look(text);
-    if (/%[2-7][0-9a-f]/i.test(text)) look(unescapeUrl(text));
-    for (const n of sciNumbers(text)) { const value = ctx.find.number(n); if (value) ctx.left(value, name); }
-    for (const s of specsOf(xml)) for (const t of blockTexts(xml, s)) look(t);
-    if (!rels && !BIG.test(f.name)) for (const v of viewsOf({ kind: 'xml', text: xml })) look(v.text);
+    if (!isXmlPart(f.name)) { const b = await bytes(f, ctx.budget); if (b) await checkAny(name, b, ctx); else ctx.unread.add(name); continue; }
+    for (const xml of piecesOf(await f.async('string'), f.name)) {
+      const text = decodeXml(xml);
+      look(text);
+      if (/%[2-7][0-9a-f]/i.test(text)) look(unescapeUrl(text));
+      for (const n of sciNumbers(text)) { const value = ctx.find.number(n); if (value) ctx.left(value, name); }
+      for (const s of specsOf(xml)) for (const t of blockTexts(xml, s)) look(t);
+      if (!rels && !BIG.test(f.name)) for (const v of viewsOf({ kind: 'xml', text: xml })) look(v.text);
+    }
   }
 }

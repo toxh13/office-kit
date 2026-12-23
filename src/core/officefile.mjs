@@ -1,13 +1,16 @@
 // officefile.mjs — 프로그램 없이 docx/pptx/xlsx/csv를 읽고 쓰는 파일 엔진.
 // 쓰기는 ZIP 안의 XML을 직접 고친다 (차트·그림·매크로 등 모르는 부분은 그대로 남긴다).
 // xlsx 읽기는 xlsxread.mjs.
+import { isUtf8 } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 import JSZip from 'jszip';
 import { copyFileAtomic, writeFileAtomic } from './atomic.mjs';
 import { decodeBytes, guessSeparator } from './csvtext.mjs';
 import { evenQuotes, setAttr, spillOf } from './excel-keep.mjs';
+import { decodeText as decodePart, utf8Xml } from './partkind.mjs';
 import { cleanText } from './text.mjs';
+import { Budget, shutPart } from './unpack.mjs';
 import { areaOf, eachCell, readBook, richText } from './xlsxread.mjs';
 
 const ENT = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" };
@@ -18,24 +21,40 @@ const encode = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/
 const LABEL = { docx: 'Word', pptx: 'PowerPoint', xlsx: 'Excel' };
 function damaged(path, cause) {
   const label = LABEL[extname(path).slice(1).toLowerCase()];
+  if (cause?.code === 'TOO_BIG') return cause; // 손상이 아니라 너무 큰 것
   return new Error(`문서 파일이 손상되었거나 ${label ? `${label} ` : ''}문서가 아닙니다: ${basename(path)}`, { cause });
 }
 
-/** 꾸러미 열기. 작은따옴표로 적은 속성은 큰따옴표로 고쳐 둔다 (고칠 것이 없는 부품은 그대로) */
-export async function openZip(buf) {
+const UTF8_XML = /^(?:\xef\xbb\xbf)?\s*(?:<\?xml(?![^>]*\sencoding=)|<\?xml[^>]*\sencoding=["'](?:utf-?8|us-ascii)["']|<(?!\?xml))/i;
+/**
+ * 꾸러미 열기. XML 부품을 글로 읽으면(async('string')) 적힌 인코딩을 풀고 작은따옴표로 적은 속성은 큰따옴표로 고친 글이 나온다.
+ * 부품 자체는 건드리지 않으므로 다시 쓰지 않은 부품은 저장해도 바이트가 그대로다.
+ * 압축을 풀면 한도(unpack.mjs)를 넘는 XML 부품은 zip.shut에 이름을 두고, 읽으려 하면 TOO_BIG 오류를 낸다
+ */
+export async function openZip(buf, budget = new Budget(buf.length)) {
   const zip = await JSZip.loadAsync(buf);
+  zip.shut = new Set();
   for (const f of Object.values(zip.files)) {
-    if (f.dir || !/\.(?:xml|rels|vml|hpf)$/i.test(f.name)) continue;
-    const b = await f.async('nodebuffer');
-    if (!b.includes("='") && !b.includes("= '")) continue;
-    const xml = b.toString('utf8'); const next = evenQuotes(xml);
-    if (next !== xml) zip.file(f.name, next);
+    if (f._data?.compression?.magic === '\0\0') f.options.compression = 'STORE'; // 압축하지 않고 넣은 동영상 등은 저장할 때도 그대로 (다시 압축하면 몇십 초가 걸린다)
+    if (f.dir || !/\.(?:xml|rels|vml|hpf|rdf)$/i.test(f.name)) continue;
+    let b;
+    try { b = await budget.read(f, { text: true }); } catch (e) { if (e.code !== 'TOO_BIG') throw e; shutPart(zip, f); continue; }
+    const utf8 = isUtf8(b) && !b.subarray(0, 4).includes(0) && UTF8_XML.test(b.subarray(0, 200).toString('latin1'));
+    const even = !b.includes("='") && !b.includes("= '");
+    const raw = f.async.bind(f);
+    f.async = async (type, ...rest) => {
+      if (type !== 'string') return raw(type, ...rest);
+      const bytes = await raw('nodebuffer'); // JSZip의 글 풀기는 몇 배 느리다
+      if (utf8) return even ? bytes.toString('utf8') : evenQuotes(bytes.toString('utf8'));
+      const k = decodePart(bytes);
+      return evenQuotes(k ? utf8Xml(k.text, k) : bytes.toString('utf8'));
+    };
   }
   return zip;
 }
-export async function loadZip(path) {
+export async function loadZip(path, budget) {
   const buf = readFileSync(path);
-  try { return await openZip(buf); } catch (e) { throw damaged(path, e); }
+  try { return await openZip(buf, budget); } catch (e) { throw damaged(path, e); }
 }
 async function partText(zip, name, path) {
   const f = zip.file(name);
@@ -369,7 +388,7 @@ async function xlsxSheets(zip, path) {
   return [...wb.matchAll(new RegExp(`<${p}sheet\\b[^>]*>`, 'g'))].map((m) => {
     const id = m[0].match(/\sr:id="([^"]*)"|\s\w+:id="([^"]*)"/);
     const t = target[id?.[1] ?? id?.[2]] ?? {};
-    return { name: decode(attr(m[0], 'name') ?? ''), part: t.part, kind: t.kind };
+    return { name: decode(attr(m[0], 'name') ?? ''), part: zip.lenient && zip.shut.has(t.part) ? undefined : t.part, kind: t.kind }; // lenient: 열지 못한 시트는 건너뛴다 (개인정보 가리기가 따로 알린다)
   });
 }
 
@@ -540,20 +559,20 @@ async function searchableTexts(path, ext) {
   if (ext === 'csv') return [(await readCsv(path)).text];
   const zip = await loadZip(path);
   const texts = [];
-  const scan = async (files, spec) => { for (const f of files) texts.push(...blockTexts(await zip.file(f).async('string'), spec)); };
+  const scan = async (files, spec) => { for (const f of files) for (const t of blockTexts(await zip.file(f).async('string'), spec)) texts.push(t); };
   if (ext === 'docx') await scan(await docxNames(zip, path), DOCX_TEXT);
   else if (ext === 'pptx') await scan(PPTX_PARTS(zip), PPTX_TEXT);
   else if (ext === 'xlsx') {
     if (zip.file('xl/sharedStrings.xml')) {
       const xml = await zip.file('xl/sharedStrings.xml').async('string');
       const p = prefixOf(xml, 'sst');
-      texts.push(...blockTexts(xml, { block: `${p}si`, text: `${p}t`, skip: `${p}rPh` }));
+      for (const t of blockTexts(xml, { block: `${p}si`, text: `${p}t`, skip: `${p}rPh` })) texts.push(t);
     }
     for (const s of await xlsxSheets(zip, path)) {
       if (s.kind !== 'worksheet' || !zip.file(s.part)) continue;
       const xml = await zip.file(s.part).async('string');
       const p = prefixOf(xml, 'worksheet');
-      texts.push(...blockTexts(xml, { block: `${p}is`, text: `${p}t`, skip: `${p}rPh` }));
+      for (const t of blockTexts(xml, { block: `${p}is`, text: `${p}t`, skip: `${p}rPh` })) texts.push(t);
     }
   } else throw new Error(`파일 엔진이 지원하지 않는 형식: .${ext}`);
   return texts;

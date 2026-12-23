@@ -1,7 +1,7 @@
 // hwpmask.mjs — 복합 파일(hwp와, 문서 안에 든 OLE 개체)의 모든 스트림에서 글을 찾고, 고른 값을 가리고, 남은 곳을 찾는다 (개인정보 가리기용).
 //   글자 수가 그대로인 '*'로만 덮어쓰므로 기록의 길이·자리가 틀어지지 않고, 나머지는 원래 파일 그대로다. 안에 든 zip·문서·글 파일은 열어서 가린다.
 //   열지 못하는 것(암호·배포용 본문, 옛 doc·xls 개체, 매크로 …)은 글자 그대로 보이는 것만 가리고, 확인하지 못한 것으로 알린다.
-import { deflateRawSync, inflateRawSync, inflateSync } from 'node:zlib';
+import { deflateRawSync } from 'node:zlib';
 import { utf16Text } from './csvtext.mjs';
 import { checkAny, maskAny, scanAny } from './ooxmlmask.mjs';
 import { kindOf, starEdits } from './partkind.mjs';
@@ -19,12 +19,15 @@ const OLE_KNOWN = /(?:^|\/)(?:\u0001(?:CompObj|Ole|OleLink)|\u0002OlePres\d+|\u0
 const NATIVE = /(?:^|\/)\u0001Ole10Native$/;
 const OPENED = new Set(['zip', 'cfb', 'xml', 'html', 'rtf', 'mime', 'text', 'none', 'media', 'quiet']);
 
-/** 스트림의 내용. 압축돼 있으면 풀어서 → { data, pack(새 내용) → 스트림 바이트 } */
-function contentOf(e, hwp) {
+/** 스트림의 내용. 압축돼 있으면 풀어서 → { data, pack(새 내용) → 스트림 바이트 } | null(풀면 한도를 넘는다) */
+function contentOf(e, hwp, budget) {
   const same = { data: e.data, pack: (b) => b };
   if (!hwp || !e.data.length || /^(?:FileHeader|PrvText|PrvImage)$/.test(e.path)) return same;
-  try { const b = inflateRawSync(e.data); return b.length ? { data: b, pack: (x) => deflateRawSync(x) } : same; } catch { return same; }
+  try { const b = budget.inflate(e.data); return b.length ? { data: b, pack: (x) => deflateRawSync(x) } : same; } catch (err) { return err.code === 'TOO_BIG' ? null : same; }
 }
+
+/** 모든 스트림을 한도 안에서 풀 수 있는가 */
+export const cfbFits = (cfb, budget) => { const hwp = !!headerOf(cfb); return streamsOf(cfb).every((e) => contentOf(e, hwp, budget)); };
 
 /** 포장된 파일(Ole10Native) → { data: 안의 파일, name, pack } | null */
 function openNative(b) {
@@ -105,11 +108,11 @@ function starRaw(data, views, find, onHit) {
 /** 스트림마다 든 글 → out.texts에 { part, text }, 열지 못한 것은 out.unread에 */
 export async function scanCfb(cfb, name, out) {
   const hwp = !!headerOf(cfb); const at = name ? `${name}/` : '';
-  await walk(cfb, name, hwp, out.unread, async (e, data, inner) => {
+  await walk(cfb, name, hwp, out, async (e, data, inner) => {
     if (inner) { await scanAny(`${at}${e.path}`, data, out, inner.name); return; }
     const lines = [];
     for (const v of viewsIn(e, data, hwp)) {
-      if (v.para) { lines.push(...v.text.split('\n')); continue; }
+      if (v.para) { for (const l of v.text.split('\n')) lines.push(l); continue; }
       if (!v.wide) continue;
       for (const s of v.text.split(/[\u0000-\u0008\u000b-\u001f]+/)) { const n = s.charCodeAt(0); lines.push(n >= 5 && n < s.length ? s.slice(1, n + 1) : s); }
     }
@@ -120,12 +123,14 @@ export async function scanCfb(cfb, name, out) {
 }
 
 /** 스트림마다 fn(e, 내용, inner(열 수 있는 것) | null, pack). 열지 못한 것은 unread(이름들)에 */
-async function walk(cfb, name, hwp, unread, fn, { top = false } = {}) {
+async function walk(cfb, name, hwp, { unread, budget }, fn, { top = false } = {}) {
   const at = name ? `${name}/` : ''; const locked = isLockedHwp(cfb);
-  for (const e of streamsOf(cfb)) {
+  // 본문이 먼저: 안에 든 큰 것이 한도를 다 쓰기 전에 본다
+  for (const e of streamsOf(cfb).sort((a, b) => HWP_KNOWN.test(b.path) - HWP_KNOWN.test(a.path))) {
     if (hwp && locked && SECTION.test(e.path)) { unread.add(at + e.path); continue; }
     if (hwp && e.path === 'FileHeader') continue;
-    const { data, pack } = contentOf(e, hwp);
+    const content = contentOf(e, hwp, budget); if (!content) { unread.add(at + e.path); continue; }
+    const { data, pack } = content;
     if (hwp && HWP_KNOWN.test(e.path) && !['zip', 'cfb'].includes(kindOf(data).kind)) { await fn(e, data, null, pack); continue; }
     if (NATIVE.test(e.path)) {
       const n = openNative(data);
@@ -144,7 +149,7 @@ async function walk(cfb, name, hwp, unread, fn, { top = false } = {}) {
 /** cfb.entries를 고친다 → 바뀌었는가 */
 export async function maskCfb(cfb, name, job) {
   const hwp = !!headerOf(cfb); let changed = false;
-  await walk(cfb, name, hwp, new Set(), async (e, data, inner, pack) => {
+  await walk(cfb, name, hwp, { unread: new Set(), budget: job.budget }, async (e, data, inner, pack) => {
     if (hwp && e.path === 'PrvImage') { if (data.length && !data.equals(BLANK_PNG)) { e.data = BLANK_PNG; changed = true; } return; } // 첫 쪽이 그림으로 찍혀 있다
     if (!pack) return;
     let next;
@@ -169,24 +174,24 @@ export function cutPreview(text) {
 /** 값이 아직 든 스트림을 ctx.left(값, 이름)으로, 열지 못한 것을 ctx.unread에 */
 export async function checkCfb(cfb, name, ctx, { top = false } = {}) {
   const hwp = !!headerOf(cfb); const at = name ? `${name}/` : '';
-  await walk(cfb, name, hwp, ctx.unread, async (e, data, inner) => {
+  await walk(cfb, name, hwp, ctx, async (e, data, inner) => {
     if (inner) { await checkAny(`${at}${e.path}`, data, ctx, inner.name); return; }
     for (const v of viewsIn(e, data, hwp)) for (const h of finderFor(v, ctx.find)(v.text)) ctx.left(h.value, at + e.path);
     if (!hwp) for (const [n, value] of ctx.find.doubles) if (data.includes(n)) ctx.left(value, at + e.path);
     if (/(^|\/)PowerPoint Document$/.test(e.path)) {
       let n = 0;
-      for (const o of pptObjects(data)) { const id = `${at}${e.path}/object${++n}`; ctx.unread.add(id); if (o) await checkAny(id, o, ctx); }
+      for (const o of pptObjects(data, ctx.budget)) { const id = `${at}${e.path}/object${++n}`; ctx.unread.add(id); if (o) await checkAny(id, o, ctx); }
     }
   }, { top });
 }
 
 /** 옛 .ppt 본문 스트림에 든 개체(OLE 저장소 기록 0x1011)들. 앞에 크기를 적고 압축해 둔 것은 푼다. 풀지 못하면 null */
-function* pptObjects(data) {
+function* pptObjects(data, budget) {
   for (let i = 0; i + 8 <= data.length;) {
     const body = data.subarray(i + 8, i + 8 + data.readUInt32LE(i + 4));
     if (data.readUInt16LE(i + 2) === 0x1011) {
       let out = body;
-      if (data.readUInt16LE(i) >> 4 === 1) try { out = inflateSync(body.subarray(4), { maxOutputLength: 256 << 20 }); } catch { out = null; }
+      if (data.readUInt16LE(i) >> 4 === 1) try { out = budget.inflate(body.subarray(4), false); } catch { out = null; }
       yield out;
     }
     i += 8 + body.length;

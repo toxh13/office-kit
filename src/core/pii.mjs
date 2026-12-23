@@ -10,8 +10,9 @@ import { isCfb, readCfb } from './cfb.mjs';
 import { decodeBytes, spliceText } from './csvtext.mjs';
 import { isLockedHwp } from './hwpmask.mjs';
 import { writeDocument } from './officefile.mjs';
-import { PACKAGE_EXTS, checkFile, maskFile, scanFile } from './ooxmlmask.mjs';
+import { PACKAGE_EXTS, checkFile, fitsLimits, maskFile, scanFile } from './ooxmlmask.mjs';
 import { makeFinder, plain, sameLength } from './piifind.mjs';
+import { tooBig } from './unpack.mjs';
 
 /** 찾는 종류 (화면 순서) */
 export const PII_TYPES = {
@@ -238,7 +239,10 @@ const CFB_HWP = new Set(['hwp', 'hwt']);
 
 /** 문서의 글 → [{ where, text }]: 본문과 본문 밖의 글(머리말·꼬리말·각주·메모) */
 async function documentSections(path) {
-  const r = await readDocument(path);
+  const ext = extOf(path); let r;
+  // 압축을 풀면 너무 큰 부품이 있으면 본문은 부품 읽기에만 맡긴다 (열지 못한 부품의 이름은 거기서 알린다)
+  if ((ext === 'hwpx' || CFB_HWP.has(ext)) && !await fitsLimits(path)) return [];
+  try { r = await readDocument(path); } catch (e) { if (e.code !== 'TOO_BIG') throw e; return []; }
   return [{ where: '본문', text: String(r.text ?? '') }, ...(r.aside ?? [])].filter((s) => s.text);
 }
 
@@ -257,7 +261,7 @@ export async function scanDocument(path, { types } = {}) {
   const hidden = new Map();
   for (const { part, text: t, extra = '' } of texts) {
     const here = groupPii(findPii(t, { types }), t); const own = new Set(here.map((it) => it.value.toLowerCase()));
-    here.push(...groupPii(findPii(extra, { types }), extra).filter((it) => !own.has(it.value.toLowerCase())));
+    for (const it of groupPii(findPii(extra, { types }), extra)) if (!own.has(it.value.toLowerCase())) here.push(it);
     for (const it of here) {
       const key = it.value.toLowerCase();
       if (seen.has(key)) continue;
@@ -266,7 +270,7 @@ export async function scanDocument(path, { types } = {}) {
       if (was) { was.count += it.count; if (!was.where.split(', ').includes(part)) was.where += `, ${part}`; } else hidden.set(key, { ...it, where: part });
     }
   }
-  items.push(...hidden.values());
+  for (const it of hidden.values()) items.push(it); // push(...)는 십만 개가 넘으면 멈춘다
   return { path, items, total, chars: text.length, ...(unread.length ? { uncheckedParts: unread } : {}) };
 }
 /** 본문 읽기에 나오지 않는 글과 열지 못한 개체 */
@@ -328,6 +332,7 @@ export async function maskDocument(path, { output, types, values } = {}) {
     // 링크 주소처럼 보이지 않는 곳에 다르게 적힌 같은 번호도 함께 가린다
     pick = pick.filter((it) => chosen.includes(it) || (it.where && keys.has(sameKey(it))));
   }
+  if (!pick.length && scan.uncheckedParts) throw new Error(`가릴 개인정보를 찾지 못했지만, 열어 보지 못한 개체 ${scan.uncheckedParts.length}개는 확인하지 못했습니다: ${scan.uncheckedParts.slice(0, 5).join(', ')}`);
   if (!pick.length) throw new Error('가릴 개인정보가 없어요');
   const ext = extOf(path);
   if (CFB_HWP.has(ext)) pick = pick.map((it) => ({ ...it, masked: sameLength(it.value, it.masked) })); // 글자 수를 바꿀 수 없다
@@ -344,7 +349,9 @@ export async function maskDocument(path, { output, types, values } = {}) {
       if (CFB_HWP.has(ext)) {
         // 본문이 암호로 바뀐 것(배포용)과 옛 형식은 엔진으로 풀어 쓴 뒤에
         const buf = readFileSync(path);
-        if (!isCfb(buf) || isLockedHwp(readCfb(buf))) { const r = await replaceText(path, pairs, { output, engine: 'file' }); engine = r.engine; add(pairs.map(([v], i) => [v, r.counts?.[i] ?? 0])); from = output; }
+        if (!isCfb(buf) || isLockedHwp(readCfb(buf))) {
+          if (!await fitsLimits(path)) throw tooBig(basename(path));
+          const r = await replaceText(path, pairs, { output, engine: 'file' }); engine = r.engine; add(pairs.map(([v], i) => [v, r.counts?.[i] ?? 0])); from = output; }
       }
       const r = await maskFile(from, pairs, output);
       add(r.counts); carryZone(path, output);

@@ -144,7 +144,8 @@ const HEADER_CODES = /&(?:"[^"]*"|K[0-9A-Fa-f]{6}|K\d\d[+-]\d{3}|\d+|[LCRPNDTZFA
 export async function readBook(zip, { details = false } = {}) {
   const wb = await zip.file('xl/workbook.xml')?.async('string');
   if (!wb) return null;
-  const text = async (part) => (part && zip.file(part) ? zip.file(part).async('string') : '');
+  const shut = (part) => zip.lenient && zip.shut?.has(part); // 열지 못한 부품을 건너뛰는 것은 개인정보 가리기뿐 (따로 알린다). 보통은 TOO_BIG 오류
+  const text = async (part) => (part && zip.file(part) && !shut(part) ? zip.file(part).async('string') : '');
   const rels = new Map((await relsOf(zip, 'xl/workbook.xml')).map((r) => [r.id, r]));
   const shared = [...(await text([...rels.values()].find((r) => r.type === 'sharedStrings')?.part ?? 'xl/sharedStrings.xml'))
     .matchAll(/<(?:\w+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?si>)/g)].map((m) => richText(m[1] ?? ''));
@@ -155,7 +156,7 @@ export async function readBook(zip, { details = false } = {}) {
   for (const [tag] of wb.matchAll(/<(?:\w+:)?sheet\b[^>]*>/g)) {
     const id = /\s\w+:id="([^"]*)"/.exec(tag);
     const rel = rels.get(id?.[1]);
-    if (rel?.type !== 'worksheet' || !rel.part || !zip.file(rel.part)) continue;
+    if (rel?.type !== 'worksheet' || !rel.part || !zip.file(rel.part) || shut(rel.part)) continue;
     const name = attrOf(tag, 'name') ?? '';
     const xml = await text(rel.part);
     const parts = splitSheet(xml);
