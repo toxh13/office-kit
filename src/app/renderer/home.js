@@ -55,7 +55,7 @@
       const remove = h('button', { class: 'icon-btn sm recent-remove', title: '목록에서 빼기', 'aria-label': `${r.name} 목록에서 빼기`, onclick: (e) => { e.stopPropagation(); removeRecent(r.path); } }, icon('x'));
       const pin = h('button', {
         class: `icon-btn sm recent-pin${r.pinned ? ' on' : ''}`, title: r.pinned ? '고정 풀기' : '목록 맨 위에 고정',
-        'aria-label': `${r.name} ${r.pinned ? '고정 풀기' : '고정'}`, 'aria-pressed': String(!!r.pinned),
+        'aria-label': r.pinned ? `‘${r.name}’ 고정 풀기` : `‘${r.name}’ 고정`, 'aria-pressed': String(!!r.pinned),
         onclick: async (e) => { e.stopPropagation(); try { renderRecent(await call(K.recent.pin(r.path, !r.pinned))); } catch (err) { showError(err); } },
       }, icon('pin'));
       return h('li', { class: `recent-item${r.exists ? '' : ' missing'}${r.pinned ? ' pinned' : ''}` }, open, pin, remove);
@@ -1311,7 +1311,7 @@
       const id = `model-${p.id}`;
       const input = h('input', {
         class: 'input', id, type: 'text', maxlength: '100', spellcheck: 'false', autocomplete: 'off',
-        placeholder: `기본 모델${MODEL_EXAMPLE[p.id] ? ` (${MODEL_EXAMPLE[p.id]})` : ''}`, dataset: { provider: p.id },
+        placeholder: MODEL_EXAMPLE[p.id] ? `기본 모델 (${MODEL_EXAMPLE[p.id]})` : '기본 모델', dataset: { provider: p.id },
       });
       input.value = models[p.id] ?? '';
       input.addEventListener('change', () => saveSettings({ models: { [p.id]: input.value.trim() } }));
