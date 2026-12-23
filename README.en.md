@@ -31,7 +31,7 @@ A Windows desktop app to **open, check and edit** Hangul (HWP/HWPX), Word, Power
 
 The installer adds shortcuts, an **"Open with Office Kit"** context-menu entry and registers Office Kit as a *candidate* default app (you choose whether to make it the default). Uninstall from Settings → Apps.
 
-When a new version is out, a bar in the Home tab tells you. It is downloaded and installed only when you press the button (see [New versions](#new-versions)). You can also download it from Releases and install it over the old one. Versions up to 0.2.0 do not have this notice, so get 0.3.0 from Releases yourself.
+When a new version is out, a bar in the Home tab tells you. It is downloaded and installed only when you press the button (see [New versions](#new-versions)). You can also download it from Releases and install it over the old one. Versions up to 0.2.0 do not have this notice, so get the new version from Releases yourself. The installer closes the app and the Office Kit server started by AI tools; restart Claude or the other AI app afterwards to connect again.
 
 ## Features
 
