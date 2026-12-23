@@ -573,7 +573,7 @@ async function start() {
     const m = await loadPii();
     try {
       const r = await m.scanDocument(doc.path);
-      return { path: doc.path, items: r.items, total: r.total, chars: r.chars, types: m.PII_TYPES, output: m.maskedPathFor(doc.path), note: r.uncheckedParts ? m.uncheckedNote(r.uncheckedParts) : '' };
+      return { path: doc.path, items: r.items, total: r.total, chars: r.chars, types: m.PII_TYPES, output: m.maskedPathFor(doc.path), note: r.uncheckedParts ? m.uncheckedNote(r.uncheckedParts) : '', body: r.bodyUnchecked ? m.BODY_NOTE : '' };
     } catch (err) { throw Object.assign(fail(`개인정보를 찾지 못했어요: ${err?.message ?? err}`, 'PII_FAILED'), { detail: err?.stack ?? '' }); }
   }
 

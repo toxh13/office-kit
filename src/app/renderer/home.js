@@ -735,6 +735,8 @@
     if (!dlg.open || !state.doc || pathKey(state.doc.path) !== pathKey(d0.path)) return;
     pii.path = r.path; // 찾은 문서 — 가리기 요청에 함께 보내 같은 문서에만 적용
     pii.items = r.items.map((it) => ({ ...it, on: true }));
+    const unseen = r.body ? [h('div', { class: 'warn-note' }, icon('alert'), h('div', {}, h('p', { text: r.body })))] : []; // 본문을 열지 못했으면 이것부터
+    if (!pii.items.length && r.body) { body.replaceChildren(...unseen, h('p', { class: 'help', text: r.note })); return; }
     if (!pii.items.length) {
       body.replaceChildren(h('div', { class: 'diff-msg', text: `개인정보를 찾지 못했어요 (글자 ${r.chars.toLocaleString()}자 확인). 그림 속 글자나 띄어 쓴 번호는 찾지 못하니 직접 확인해 주세요.` }), ...(r.note ? [h('p', { class: 'help', text: r.note })] : []));
       return;
@@ -759,7 +761,7 @@
       btn.lastChild.textContent = n && !pdfOnly ? `가린 사본 만들기 (${n}가지)` : '가린 사본 만들기';
     };
     all.addEventListener('change', () => { pii.items.forEach((it, i) => { it.on = all.checked; boxes[i].checked = all.checked; }); sync(); });
-    body.replaceChildren(h('table', { class: 'diff-table' },
+    body.replaceChildren(...unseen, h('table', { class: 'diff-table' },
       h('thead', {}, h('tr', {}, h('th', {}, all), h('th', { text: '종류' }), h('th', { text: '찾은 값' }), h('th', { text: '가린 모양' }), h('th', { text: '앞뒤 글' }))),
       h('tbody', {}, ...pii.items.map((it, i) => h('tr', { class: 'pii-row' },
         h('td', {}, boxes[i]),

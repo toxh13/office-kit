@@ -303,6 +303,19 @@ describe('개인정보 · HWPX 일괄 변환', () => {
     assert.doesNotMatch(masked, /남지 않은 것을 확인/);
   });
 
+  test('본문을 열지 못했으면 찾지 못했다고 하지 않고 그것부터 말한다', async () => {
+    const z = await JSZip.loadAsync(readFileSync(tmp.path('obj.docx'))); z.file('word/document.xml', await z.file('word/document.xml').async('string') + ' '.repeat(210 * 1048576));
+    writeFileSync(tmp.path('huge.docx'), await z.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+    const found = await ok('office_find_pii', { path: 'huge.docx' });
+    assert.match(found, /^본문을 확인하지 못했습니다[^]*word\/document\.xml/); assert.doesNotMatch(found, /찾지 못했/);
+    await fails('office_mask_pii', { path: 'huge.docx' }, /본문을 확인하지 못했습니다/);
+    // 본문 말고 다른 곳에서 찾은 것이 있어도
+    const y = await JSZip.loadAsync(readFileSync(tmp.path('huge.docx'))); y.file('customXml/item1.xml', '<a>010-1234-5678</a>');
+    writeFileSync(tmp.path('huge.docx'), await y.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+    assert.match(await ok('office_find_pii', { path: 'huge.docx' }), /^본문을 확인하지 못했습니다[^]*1가지/);
+    assert.match(await ok('office_mask_pii', { path: 'huge.docx' }), /참고: 본문을 확인하지 못했습니다[^]*모두 가렸다고 말하지 말 것/);
+  });
+
   test('office_hwpx_batch: 폴더의 hwp → hwpx + 보고서', async () => {
     mkdirSync(tmp.path('batch/sub'), { recursive: true });
     copyFileSync(join(ROOT, 'examples', '신청서.hwp'), tmp.path('batch/a.hwp'));

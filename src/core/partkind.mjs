@@ -4,6 +4,7 @@ import { isCfb } from './cfb.mjs';
 import { unescapeUrl } from './piifind.mjs';
 
 const MEDIA = /\.(?:png|jpe?g|jfif|gif|bmp|tiff?|webp|ico|wdp|hdp|jxr|pcx|pict?|pct|emf|wmf|emz|wmz|svgz|eps|ttf|ttc|otf|odttf|fntdata|woff2?|mp[34]|m4[av]|wav|wma|wmv|avi|mov|mpe?g|mid|midi|ogg|flac|aac|swf|glb|webm|mkv|heic|avif)$/i;
+const PICTURE = /\.(?:png|jpe?g|jfif|gif|bmp|tiff?|webp|ico|wdp|hdp|jxr|pcx)$/i;
 // 글이 들지 않는 이진 부품: 프린터 설정 등
 const QUIET = /(?:^|\/)(?:printerSettings\d*|binaryIndex\d*|customProperty\d*)\.bin$/i;
 const MAGIC = [[0, '89504e47'], [0, 'ffd8ff'], [0, '47494638'], [0, '424d'], [0, '49492a00'], [0, '4d4d002a'], [0, '4949bc'], [0, 'd7cdc69a'], [0, '010009000003'], [40, '20454d46'], [0, '4f54544f'], [0, '774f4646'], [0, '774f4632'], [0, '74746366'], [4, '66747970'], [0, '494433'], [0, '52494646']];
@@ -66,6 +67,11 @@ export function kindOf(buf, name = '') {
   if (/^<[?!\w]/.test(s)) return { kind: /^<\?xml/.test(s) || /\.(?:xml|vml|rels|hpf|rdf|svg|hml|psmdcp|xsl|xsd)$/i.test(name) || /<\/[\w:]+>\s*$/.test(t.text.slice(-200)) ? 'xml' : 'html', ...t };
   return { kind: 'text', ...t };
 }
+
+export const HEAD = 0x20000; // 그림은 앞부분에 적힌 정보(찍은 사람 등)만 본다
+export const pictureName = (name) => PICTURE.test(name);
+/** 앞부분만 봐도 그림인 것이 분명한가 (이름만 그림인 zip·글이 아니다) */
+export const isPicture = (head, name) => pictureName(name) && !looksLikeText(head) && kindOf(head, name).kind === 'media';
 
 /** 모르는 머리글 뒤에 zip·복합 파일이 그대로 붙어 있으면 그 부분 (볼 수는 있지만, 머리글을 모르니 고치지는 않는다) */
 export function tailOf(buf) {

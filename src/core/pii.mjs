@@ -248,7 +248,7 @@ async function documentSections(path) {
 
 /**
  * 문서에서 찾기 → { items: groupPii 결과(보이지 않는 부품에서만 나온 것은 where: 부품 이름), total, chars: 본문 글자 수,
- *   uncheckedParts?: [열어 보지 못한 개체의 이름] }
+ *   uncheckedParts?: [열어 보지 못한 개체의 이름], bodyUnchecked?: 본문도 열지 못함 (BODY_NOTE를 먼저 말한다) }
  */
 export async function scanDocument(path, { types } = {}) {
   path = resolve(path);
@@ -271,7 +271,7 @@ export async function scanDocument(path, { types } = {}) {
     }
   }
   for (const it of hidden.values()) items.push(it); // push(...)는 십만 개가 넘으면 멈춘다
-  return { path, items, total, chars: text.length, ...(unread.length ? { uncheckedParts: unread } : {}) };
+  return { path, items, total, chars: text.length, ...(unread.length ? { uncheckedParts: unread } : {}), ...bodyShut(unread) };
 }
 /** 본문 읽기에 나오지 않는 글과 열지 못한 개체 */
 async function insideOf(path) {
@@ -282,6 +282,11 @@ async function insideOf(path) {
 }
 /** 열어 보지 못한 개체를 알리는 말 */
 export const uncheckedNote = (parts) => `열어 보지 못한 개체 ${parts.length}개는 확인하지 못했습니다: ${parts.slice(0, 5).join(', ')}${parts.length > 5 ? ' …' : ''}`;
+
+// 본문이 든 부품: 이것을 열지 못했으면 '찾지 못했다'고 말하지 않는다
+const BODY = /^(?:word\/document\d*\.xml|Contents\/section\d+\.xml|(?:BodyText|ViewText)\/Section\d+|xl\/(?:worksheets\/[^/]+|sharedStrings)\.xml|ppt\/slides\/[^/]+\.xml)$/i;
+const bodyShut = (parts) => (parts?.some((p) => BODY.test(p)) ? { bodyUnchecked: true } : {});
+export const BODY_NOTE = '본문을 확인하지 못했습니다. 압축을 풀면 너무 커서 열지 않았으니, 개인정보가 없다고 보지 말고 직접 확인하세요';
 
 /** 표기만 다른 같은 번호인지 볼 때 쓰는 꼴 (+82 10-1234-5678 = 01012345678) */
 const sameKey = (it) => `${it.type} ${it.type === 'email' ? it.value.toLowerCase() : digits(plain(it.value)).replace(/^82(?=1|2|[3-7])/, (m) => (/^(?:mobile|phone)$/.test(it.type) ? '0' : m))}`;
@@ -316,7 +321,7 @@ function maskCsv(path, pairs, output) {
 /**
  * 가린 사본 만들기. values: 가릴 값 목록 (생략하면 types의 모든 것). output: 결과 경로 (원본과 달라야 함)
  * unchecked가 있으면 remaining이 비었어도 '남은 것이 없다'고 말하면 안 된다.
- * → { output, replaced, items: [{ value, masked, count }], remaining: [{ type, label, value, masked, where: '본문, xl/…' }], engine, notes: [안내], formulas?: 가린 글로 바꾼 수식 칸 수, unchecked?: 확인하지 못한 곳의 수(결과가 없는 수식 칸 + 열지 못한 개체), uncheckedParts?: [열지 못한 개체의 이름] }
+ * → { output, replaced, items: [{ value, masked, count }], remaining: [{ type, label, value, masked, where: '본문, xl/…' }], engine, notes: [안내], formulas?: 가린 글로 바꾼 수식 칸 수, unchecked?: 확인하지 못한 곳의 수(결과가 없는 수식 칸 + 열지 못한 개체), uncheckedParts?: [열지 못한 개체의 이름], bodyUnchecked? }
  */
 export async function maskDocument(path, { output, types, values } = {}) {
   path = resolve(path);
@@ -332,6 +337,7 @@ export async function maskDocument(path, { output, types, values } = {}) {
     // 링크 주소처럼 보이지 않는 곳에 다르게 적힌 같은 번호도 함께 가린다
     pick = pick.filter((it) => chosen.includes(it) || (it.where && keys.has(sameKey(it))));
   }
+  if (!pick.length && scan.bodyUnchecked) throw new Error(`본문을 확인하지 못했습니다. 압축을 풀면 너무 커서 열지 않은 부분: ${scan.uncheckedParts.slice(0, 5).join(', ')}`);
   if (!pick.length && scan.uncheckedParts) throw new Error(`가릴 개인정보를 찾지 못했지만, 열어 보지 못한 개체 ${scan.uncheckedParts.length}개는 확인하지 못했습니다: ${scan.uncheckedParts.slice(0, 5).join(', ')}`);
   if (!pick.length) throw new Error('가릴 개인정보가 없어요');
   const ext = extOf(path);
@@ -373,10 +379,11 @@ export async function maskDocument(path, { output, types, values } = {}) {
   const checked = await checkFile(output, pairs);
   for (const [v, parts] of checked.left) left.set(v, [...new Set([...left.get(v), ...parts])]);
   if (checked.unread.length) { unchecked += checked.unread.length; notes.push(uncheckedNote(checked.unread)); }
+  const body = bodyShut(checked.unread); if (body.bodyUnchecked) notes.unshift(BODY_NOTE);
   const remaining = pick.filter((it) => left.get(it.value).length).map(({ type, label, value, masked }) => ({ type, label, value, masked, where: left.get(value).join(', ') }));
   return {
     output, engine, replaced,
     items: pick.map((it) => ({ type: it.type, label: it.label, value: it.value, masked: it.masked, count: counts.get(it.value) ?? 0 })),
-    remaining, notes, ...(formulas ? { formulas } : {}), ...(unchecked ? { unchecked } : {}), ...(checked.unread.length ? { uncheckedParts: checked.unread } : {}),
+    remaining, notes, ...(formulas ? { formulas } : {}), ...(unchecked ? { unchecked } : {}), ...(checked.unread.length ? { uncheckedParts: checked.unread } : {}), ...body,
   };
 }

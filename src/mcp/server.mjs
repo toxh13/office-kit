@@ -14,7 +14,7 @@ import {
 } from '../core/index.mjs';
 import { PLACEHOLDER } from '../core/officefile.mjs';
 import { pageImage } from '../core/render.mjs';
-import { PII_TYPES, scanDocument, maskDocument, maskedPathFor, uncheckedNote } from '../core/pii.mjs';
+import { BODY_NOTE, PII_TYPES, scanDocument, maskDocument, maskedPathFor, uncheckedNote } from '../core/pii.mjs';
 import { collectHwpFiles, convertHwpBatch, planBatchOutputs, writeBatchReport, BATCH_STATUS_KO } from '../core/batch.mjs';
 import { runMerge, writeMergeReport, MERGE_MAX_ROWS } from '../core/merge.mjs';
 import { commonNotes, noticeFirst, planItemText, planSummary, prepareMerge, resultText, rowNotes, summaryText } from '../core/mergetext.mjs';
@@ -544,8 +544,10 @@ export function createServer() {
     const full = mustExist(path);
     const r = await scanDocument(full, { types });
     const note = r.uncheckedParts ? `\n참고: ${uncheckedNote(r.uncheckedParts)}` : '';
+    const body = r.bodyUnchecked ? `${BODY_NOTE}\n` : '';
+    if (body && !r.items.length) return text(`${body}(${basename(full)})${note}`);
     if (!r.items.length) return text(`개인정보를 찾지 못했어요 (${basename(full)}, 글자 ${r.chars}자 확인)${note}`);
-    return text(`${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context, where }) => ({ label, value, masked, count, context, ...(where ? { where } : {}) })))}${note}`);
+    return text(`${body}${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context, where }) => ({ label, value, masked, count, context, ...(where ? { where } : {}) })))}${note}`);
   }));
 
   server.registerTool('office_mask_pii', {

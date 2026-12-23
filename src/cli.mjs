@@ -613,8 +613,9 @@ const COMMANDS = {
     if (!opt.mask) {
       const r = await m.scanDocument(src, { types });
       const note = r.uncheckedParts && m.uncheckedNote(r.uncheckedParts);
+      if (r.bodyUnchecked) { process.exitCode = 1; if (opt.json) console.error(m.BODY_NOTE); else print(m.BODY_NOTE); }
       if (opt.json) { print(JSON.stringify(r.items, null, 2)); if (note) console.error(note); return; }
-      if (!r.items.length) { print('개인정보를 찾지 못했습니다.'); if (note) print(`참고: ${note}`); return; }
+      if (!r.items.length) { if (!r.bodyUnchecked) print('개인정보를 찾지 못했습니다.'); if (note) print(`참고: ${note}`); return; }
       print(`${r.items.length}가지 (모두 ${r.total}번):`);
       for (const it of r.items) print(`  ${it.label}  ${it.value} → ${it.masked}${it.count > 1 ? ` (${it.count}번)` : ''}`);
       if (note) print(`참고: ${note}`);
@@ -624,6 +625,7 @@ const COMMANDS = {
     const out = notSource(opt.out ? resolve(opt.out) : m.maskedPathFor(src), src);
     if (existsSync(out) && !opt.overwrite) throw new Error(`이미 있는 파일입니다: ${out} (덮어쓰려면 --overwrite)`);
     const r = await m.maskDocument(src, { output: out, types });
+    if (r.bodyUnchecked) process.exitCode = 1;
     if (opt.json) { print(JSON.stringify(r, null, 2)); return; }
     for (const it of r.items) print(`  ${it.label}  ${it.value} → ${it.masked} (${it.count}곳)`);
     print(`가린 사본: ${r.output}`);

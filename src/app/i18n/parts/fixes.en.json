@@ -351,5 +351,7 @@
  "저장하면 누름틀이나 자동 번호의 자리가 어긋나게 되어 저장하지 않았습니다. 한글에서 직접 고치거나, 다른 형식(.hwpx ↔ .hwp)으로 저장해 보세요": "Not saved, because saving would move a form field or an automatic number. Edit the document in Hangul, or save it in the other format (.hwpx ↔ .hwp)",
  "고치지 않고 그대로 둔 것: {0} — 한글에서 직접 고치세요": "Left unchanged: {0} — edit these in Hangul",
  "이 자리의 칸은 채우지 못해서 만든 문서에 그대로 남아요. 본문이나 표 안의 다른 문단으로 옮기면 채울 수 있어요.": "Fields in these places cannot be filled and stay as they are in the created documents. Moved to another paragraph in the body or in a table, they can be filled.",
- "배열 수식 {0}의 일부만 바꿀 수 없습니다 — 배열 전체를 함께 지우거나 먼저 clear로 지우세요": "Cannot change part of the array formula {0} — delete the whole array together or clear it first"
+ "배열 수식 {0}의 일부만 바꿀 수 없습니다 — 배열 전체를 함께 지우거나 먼저 clear로 지우세요": "Cannot change part of the array formula {0} — delete the whole array together or clear it first",
+ "본문을 확인하지 못했습니다. 압축을 풀면 너무 커서 열지 않았으니, 개인정보가 없다고 보지 말고 직접 확인하세요": "The body was not checked. It is too large when unpacked, so it was not opened. Do not assume there is no personal info; check it yourself",
+ "본문을 확인하지 못했습니다. 압축을 풀면 너무 커서 열지 않은 부분: {0}": "The body was not checked. Parts not opened because they are too large when unpacked: {0}"
 }

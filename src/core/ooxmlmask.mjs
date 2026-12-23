@@ -8,7 +8,7 @@ import { attrOf, decodeXml, encodeXml, relsOf, setAttr } from './excel-keep.mjs'
 import { isCfb, readCfb, writeCfb } from './cfb.mjs';
 import { utf16Text } from './csvtext.mjs';
 import { cfbFits, checkCfb, cutPreview, maskCfb, scanCfb } from './hwpmask.mjs';
-import { hasOpaque, kindOf, linesOf, starBytes, starEdits, tailOf, utf8Xml, viewsOf } from './partkind.mjs';
+import { HEAD, hasOpaque, isPicture, kindOf, linesOf, pictureName, starBytes, starEdits, tailOf, utf8Xml, viewsOf } from './partkind.mjs';
 import { makeFinder, sciNumbers, unescapeUrl } from './piifind.mjs';
 import { blockTexts, loadZip, openZip, recalcBook, scanRuns, sharedRefs, syncTables, writeDocument, writeRuns } from './officefile.mjs';
 import { Budget } from './unpack.mjs';
@@ -54,6 +54,11 @@ async function open(buf, budget) {
 const files = (zip) => Object.values(zip.files).filter((f) => !f.dir && !zip.shut.has(f.name));
 /** XML이 아닌 부품의 내용 | null(한도를 넘김) */
 async function bytes(f, budget) {
+  // 그림은 앞부분만: 압축하지 않은 스캔 그림 여럿이 한도를 다 쓰지 않게
+  if (pictureName(f.name)) { const head = await budget.head(f, HEAD); if (isPicture(head, f.name)) return head; }
+  return whole(f, budget);
+}
+async function whole(f, budget) {
   try { return await budget.read(f); } catch (e) { if (e.code !== 'TOO_BIG') throw e; return null; }
 }
 const addAll = (to, list) => { for (const x of list) to.push(x); }; // push(...list)는 수십만 개면 멈춘다
@@ -64,7 +69,7 @@ export async function fitsLimits(path) {
   if (kindOf(buf).kind !== 'zip') return true;
   const zip = await open(buf, budget); if (!zip) return true; // 깨진 파일은 엔진이 알린다
   if (zip.shut.size) return false;
-  for (const f of files(zip)) if (!isXmlPart(f.name) && !await bytes(f, budget)) return false;
+  for (const f of files(zip)) if (!isXmlPart(f.name) && !await whole(f, budget)) return false;
   return true;
 }
 const HWPX_SECTION = /^Contents\/(?:section|masterpage)\d*\.xml$/i;
@@ -520,8 +525,7 @@ export async function checkAny(name, buf, ctx, file = name) {
     if (buf.includes(0)) { look(utf16Text(buf)); look(utf16Text(buf, 1)); }
   } else if (k.kind !== 'none') {
     if (k.kind === 'binary') ctx.unread.add(name);
-    // 그림은 앞부분에 적힌 정보(찍은 사람 등)만
-    const b = k.kind === 'media' && !/\.[ew]mf$/i.test(file) ? buf.subarray(0, 0x20000) : buf;
+    const b = k.kind === 'media' && !/\.[ew]mf$/i.test(file) ? buf.subarray(0, HEAD) : buf;
     look(b.toString('latin1')); look(utf16Text(b)); look(utf16Text(b, 1));
     const tail = k.kind === 'binary' && tailOf(buf); if (tail) await checkAny(name, tail, { ...ctx, unread: new Set() }, '');
     if (k.kind === 'binary') for (const [n, value] of ctx.find.doubles) if (b.includes(n)) ctx.left(value, name);

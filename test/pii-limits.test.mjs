@@ -31,7 +31,7 @@ async function named(src, names, within = 20000) {
 }
 
 test('두 겹으로 압축한 큰 파일 여럿, 3천 겹으로 겹친 zip', async () => {
-  const two = await zipOf({ 'b.zip': await zipOf({ 'a.bin': Buffer.alloc(80 * MB) }) });
+  const two = await zipOf({ 'b.zip': await zipOf({ 'a.bin': Buffer.alloc(210 * MB) }) });
   const bombs = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`${i}.zip`, two]));
   await named(await docx({ 'word/embeddings/x.zip': await zipOf(bombs) }), Object.keys(bombs).map((n) => `word/embeddings/x.zip/${n}/b.zip/a.bin`).toSorted());
   let deep = Buffer.from(PHONE); for (let i = 0; i < 300; i++) deep = await zipOf({ 'n.zip': deep });
@@ -43,20 +43,23 @@ test('두 겹으로 압축한 큰 파일 여럿, 3천 겹으로 겹친 zip', asy
 });
 
 test('머리글에 작게 적은 크기는 믿지 않는다', async () => {
-  const src = await docx({ 'customXml/item1.xml': Buffer.alloc(80 * MB, 0x20) }); const b = readFileSync(src);
+  const src = await docx({ 'customXml/item1.xml': Buffer.alloc(210 * MB, 0x20) }); const b = readFileSync(src);
   for (let i = 0; (i = b.indexOf('customXml/item1.xml', i)) > 0; i++) for (const [sig, at] of [['504b0304', 30], ['504b0102', 46]]) if (b.subarray(i - at, i - at + 4).toString('hex') === sig) b.writeUInt32LE(100, i - at + (at === 30 ? 22 : 24));
   writeFileSync(src, b);
   const s = await scanDocument(src); assert.deepEqual(s.uncheckedParts, ['customXml/item1.xml']);
 });
 
 test('바깥 문서의 XML이 한도를 넘으면: 본문도 열지 않은 것으로 알리고, 읽기는 알아듣는 오류를 낸다', async () => {
-  const src = await docx({}, para(run('12')).repeat(1_800_000));
-  const s = await scanDocument(src); assert.deepEqual([s.items, s.uncheckedParts], [[], ['word/document.xml']]);
-  await assert.rejects(maskDocument(src, { output: tmp.path('big-m.docx') }), /찾지 못했지만.*1개는 확인하지 못했습니다: word\/document\.xml/);
+  const src = await docx({}, para(run('12'.repeat(60))).repeat(1_300_000));
+  const s = await scanDocument(src); assert.deepEqual([s.items, s.uncheckedParts, s.bodyUnchecked], [[], ['word/document.xml'], true]);
+  const cli = await import('node:child_process').then((m) => m.spawnSync(process.execPath, ['src/cli.mjs', 'pii', src], { encoding: 'utf8', cwd: new URL('..', import.meta.url), env: { ...process.env, OFFICEKIT_USER_DATA: tmp.path('user') } }));
+  assert.equal(cli.status, 1); assert.match(cli.stdout, /^본문을 확인하지 못했습니다/); assert.doesNotMatch(cli.stdout, /찾지 못했습니다/);
+  await assert.rejects(maskDocument(src, { output: tmp.path('big-m.docx') }), { message: /^본문을 확인하지 못했습니다.*: word\/document\.xml/ });
   await assert.rejects(readDocument(src, { engine: 'file' }), (e) => e.code === 'TOO_BIG' && /너무 커서.*document\.xml/.test(e.message));
   // xlsx: 시트 하나만 넘친다 → 나머지는 가리고, 넘친 시트는 바이트 그대로 남기고 알린다
-  const x = await makeXlsx(tmp.path('two.xlsx'), [{ name: 'A', data: row(1, str('A1', PHONE), num('B1', 1012345678)) }, { name: 'B', data: row(1, num('A1', 1)).repeat(2_400_000) }]);
+  const x = await makeXlsx(tmp.path('two.xlsx'), [{ name: 'A', data: row(1, str('A1', PHONE), num('B1', 1012345678)) }, { name: 'B', data: row(1, num('A1', '1'.repeat(90))).repeat(1_700_000) }]);
   const out = await named(x, ['xl/worksheets/sheet2.xml']);
+  const again = await maskDocument(x, { output: out }); assert.equal(again.bodyUnchecked, true); assert.match(again.notes[0], /^본문을 확인하지 못했습니다/);
   assert.doesNotMatch((await part(out, 'xl/worksheets/sheet1.xml')).toString(), /1234-?5678/);
   await assert.rejects(setCells(x, { A1: 'x' }, { output: tmp.path('two-s.xlsx'), engine: 'file' }), { code: 'TOO_BIG' });
 });
@@ -65,11 +68,11 @@ test('hwp: 풀면 너무 큰 스트림은 엔진에도 넘기지 않는다', asy
   const head = Buffer.alloc(256); head.write('HWP Document File'); head.writeUInt32LE(0x05010000, 32); head.writeUInt32LE(1, 36);
   const text = Buffer.from(`전화 ${PHONE}\r`, 'utf16le'); const rec = Buffer.alloc(4); rec.writeUInt32LE((67 | (text.length << 20)) >>> 0);
   const base = { FileHeader: head, DocInfo: deflateRawSync(Buffer.alloc(64)), 'BodyText/Section0': deflateRawSync(Buffer.concat([rec, text])) };
-  for (const name of ['BodyText/Section1', 'BinData/BIN0001.png']) { const src = tmp.path(`h${++seq}.hwp`); writeFileSync(src, makeCfb({ ...base, [name]: deflateRawSync(Buffer.alloc(80 * MB)) })); await named(src, [name]); }
+  for (const name of ['BodyText/Section1', 'BinData/BIN0001.png']) { const src = tmp.path(`h${++seq}.hwp`); writeFileSync(src, makeCfb({ ...base, [name]: deflateRawSync(Buffer.alloc(210 * MB)) })); await named(src, [name]); }
 });
 
 test('옛 .ppt의 개체, 같은 구역을 되풀이해 가리키는 복합 파일도 끝없이 풀지 않는다', async () => {
-  const b = new Budget(0); assert.throws(() => b.inflate(deflateSync(Buffer.alloc(80 * MB)), false), { code: 'TOO_BIG' });
+  const b = new Budget(0); assert.throws(() => b.inflate(deflateSync(Buffer.alloc(210 * MB)), false), { code: 'TOO_BIG' });
   const cfb = makeCfb(Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`S${i}`, Buffer.alloc(100_000, 65)])));
   const at = []; for (let i = 0; (i = cfb.indexOf(Buffer.from('S\0', 'latin1'), i)) >= 0; i++) if (cfb[i + 66] === 2 && cfb.readUInt32LE(i + 120) === 100_000) at.push(i);
   assert.equal(readCfb(cfb).entries.filter((e) => e.type === 2).length, 40);
@@ -85,6 +88,19 @@ test('큰 보통 문서: 이미 압축된 동영상과 긴 본문은 그대로 �
   const src = await docx({ 'word/media/a.mp4': video, 'word/media/b.mp4': video.subarray(5) }, para(run(`전화 ${PHONE}`)) + Array.from({ length: 150_000 }, (_, i) => para(run(`${i}번째 줄 금액 ${(i * 7919) % 100000}원`))).join(''));
   const r = await maskDocument(src, { output: tmp.path('v-m.docx') });
   assert.deepEqual([r.items.length, r.unchecked, r.remaining], [1, undefined, []]);
+});
+
+test('작은 파일에 든 긴 표(70MB)와 압축하지 않은 큰 그림 여럿도 보통 문서다', async () => {
+  const long = await docx({}, para(run(`전화 ${PHONE}`)) + ' '.repeat(70 * MB)); assert.ok(readFileSync(long).length < MB);
+  const s = await scanDocument(long); assert.deepEqual([s.items.length, s.uncheckedParts, s.bodyUnchecked], [1, undefined, undefined]);
+  // 스캔한 쪽 12장. 이름만 그림인 zip·글은 여전히 연다
+  const bmp = Buffer.alloc(18 * MB); bmp.write('BM'); bmp.writeUInt32LE(bmp.length, 2); bmp.write(PHONE, 200);
+  const scans = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`word/media/image${i + 1}.bmp`, bmp]));
+  const src = await docx({ ...scans, 'word/media/z.bmp': await zipOf({ 'a.txt': '전화 010-2222-3333' }), 'word/media/t.png': `전화 010-4444-5555${'가 '.repeat(100_000)}` });
+  const f = await scanDocument(src); assert.deepEqual([f.items.map((x) => x.value).sort(), f.uncheckedParts], [[PHONE, '010-2222-3333', '010-4444-5555'], undefined]);
+  const r = await maskDocument(src, { output: tmp.path('bmp-m.docx') });
+  assert.equal(r.unchecked, undefined); assert.deepEqual(r.remaining.map((x) => x.value), [PHONE], '그림에 적힌 정보는 남은 것으로 알린다');
+  assert.ok((await part(r.output, 'word/media/image12.bmp')).equals(bmp));
 });
 
 test('.gz: 그림(emz·wmz·svgz)이 아니면 열지 못한 것으로 알린다', async () => {

@@ -733,6 +733,8 @@
  "복구한 내용은 아직 파일에 저장되지 않았습니다": "Recovered content hasn't been saved to the file yet",
  "복구할 자동 저장 사본이 없습니다": "No autosave copy to recover",
  "본문": "Body text",
+ "본문을 확인하지 못했습니다. 압축을 풀면 너무 커서 열지 않았으니, 개인정보가 없다고 보지 말고 직접 확인하세요": "The body was not checked. It is too large when unpacked, so it was not opened. Do not assume there is no personal info; check it yourself",
+ "본문을 확인하지 못했습니다. 압축을 풀면 너무 커서 열지 않은 부분: {0}": "The body was not checked. Parts not opened because they are too large when unpacked: {0}",
  "부제목 2": "Subtitle 2",
  "부제목을 입력하세요": "Enter a subtitle",
  "부탁할 내용이 너무 길어요 ({0}자 이하)": "Your request is too long ({0} characters max)",
