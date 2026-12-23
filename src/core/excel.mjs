@@ -11,6 +11,7 @@ import { comCall, comAvailableFor, probe } from './com.mjs';
 import { writeFileAtomic } from './atomic.mjs';
 import { decodeBytes, encodeBytes, guessSeparator } from './csvtext.mjs';
 import { parseCsv } from './officefile.mjs';
+import { isoSerial } from './xlsxread.mjs';
 import { assertTrustedForApp, isFromInternet } from './index.mjs';
 import {
   attrOf, decodeXml, encodeXml, itemsOf, joinSheet, PartCopier, putItem, relsOf, relsPath, restoreSheet, setAttr, splitSheet, stripForExceljs,
@@ -1449,6 +1450,13 @@ async function forExceljs(buf) {
   for (const part of Object.keys(zip.files).filter((x) => /^xl\/worksheets\/_rels\/[^/]+\.rels$/.test(x))) {
     const xml = await zip.file(part).async('string');
     zip.file(part, xml.replace(/(\sTarget=")\/?(?:xl\/)?(tables\/[^/"]+")/g, '$1../$2'));
+  }
+  // 날짜를 글로 적은 칸(t="d")은 '2026-12-23'에서 2026만 읽으므로 날짜 번호로 바꿔 읽힌다
+  const d1904 = /<(?:\w+:)?workbookPr\b[^>]*\sdate1904="(?:1|true)"/.test(await zip.file('xl/workbook.xml')?.async('string') ?? '');
+  for (const part of Object.keys(zip.files).filter((x) => /^xl\/worksheets\/[^/]+\.xml$/.test(x))) {
+    const xml = await zip.file(part).async('string');
+    if (!/\st="d"/.test(xml)) continue;
+    zip.file(part, xml.replace(/(<(?:\w+:)?c\b[^>]*?)\st="d"([^>]*(?<!\/)>(?:(?!<\/(?:\w+:)?c>)[\s\S])*?<(?:\w+:)?v\b[^>]*>)([^<]*)/g, (m, a, b, v) => { const n = isoSerial(v, d1904); return n === null ? `${a} t="str"${b}${v}` : `${a}${b}${n}`; }));
   }
   for (const part of Object.keys(zip.files).filter((x) => /^xl\/tables\/[^/]+\.xml$/.test(x))) {
     const xml = await zip.file(part).async('string');

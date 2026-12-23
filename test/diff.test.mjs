@@ -115,3 +115,13 @@ test('diffDocuments: 실제 hwpx·docx·xlsx 파일', async () => {
     await assert.rejects(diffDocuments(a, join(dir, 'a.docx')), /같은 형식/);
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
 });
+
+test('diffUnits: 바뀐 줄이 수천 개여도 빠르게', () => {
+  const line = (i, x) => `${i}번 항목은 담당 부서에서 확인한 뒤 ${x} 처리하기로 했으며 관련 자료는 별도로 붙인 문서를 참고한다 ${(i * 7919) % 100003}`.repeat(3);
+  const a = Array.from({ length: 3000 }, (_, i) => ({ text: line(i, '승인') })); const b = a.map((_, i) => ({ text: i % 2 ? line(i, '반려') : `전혀 다른 내용 ${'xyz'.repeat(60)} ${i}` }));
+  const t = performance.now();
+  const r = diffUnits(a, b);
+  assert.ok(performance.now() - t < 3000, `${Math.round(performance.now() - t)}ms`);
+  assert.equal(r.stats.changed, 1500);
+  assert.equal(r.truncated, true);
+});

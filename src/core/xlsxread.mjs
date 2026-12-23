@@ -38,11 +38,13 @@ function formatter(code) {
   }
   // 000-0000-0000, 000000-0000000처럼 자릿수를 채우는 형식 (주민번호·전화번호). 조건 [<=9999999]도
   const parts = code.split(';').map((s) => ({ cond: /\[(<=?|>=?|=)(\d+)\]/.exec(s), body: s.replace(/\[[^\]]*\]/g, '').replace(/\\(.)/g, '$1').replace(/"([^"]*)"/g, '$1') }));
-  if (!parts.slice(0, parts[0].cond ? parts.length : 1).every((p) => /^[0#\-() ]+$/.test(p.body) && (p.body.match(/[0#]/g) ?? []).length >= 5 && p.body.includes('0'))) return null;
+  // 조건이 없으면 첫 형식만 쓴다. ###-####처럼 0이 없어도 자리를 가르는 형식이면 된다
+  for (const p of parts) p.ok = /^[0#\-() ]+$/.test(p.body) && (p.body.match(/[0#]/g) ?? []).length >= 5 && /[0-]/.test(p.body);
+  if (!parts.slice(0, parts[0].cond ? parts.length : 1).some((p) => p.ok)) return null;
   return (v) => {
     if (!Number.isInteger(v) || v < 0) return null;
     const hit = parts.find((p) => !p.cond || { '<': v < p.cond[2], '<=': v <= p.cond[2], '>': v > p.cond[2], '>=': v >= p.cond[2], '=': v === Number(p.cond[2]) }[p.cond[1]]);
-    return hit ? fillDigits(hit.body, String(v)) : null;
+    return hit?.ok ? fillDigits(hit.body, String(v)) : null;
   };
 }
 function fillDigits(body, digits) {
@@ -53,6 +55,14 @@ function fillDigits(body, digits) {
     if (left) { out = left.at(-1) + out; left = left.slice(0, -1); } else if (ch === '0') out = `0${out}`;
   }
   return (left + out).trim();
+}
+/** t="d" 칸의 글(2026-12-23T12:00:00) → 날짜 번호 | null */
+export function isoSerial(text, d1904) {
+  const m = /^\s*(?:(\d{4})-(\d\d)-(\d\d))?(?:T?(\d\d):(\d\d)(?::(\d\d(?:\.\d+)?))?)?(?:Z|[+-]\d\d:?\d\d)?\s*$/i.exec(text);
+  if (!m || (!m[1] && !m[4])) return null;
+  const day = m[1] ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86400000 + 25569 - (d1904 ? 1462 : 0) : 0;
+  const clock = (Number(m[4] ?? 0) * 3600 + Number(m[5] ?? 0) * 60 + Number(m[6] ?? 0)) / 86400;
+  return (m[1] && !d1904 && day <= 60 ? day - 1 : day) + clock;
 }
 function dateText(v, d1904, { date, time, total, sec }) {
   if (v < 0) return null;
@@ -163,7 +173,10 @@ export async function readBook(zip, { details = false } = {}) {
       if (type === 'inlineStr') shown = richText(body);
       else if (v === undefined) shown = undefined;
       else if (type === 's') shown = shared[Number(v)] ?? '';
-      else if (type === 'str' || type === 'e' || type === 'd') shown = unescapeText(v);
+      else if (type === 'd') {
+        const n = isoSerial(v, d1904);
+        shown = (n !== null && show[Number(/\ss="(\d+)"/.exec(attrs)?.[1] ?? 0)]?.(n, d1904)) || unescapeText(v);
+      } else if (type === 'str' || type === 'e') shown = unescapeText(v);
       else if (type === 'b') shown = v.trim() === '1' || v.trim() === 'true' ? 'true' : 'false';
       else if (v.trim() !== '') {
         const n = Number(v);

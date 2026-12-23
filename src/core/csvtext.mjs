@@ -28,15 +28,25 @@ export function encodeBytes(text, encoding) {
   return Buffer.from(encoding === 'utf8' ? text : `\ufeff${text}`, 'utf8');
 }
 
-/** 첫 줄에서 따옴표 밖에 가장 많은 구분자 (쉼표·탭·세미콜론, 같으면 쉼표 먼저) */
+const SAMPLE = 20; // 구분자를 짐작할 때 볼 줄 수
+/**
+ * 줄마다 고르게 나오는 구분자 (쉼표·탭·세미콜론, 같으면 쉼표 먼저). 따옴표 안은 세지 않는다.
+ * 첫 줄만 보면 제목 줄이 있거나 머리글에 쉼표가 섞인 파일을 잘못 나눈다
+ */
 export function guessSeparator(text) {
-  const count = { ',': 0, '\t': 0, ';': 0 };
-  let quoted = false;
+  const lines = [];
+  let count = { ',': 0, '\t': 0, ';': 0 }; let quoted = false; let any = false;
+  const flush = () => { if (any) lines.push(count); count = { ',': 0, '\t': 0, ';': 0 }; any = false; };
   for (const ch of text) {
-    if (ch === '"') quoted = !quoted;
-    else if (quoted) continue;
-    else if (ch === '\n' || ch === '\r') break;
-    else if (ch in count) count[ch]++;
+    if (ch === '"') { quoted = !quoted; any = true; } else if (quoted) continue;
+    else if (ch === '\n' || ch === '\r') { flush(); if (lines.length >= SAMPLE) break; } else { any = true; if (ch in count) count[ch]++; }
   }
-  return [',', '\t', ';'].reduce((best, s) => (count[s] > count[best] ? s : best), ',');
+  if (lines.length < SAMPLE) flush();
+  // [같은 개수인 줄 수, 그 개수]
+  const score = (s) => {
+    const same = new Map();
+    for (const l of lines) if (l[s]) same.set(l[s], (same.get(l[s]) ?? 0) + 1);
+    return [...same].map(([n, k]) => [k, n]).sort((a, b) => b[0] - a[0] || b[1] - a[1])[0] ?? [0, 0];
+  };
+  return [',', '\t', ';'].map((s) => [s, ...score(s)]).reduce((best, x) => (x[1] > best[1] || (x[1] === best[1] && x[2] > best[2]) ? x : best))[0];
 }

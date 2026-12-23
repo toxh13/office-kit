@@ -7,6 +7,7 @@ import { readDocument, replaceText, setCells } from '../src/core/index.mjs';
 import { tempDir } from './helpers/fixtures.mjs';
 import { makeXlsx, zipPart, str, num, fml, row, styles, table } from './helpers/xlsx-raw.mjs';
 import { xmlProblems } from './helpers/ooxml.mjs';
+import { excelEdit } from '../src/core/excel.mjs';
 
 const tmp = tempDir('officekit-xlread-');
 after(() => tmp.cleanup());
@@ -118,4 +119,48 @@ test('셀 쓰기·바꾸기로 표 머리글이 바뀌면 표의 열 이름과 �
   await replaceText(await tables(), [['금액', '지점']], { engine: 'file', output: out, overwrite: true });
   await check('지점2');
   assert.match(await zipPart(out, 'xl/worksheets/sheet1.xml'), /지점2/);
+});
+
+test('Excel의 전화번호 서식([<=9999999]###-####;(0##) ####-####)은 보이는 대로 읽고, 개인정보로도 찾는다', async () => {
+  const codes = ['[<=9999999]###-####;(0##) ####-####', '[<=9999999]###-####;(0##) ####-####;@', '[>=10000000000]000-0000-0000;000-000-0000'].map((c) => c.replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+  const st = styles({ xf: codes.map((_c, i) => `<xf numFmtId="${200 + i}" fontId="0" fillId="0" borderId="0" xfId="0"/>`).join('') })
+    .replace('<numFmts count="2">', `<numFmts count="5">${codes.map((c, i) => `<numFmt numFmtId="${200 + i}" formatCode="${c}"/>`).join('')}`);
+  const src = await book([{ name: '연락처', data: row(1, num('A1', 1012345678, 6), num('B1', 1234567, 6), num('C1', 1087654321, 7), num('D1', 212345678, 8)) }], { styles: st });
+  assert.deepEqual(await rowsOf(src), [['(010) 1234-5678', '123-4567', '(010) 8765-4321', '021-234-5678']]);
+  const { scanDocument } = await import('../src/core/pii.mjs');
+  assert.deepEqual((await scanDocument(src)).items.map((x) => x.value), ['(010) 1234-5678', '(010) 8765-4321']);
+});
+
+test('t="d" 날짜 칸: 서식대로 읽고, 고쳐 저장해도 날짜가 남는다', async () => {
+  const src = await book([{ name: 'S', data: row(1, '<c r="A1" s="1" t="d"><v>2026-12-23T00:00:00</v></c>', '<c r="B1" s="3" t="d"><v>2026-12-23T12:00:00Z</v></c>', '<c r="C1" t="d"><v>2026-12-23</v></c>') }]);
+  assert.deepEqual(await rowsOf(src), [['2026-12-23', '2026-12-23 12:00', '2026-12-23']]);
+  const out = tmp.path('td.xlsx');
+  await excelEdit(src, [{ op: 'set_cells', cells: { D1: 1 } }], { output: out, engine: 'file' });
+  const xml = await zipPart(out, 'xl/worksheets/sheet1.xml');
+  assert.match(xml, /<c r="A1" s="1"><v>46379<\/v><\/c><c r="B1" s="\d+"><v>46379\.5<\/v><\/c><c r="C1"[^>]*><v>46379<\/v>/);
+});
+
+test('office_set_cells: 큰 시트에 많은 칸도 빠르게, 새 행·새 칸·있던 칸을 순서대로', async () => {
+  const n = 20000;
+  const src = await book([{ name: 'S', data: Array.from({ length: n }, (_, i) => row(i * 2 + 1, num(`B${i * 2 + 1}`, i))).join('') }]);
+  const out = tmp.path('many.xlsx');
+  const cells = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`${'ABC'[i % 3]}${i * 40 + 1 + (i % 2)}`, `v${i}`]));
+  const t = performance.now();
+  await setCells(src, { ...cells, ZZ50000: 1 }, { engine: 'file', output: out });
+  assert.ok(performance.now() - t < 6000, `${Math.round(performance.now() - t)}ms`);
+  const xml = await zipPart(out, 'xl/worksheets/sheet1.xml');
+  const refs = [...xml.matchAll(/<row r="(\d+)"/g)].map((m) => Number(m[1]));
+  assert.ok(refs.every((r, i) => !i || r > refs[i - 1]), '행 순서');
+  assert.equal(refs.length, n + 500 + 1);
+  assert.match(xml, /<row r="1"><c r="A1" t="inlineStr">[\s\S]*?<\/c><c r="B1"><v>0<\/v><\/c><\/row>/);
+  assert.match(xml, /<row r="42"><c r="B42" t="inlineStr"/);
+});
+
+test('csv: 제목 줄에 구분자가 없거나 쉼표가 섞여도 줄마다 고른 구분자를 찾는다', async () => {
+  const { guessSeparator } = await import('../src/core/csvtext.mjs');
+  assert.equal(guessSeparator('2026년 매출 현황\n이름;금액\n가;1,5\n나;2,5\n'), ';');
+  assert.equal(guessSeparator('부서, 이름\t금액\n가\t1\n나\t2'), '\t');
+  assert.equal(guessSeparator('a,b\n"x;y;z",1\n'), ',');
+  assert.equal(guessSeparator('a;b,c;d\n1;2;3\n'), ';');
+  assert.equal(guessSeparator('한 줄'), ',');
 });
