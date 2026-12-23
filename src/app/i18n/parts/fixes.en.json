@@ -139,5 +139,22 @@
  "탭": "Tabs",
  "탭을 형식별로 묶기": "Group tabs by format",
  "한글 → Word → Excel → PowerPoint → PDF 차례로 모으고 사이에 구분선을 넣어요. 새로 연 문서는 자기 형식 끝에 들어가요.": "Gathers tabs in the order Hangul → Word → Excel → PowerPoint → PDF with a divider between groups. A newly opened document goes to the end of its format group.",
- "잘못된 탭 묶기 설정입니다": "Invalid tab grouping setting"
+ "잘못된 탭 묶기 설정입니다": "Invalid tab grouping setting",
+ "그림·글상자": "Drawings and text boxes",
+ "노트 마스터": "Notes master",
+ "다른 곳": "Elsewhere",
+ "머리글·바닥글": "Headers and footers",
+ "멈춰서 PDF는 만들지 않았어요": "Stopped, so no PDF was created",
+ "보고서 파일 이름은 .csv로 끝나야 해요": "The report file name must end in .csv",
+ "보고서를 저장하지 못했어요: {0}": "Couldn’t save the report: {0}",
+ "보고서를 저장할 폴더가 없어요: {0}": "The folder for the report does not exist: {0}",
+ "본문": "Body",
+ "슬라이드 레이아웃": "Slide layout",
+ "슬라이드 마스터": "Slide master",
+ "시트": "Sheet",
+ "시트 머리글·바닥글": "Sheet header or footer",
+ "시트 수식": "Sheet formula",
+ "차트": "Chart",
+ "채우지 못하는 자리라 그대로 남았어요: {0}": "Left as is because these places cannot be filled: {0}",
+ "채울 수 있는 칸이 없어요. 이 자리의 칸은 채우지 못해요: {0}. 본문이나 표 안에 적어 주세요": "There are no fields that can be filled. Fields in these places cannot be filled: {0}. Put them in the body or in a table"
 }
