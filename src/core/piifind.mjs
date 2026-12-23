@@ -1,5 +1,5 @@
 // piifind.mjs — 고른 개인정보를 글에서 찾는 규칙 (가리기와 마지막 확인이 같이 쓴다).
-//   같은 번호의 다른 꼴도 찾는다: 구분 기호가 다른 것, 붙여 쓴 것, 숫자로 저장돼 앞자리 0이 없는 것, 국가 번호, 링크 속 %40
+//   같은 번호의 다른 꼴도 찾는다: 구분 기호가 다른 것, 붙여 쓴 것, 숫자로 저장돼 앞자리 0이 없는 것, 국가 번호, 링크 속 %40·%2D
 
 /** 전각 글자는 반각으로, 여러 가지 하이픈은 '-'로, 여러 가지 빈칸은 ' '로. 글자 수는 그대로라 자리가 맞는다 */
 export const plain = (text) => text
@@ -51,6 +51,7 @@ export function makeFinder(pairs) {
       put(form, value, stars.map((i) => (i > at ? i + 2 : i)), masked.replace('@', '%40'));
       continue;
     }
+    if (value.includes('-')) { let shift = 0; const to = [...value].map((c, i) => { const at = i + shift; if (c === '-') shift += 2; return at; }); put(value.replaceAll('-', '%2D'), value, stars.map((i) => to[i]), masked.replaceAll('-', '%2D')); }
     if (/[A-Za-z]/.test(plain(value))) continue;
     const d = digits(value); const bare = d.replace(/^0+/, ''); const cut = d.length - bare.length;
     if (bare.length < MIN) continue;
@@ -77,10 +78,13 @@ export function makeFinder(pairs) {
     }
     if (!numbers.size || !/\d/.test(t)) return hits;
     // 구분 기호만 다른 같은 번호 (010.1234-5678)
-    const more = [];
+    const more = []; let k0 = 0; // 이미 찾은 것(앞에서부터) 가운데 볼 차례
     for (const m of t.matchAll(GROUPED)) {
-      const x = numbers.get(digits(m[0])); const end = m.index + m[0].length;
-      if (!x || /\d/.test(t[m.index - 1] ?? '') || /\d/.test(t[end] ?? '') || hits.some((h) => h.at < end && m.index < h.at + h.length)) continue;
+      const end = m.index + m[0].length;
+      while (k0 < hits.length && hits[k0].at + hits[k0].length <= m.index) k0++;
+      if (k0 < hits.length && hits[k0].at < end) continue;
+      const x = numbers.get(m[0].replace(/\D/g, ''));
+      if (!x || /\d/.test(t[m.index - 1] ?? '') || /\d/.test(t[end] ?? '')) continue;
       let k = 0; const at = []; [...m[0]].forEach((c, i) => { if (/\d/.test(c)) { if (x.stars.includes(k)) at.push(i); k++; } });
       more.push({ value: x.value, at: m.index, length: m[0].length, stars: at, text: starText(text.slice(m.index, end), at) });
     }

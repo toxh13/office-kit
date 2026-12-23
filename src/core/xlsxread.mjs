@@ -65,7 +65,7 @@ export function isoSerial(text, d1904) {
   return (m[1] && !d1904 && day <= 60 ? day - 1 : day) + clock;
 }
 function dateText(v, d1904, { date, time, total, sec }) {
-  if (v < 0) return null;
+  if (v < 0 || (date && v >= 2958466)) return null; // 9999년 뒤는 날짜가 아니다 (Excel은 ####)
   const secs = Math.round(v * 86400);
   const hms = (h) => `${pad(h)}:${pad(Math.floor(secs / 60) % 60)}${sec && secs % 60 ? `:${pad(secs % 60)}` : ''}`;
   if (total) return hms(Math.floor(secs / 3600));
@@ -206,8 +206,7 @@ export async function readBook(zip, { details = false } = {}) {
     out.sheets.push({
       name, rows, ...(merges.length ? { merges } : {}),
       ...(far.length ? { far: far.map((x) => ({ cell: `${colName(x.c)}${x.r}`, text: x.text })) } : {}),
-      // 서식 때문에 아무것도 보이지 않는 숫자(;;;)도 가려진 칸으로 친다
-        ...(details ? { part: rel.part, cells: used, covered: [...hidden.filter((x) => x.text), ...cells.filter((x) => x.text === '' && x.value !== undefined).map((x) => ({ ...x, text: String(x.value) }))] } : {}),
+      ...(details ? { part: rel.part, cells: used, covered: hidden.filter((x) => x.text) } : {}),
     });
 
     // 메모: 새 메모(대화)가 있으면 그것을, 없으면 옛 메모를

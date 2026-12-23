@@ -29,7 +29,7 @@ export function makeCfb(streams) {
   return writeCfb({ header, dir, entries: nodes.map((x, i) => ({ i, type: x.type, data: x.data })) });
 }
 
-const views = (b) => { const out = [b.toString('utf8'), b.toString('latin1'), utf16Text(b), utf16Text(b, 1)]; try { out.unshift(new TextDecoder('euc-kr', { fatal: true }).decode(b)); } catch { /* 다른 글자 방식 */ } return out.join('\n'); };
+const views = (b) => { const out = [b.toString('utf8'), b.toString('latin1'), utf16Text(b), utf16Text(b, 1), ...[0, 1].map((o) => { const x = Buffer.from(b.subarray(o, o + ((b.length - o) & ~1))); return x.swap16().toString('utf16le'); })]; try { out.unshift(new TextDecoder('euc-kr', { fatal: true }).decode(b)); } catch { /* 다른 글자 방식 */ } return out.join('\n'); };
 /** 바이트 → [{ name, text }] : 압축·복합 파일·앞에 4바이트가 붙은 것까지 끝까지 푼다 */
 export async function unpackAll(b, name = '', depth = 0) {
   if (depth > 8 || !b.length) return [];

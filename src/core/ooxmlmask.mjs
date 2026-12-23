@@ -378,7 +378,7 @@ async function maskNumbers(zip, job) {
     const number = (x) => job.find.number(x.text) ?? (x.value === undefined ? undefined : job.find.number(String(x.value)));
     for (const x of [...s.cells, ...(s.covered ?? [])]) {
       if (x.formula != null && x.result === undefined) job.unknown++;
-      else if (x.text && worthIt(x.text) && (x.number || x.formula != null || x.arrayed) && (job.find(x.text).length || number(x))) hits.add(`${x.r},${x.c}`);
+      else if (x.text && (x.number || x.formula != null || x.arrayed) && (number(x) || (worthIt(x.text) && job.find(x.text).length))) hits.add(`${x.r},${x.c}`);
     }
     if (!hits.size) continue;
     const xml = await zip.file(s.part).async('string');
