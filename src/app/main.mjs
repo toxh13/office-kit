@@ -573,11 +573,11 @@ async function start() {
     const m = await loadPii();
     try {
       const r = await m.scanDocument(doc.path);
-      return { path: doc.path, items: r.items, total: r.total, chars: r.chars, types: m.PII_TYPES, output: m.maskedPathFor(doc.path) };
+      return { path: doc.path, items: r.items, total: r.total, chars: r.chars, types: m.PII_TYPES, output: m.maskedPathFor(doc.path), note: r.uncheckedParts ? m.uncheckedNote(r.uncheckedParts) : '' };
     } catch (err) { throw Object.assign(fail(`개인정보를 찾지 못했어요: ${err?.message ?? err}`, 'PII_FAILED'), { detail: err?.stack ?? '' }); }
   }
 
-  /** 가린 사본 만들기 (원본은 그대로, 원본 옆 '<이름>_가림.<확장자>') → { output, items, remaining } */
+  /** 가린 사본 만들기 (원본은 그대로, 원본 옆 '<이름>_가림.<확장자>') → { output, items, remaining, notes, unchecked: 확인하지 못한 곳의 수 } */
   async function piiMask(hub, args) {
     const doc = needDoc(hub);
     const m = await loadPii();
@@ -802,7 +802,7 @@ async function start() {
         r.example = basename(plan.items[0].out);
       } catch (err) {
         // 까닭을 그 단계에 보인다
-        if (['NO_ROWS', 'TOO_MANY'].includes(err?.code)) r.list.error = why(err);
+        if (['NO_ROWS', 'TOO_MANY', 'NOT_CALCULATED'].includes(err?.code)) r.list.error = why(err);
         else if (err?.code === 'PATH_TOO_LONG' && r.out) r.out.error = why(err);
         else if (['BAD_NAME', 'PATH_TOO_LONG'].includes(err?.code)) Object.assign(r, { nameError: why(err), nameColumn: err.column ?? '' });
         else r.form.error = why(err);

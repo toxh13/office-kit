@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { inflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { findPii, maskDocument, scanDocument } from '../src/core/pii.mjs';
 import { readDocument } from '../src/core/index.mjs';
@@ -96,18 +96,20 @@ test('hwp: 미리 보기·만든 사람·링크 주소까지 찾고 가리고, �
   assert.match((await readDocument(out)).text, /메일 ki\*+@corp\.co\.kr 전화 010-\*{4}-5678\n끝/);
 });
 
-test('hwp·hwpx: 가릴 수 없는 자리(안에 든 개체)에 남으면 어디인지 알린다', async () => {
+test('hwp·hwpx: 정체를 모르는 개체는 확인하지 못한 것으로, 글자가 보이면 남은 곳으로 알린다', async () => {
   const src = tmp.path('d.hwp'); const mid = Hwp.open(await hwpxDoc('d.hwpx')); mid.save(src); mid.close();
   const cfb = readCfb(readFileSync(src));
-  const body = cfb.entries.find((e) => e.name === 'JScriptVersion'); body.path = 'BinData/BIN0001.OLE'; body.data = Buffer.from(`이름 ${PHONE}`, 'utf16le');
-  const { hwpLeft } = await import('../src/core/hwpmask.mjs');
-  assert.deepEqual([...hwpLeft(cfb, [PHONE])].map(([v, w]) => [v, w.includes('BinData/BIN0001.OLE')]), [[PHONE, true]]);
+  const body = cfb.entries.find((e) => e.name === 'JScriptVersion'); cfb.dir.write('X', body.i * 128 + 26, 'utf16le'); // 모르는 이름
+  const raw = Buffer.concat([Buffer.from([1, 2, 3, 0, 0, 7]), Buffer.from(PHONE, 'utf16le')]);
+  body.data = deflateRawSync(raw); writeFileSync(src, writeCfb(cfb));
+  const h = await maskDocument(src, { output: tmp.path('d-m.hwp') });
+  assert.deepEqual([h.remaining, h.uncheckedParts, h.unchecked], [[], ['Scripts/JScriptVersioX'], 1]); // 길이가 그대로라 글자는 가렸다
+  assert.ok(!inflateRawSync(readCfb(readFileSync(h.output)).entries.find((e) => e.path === 'Scripts/JScriptVersioX').data).includes(Buffer.from('1234', 'utf16le')));
   // hwpx
   const x = await hwpxDoc('e.hwpx'); const z = await JSZip.loadAsync(readFileSync(x));
-  z.file('BinData/ole1.ole', Buffer.from(`이름 ${PHONE}`, 'utf16le')); writeFileSync(x, await z.generateAsync({ type: 'nodebuffer' }));
+  z.file('BinData/ole1.ole', raw); writeFileSync(x, await z.generateAsync({ type: 'nodebuffer' }));
   const r = await maskDocument(x, { output: tmp.path('e-m.hwpx') });
-  const kept = !!(await JSZip.loadAsync(readFileSync(tmp.path('e-m.hwpx')))).file('BinData/ole1.ole');
-  assert.deepEqual(r.remaining.map((i) => [i.value, i.where]), kept ? [[PHONE, 'BinData/ole1.ole']] : []);
+  assert.deepEqual([r.remaining.map((i) => [i.value, i.where]), r.uncheckedParts], [[[PHONE, 'BinData/ole1.ole']], ['BinData/ole1.ole']]);
 });
 
 test('cfb: 읽어서 그대로 다시 쓰면 내용이 같다 (큰 것·작은 것·빈 것)', async () => {

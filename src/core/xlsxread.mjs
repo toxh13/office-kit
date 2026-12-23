@@ -1,6 +1,6 @@
 // xlsxread.mjs — xlsx 읽기 (XML에서 바로). exceljs는 칸마다 객체를 만들어 2만 행이면 몇 분이 걸리고,
 // 날짜·오류 값을 보이는 글로 주지 않는다. 여기서는 Excel에 보이는 글에 가깝게: 날짜는 2026-01-30 18:00, 오류는 #DIV/0!, 앞자리 0 서식은 채워서.
-import { attrOf, decodeXml, relsOf, splitSheet } from './excel-keep.mjs';
+import { attrOf, decodeXml, relsOf, splitSheet, staleZeros } from './excel-keep.mjs';
 
 export const colNum = (letters) => [...letters].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
 export const colName = (n) => { let s = ''; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
@@ -65,7 +65,7 @@ export function isoSerial(text, d1904) {
   return (m[1] && !d1904 && day <= 60 ? day - 1 : day) + clock;
 }
 function dateText(v, d1904, { date, time, total, sec }) {
-  if (v < 0) return null;
+  if (v < 0 || (date && v >= 2958466)) return null; // 9999년 뒤는 날짜가 아니다 (Excel은 ####)
   const secs = Math.round(v * 86400);
   const hms = (h) => `${pad(h)}:${pad(Math.floor(secs / 60) % 60)}${sec && secs % 60 ? `:${pad(secs % 60)}` : ''}`;
   if (total) return hms(Math.floor(secs / 3600));
@@ -150,6 +150,7 @@ export async function readBook(zip, { details = false } = {}) {
     .matchAll(/<(?:\w+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?si>)/g)].map((m) => richText(m[1] ?? ''));
   const show = formatters(await text([...rels.values()].find((r) => r.type === 'styles')?.part ?? 'xl/styles.xml'));
   const d1904 = /<(?:\w+:)?workbookPr\b[^>]*\sdate1904="(1|true)"/.test(wb);
+  const stale = staleZeros(wb);
   const out = { sheets: [], notes: [], headers: [] };
   for (const [tag] of wb.matchAll(/<(?:\w+:)?sheet\b[^>]*>/g)) {
     const id = /\s\w+:id="([^"]*)"/.exec(tag);
@@ -169,7 +170,7 @@ export async function readBook(zip, { details = false } = {}) {
       const type = /\st="(\w+)"/.exec(attrs)?.[1] ?? 'n';
       const v = /<(?:\w+:)?v\b[^>]*>([\s\S]*?)<\/(?:\w+:)?v>/.exec(body)?.[1];
       const f = /<(?:\w+:)?f\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?f>)/.exec(body);
-      let shown; let number = false;
+      let shown; let number = false; let value;
       if (type === 'inlineStr') shown = richText(body);
       else if (v === undefined) shown = undefined;
       else if (type === 's') shown = shared[Number(v)] ?? '';
@@ -180,10 +181,11 @@ export async function readBook(zip, { details = false } = {}) {
       else if (type === 'b') shown = v.trim() === '1' || v.trim() === 'true' ? 'true' : 'false';
       else if (v.trim() !== '') {
         const n = Number(v);
-        number = Number.isFinite(n);
+        number = Number.isFinite(n); if (number) value = n;
         shown = number ? show[Number(/\ss="(\d+)"/.exec(attrs)?.[1] ?? 0)]?.(n, d1904) ?? String(n) : unescapeText(v);
       }
-      const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown, ...(type === 'str' && !f ? { arrayed: true } : {}) };
+      if (f && stale && value === 0) { shown = undefined; value = undefined; } // 계산하지 않고 적은 0
+      const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown, ...(value === undefined ? {} : { value }), ...(type === 'str' && !f ? { arrayed: true } : {}) };
       if (f) {
         const si = /\ssi="(\d+)"/.exec(f[1])?.[1];
         if (f[2]) { cell.formula = decodeXml(f[2]); if (si) masters.set(si, { r, c, f: cell.formula }); } else if (si) slides.push([cell, si]);

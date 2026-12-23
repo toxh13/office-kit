@@ -1,13 +1,13 @@
 // xlsx-read.test.mjs — 파일 엔진의 엑셀·pptx·csv 읽기와 office_set_cells / office_replace (officefile.mjs, xlsxread.mjs)
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import JSZip from 'jszip';
 import { readDocument, replaceText, setCells } from '../src/core/index.mjs';
 import { tempDir } from './helpers/fixtures.mjs';
 import { makeXlsx, zipPart, str, num, fml, row, styles, table } from './helpers/xlsx-raw.mjs';
 import { xmlProblems } from './helpers/ooxml.mjs';
-import { excelEdit } from '../src/core/excel.mjs';
+import { excelEdit, excelInspect } from '../src/core/excel.mjs';
 
 const tmp = tempDir('officekit-xlread-');
 after(() => tmp.cleanup());
@@ -163,4 +163,22 @@ test('csv: 제목 줄에 구분자가 없거나 쉼표가 섞여도 줄마다 �
   assert.equal(guessSeparator('a,b\n"x;y;z",1\n'), ',');
   assert.equal(guessSeparator('a;b,c;d\n1;2;3\n'), ';');
   assert.equal(guessSeparator('한 줄'), ',');
+});
+
+test('작은따옴표로 적은 속성: 값이 제자리에 읽히고, 고쳐 저장해도 그대로다', async () => {
+  const p = tmp.path('q.xlsx');
+  await makeXlsx(p, [{ name: 'S', data: `<row r='1'><c r='A1'><v>1</v></c><c r='D1' s='5'><v>1012345678</v></c></row><row r='3'><c r='C3' t='inlineStr'><is><t xml:space='preserve'>c3 a='b' "x"</t></is></c><c r='D3'><f>'S'!A1+1</f><v>2</v></c></row>` }]);
+
+  assert.match((await readDocument(p)).text, /1\t\t\t01012345678\n\s*\n\t\tc3 a='b' "x"\t2/);
+  const r = await excelEdit(p, [{ op: 'set_cells', cells: { B1: 5 } }], { output: tmp.path('q2.xlsx'), engine: 'file' });
+  assert.match((await readDocument(tmp.path('q2.xlsx'))).text, /1\t5\t\t01012345678\n\s*\n\t\tc3 a='b' "x"\t='S'!A1\+1/); assert.ok(r);
+});
+
+test('계산하지 않고 0을 적어 둔 수식(XlsxWriter)은 0이 아니라 결과가 없는 수식으로 읽는다', async () => {
+  const p = tmp.path('w.xlsx'); const data = row(1, num('A1', 5), fml('B1', 'A1*2', 0), fml('C1', 'A1*3', 15), fml('D1', '1&gt;2', 0));
+  await makeXlsx(p, [{ name: 'S', data }], { wbAfter: '<calcPr calcId="124519" fullCalcOnLoad="1"/>' });
+  assert.match((await readDocument(p)).text, /5\t=A1\*2\t15\t=1>2/);
+  assert.doesNotMatch(JSON.stringify(await excelInspect(p, { engine: 'file' })), /"(?:value|result|text)":"?0\b/);
+  await makeXlsx(p, [{ name: 'S', data }], { wbAfter: '<calcPr calcId="191029" fullCalcOnLoad="1"/>' });
+  assert.match((await readDocument(p)).text, /5\t0\t15\t0/);
 });

@@ -736,7 +736,7 @@
     pii.path = r.path; // 찾은 문서 — 가리기 요청에 함께 보내 같은 문서에만 적용
     pii.items = r.items.map((it) => ({ ...it, on: true }));
     if (!pii.items.length) {
-      body.replaceChildren(h('div', { class: 'diff-msg', text: `개인정보를 찾지 못했어요 (글자 ${r.chars.toLocaleString()}자 확인). 그림 속 글자나 띄어 쓴 번호는 찾지 못하니 직접 확인해 주세요.` }));
+      body.replaceChildren(h('div', { class: 'diff-msg', text: `개인정보를 찾지 못했어요 (글자 ${r.chars.toLocaleString()}자 확인). 그림 속 글자나 띄어 쓴 번호는 찾지 못하니 직접 확인해 주세요.` }), ...(r.note ? [h('p', { class: 'help', text: r.note })] : []));
       return;
     }
     const counts = {};
@@ -766,7 +766,7 @@
         h('td', { text: it.count > 1 ? `${it.label} ×${it.count}` : it.label }),
         h('td', { class: 'val', text: it.value }),
         h('td', { class: 'masked', text: it.masked }),
-        h('td', { class: 'ctx', text: it.context }))))));
+        h('td', { class: 'ctx', text: it.context }))))), ...(r.note ? [h('p', { class: 'help', text: r.note })] : []));
     sync();
   }
 

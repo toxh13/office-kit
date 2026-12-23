@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import JSZip from 'jszip';
 import { z } from 'zod';
-import { saveZip } from './officefile.mjs';
+import { openZip, saveZip } from './officefile.mjs';
 import { comCall, comAvailableFor } from './com.mjs';
 import { assertTrustedForApp } from './index.mjs';
 
@@ -377,7 +377,7 @@ export async function pptProtection(path) {
   }
   if (!startsWith(head, ZIP)) return null;
   let zip;
-  try { zip = await JSZip.loadAsync(await readFile(path)); } catch { return null; }
+  try { zip = await openZip(await readFile(path)); } catch { return null; }
   const manifest = await zip.file('META-INF/manifest.xml')?.async('string'); // odp
   if (manifest && /<(?:\w+:)?encryption-data\b/.test(manifest)) return 'open';
   const main = await zip.file(await mainPartName(zip))?.async('string');
@@ -396,7 +396,7 @@ async function refuseLocked(path, { inPlace = false } = {}) {
 
 // 쓰기 암호 pptx → 쓰기 암호만 뺀 임시 사본 (PowerPoint가 쓰기 암호 창 없이 열도록). verifier: 원본의 쓰기 암호 요소
 async function writableCopy(path) {
-  const zip = await JSZip.loadAsync(await readFile(path));
+  const zip = await openZip(await readFile(path));
   const name = await mainPartName(zip);
   const xml = await zip.file(name).async('string');
   const verifier = xml.match(MODIFY_VERIFIER)[0];

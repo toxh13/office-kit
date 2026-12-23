@@ -1,16 +1,17 @@
 // pii.mjs — 문서에서 개인정보(주민등록번호·전화번호·이메일·카드·계좌·여권·운전면허)를 찾아 가린 사본을 만든다.
 //   인터넷·AI 없이 글자 규칙으로 찾는다. 원본은 바꾸지 않고 '<이름>_가림.<확장자>'에 쓴 뒤,
-//   가린 사본을 다시 읽어 남은 것이 없는지 확인한다. 본문에 보이지 않는 부품까지: docx·pptx·xlsx·hwpx는 ooxmlmask.mjs, hwp는 hwpmask.mjs.
+//   가린 사본을 다시 읽어 남은 곳과 열어 보지 못한 곳을 알린다. 본문에 보이지 않는 부품까지: docx·pptx·xlsx·hwpx는 ooxmlmask.mjs, hwp는 hwpmask.mjs.
 //   찾기는 완벽하지 않다 (사진·그림 속 글자, 낯선 꼴로 적은 번호 등) — 화면·보고서에 그렇게 적는다.
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { readDocument, replaceText, extOf } from './index.mjs';
 import { carryZone } from './atomic.mjs';
-import { readCfb, writeCfb } from './cfb.mjs';
+import { isCfb, readCfb } from './cfb.mjs';
 import { decodeBytes, spliceText } from './csvtext.mjs';
-import { hwpMask, hwpTexts, leftInBytes } from './hwpmask.mjs';
+import { isLockedHwp } from './hwpmask.mjs';
 import { writeDocument } from './officefile.mjs';
-import { PACKAGE_EXTS, findInPackage, makeFinder, maskPackage, packageTexts } from './ooxmlmask.mjs';
+import { PACKAGE_EXTS, checkFile, maskFile, scanFile } from './ooxmlmask.mjs';
+import { makeFinder, plain, sameLength } from './piifind.mjs';
 
 /** 찾는 종류 (화면 순서) */
 export const PII_TYPES = {
@@ -173,12 +174,6 @@ const RULES = [
   },
 ];
 
-/** 전각 글자는 반각으로, 여러 가지 하이픈은 '-'로, 여러 가지 빈칸은 ' '로. 글자 수는 그대로라 자리가 맞는다 */
-const plain = (text) => text
-  .replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
-  .replace(/[\u2010-\u2015\u2212\uFE58\uFE63]/g, '-')
-  .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, ' ');
-
 function maskPassport(v) {
   const total = v.replace(/[^A-Za-z0-9]/g, '').length;
   let n = 0;
@@ -247,30 +242,42 @@ async function documentSections(path) {
   return [{ where: '본문', text: String(r.text ?? '') }, ...(r.aside ?? [])].filter((s) => s.text);
 }
 
-/** 문서에서 찾기 → { items: groupPii 결과(보이지 않는 부품에서만 나온 것은 where: 부품 이름), total, text길이 } */
+/**
+ * 문서에서 찾기 → { items: groupPii 결과(보이지 않는 부품에서만 나온 것은 where: 부품 이름), total, chars: 본문 글자 수,
+ *   uncheckedParts?: [열어 보지 못한 개체의 이름] }
+ */
 export async function scanDocument(path, { types } = {}) {
   path = resolve(path);
   const text = (await documentSections(path)).map((s) => s.text).join('\n\n');
   const found = findPii(text, { types });
   const items = groupPii(found, text);
   let total = found.length;
-  const inside = PACKAGE_EXTS.has(extOf(path)) ? await packageTexts(path) : CFB_HWP.has(extOf(path)) ? hwpTexts(readFileSync(path)) : null;
-  if (inside) {
-    const seen = new Set(items.map((it) => it.value.toLowerCase()));
-    const hidden = new Map();
-    for (const { part, text: t } of inside) {
-      for (const it of groupPii(findPii(t, { types }), t)) {
-        const key = it.value.toLowerCase();
-        if (seen.has(key)) continue;
-        total += it.count;
-        const was = hidden.get(key);
-        if (was) { was.count += it.count; if (!was.where.split(', ').includes(part)) was.where += `, ${part}`; } else hidden.set(key, { ...it, where: part });
-      }
+  const { texts, unread } = await insideOf(path);
+  const seen = new Set(items.map((it) => it.value.toLowerCase()));
+  const hidden = new Map();
+  for (const { part, text: t, extra = '' } of texts) {
+    const here = groupPii(findPii(t, { types }), t); const own = new Set(here.map((it) => it.value.toLowerCase()));
+    here.push(...groupPii(findPii(extra, { types }), extra).filter((it) => !own.has(it.value.toLowerCase())));
+    for (const it of here) {
+      const key = it.value.toLowerCase();
+      if (seen.has(key)) continue;
+      total += it.count;
+      const was = hidden.get(key);
+      if (was) { was.count += it.count; if (!was.where.split(', ').includes(part)) was.where += `, ${part}`; } else hidden.set(key, { ...it, where: part });
     }
-    items.push(...hidden.values());
   }
-  return { path, items, total, chars: text.length };
+  items.push(...hidden.values());
+  return { path, items, total, chars: text.length, ...(unread.length ? { uncheckedParts: unread } : {}) };
 }
+/** 본문 읽기에 나오지 않는 글과 열지 못한 개체 */
+async function insideOf(path) {
+  const ext = extOf(path);
+  if (ext === 'csv' || ext === 'pdf') return { texts: [], unread: [] };
+  if (PACKAGE_EXTS.has(ext) || CFB_HWP.has(ext)) { const r = await scanFile(path); return { texts: r.texts, unread: [...r.unread] }; }
+  return { texts: [], unread: (await checkFile(path, [])).unread };
+}
+/** 열어 보지 못한 개체를 알리는 말 */
+export const uncheckedNote = (parts) => `열어 보지 못한 개체 ${parts.length}개는 확인하지 못했습니다: ${parts.slice(0, 5).join(', ')}${parts.length > 5 ? ' …' : ''}`;
 
 /** 표기만 다른 같은 번호인지 볼 때 쓰는 꼴 (+82 10-1234-5678 = 01012345678) */
 const sameKey = (it) => `${it.type} ${it.type === 'email' ? it.value.toLowerCase() : digits(plain(it.value)).replace(/^82(?=1|2|[3-7])/, (m) => (/^(?:mobile|phone)$/.test(it.type) ? '0' : m))}`;
@@ -293,18 +300,19 @@ export function maskedPathFor(path) {
 
 /** csv: 가릴 자리의 글자만 바꾼다. Excel을 거치면 앞자리 0·소수·인코딩이 바뀐다 → Map(값 → 바꾼 수) */
 function maskCsv(path, pairs, output) {
-  const buf = readFileSync(path); const masked = new Map(pairs); const counts = new Map();
+  const buf = readFileSync(path); const counts = new Map();
   const { text, encoding } = decodeBytes(buf);
   if (encoding === 'unknown') throw new Error('글자 인코딩을 알 수 없는 csv 파일이라 가린 사본을 만들지 않았어요. Excel이나 메모장에서 UTF-8로 저장한 뒤 다시 하세요');
-  const hits = makeFinder(pairs.map(([v]) => v))(text);
+  const hits = makeFinder(pairs)(text);
   for (const { value } of hits) counts.set(value, (counts.get(value) ?? 0) + 1);
-  writeDocument(spliceText(buf, hits.map(({ value, at }) => ({ at, length: value.length, text: masked.get(value) }))), output);
+  writeDocument(spliceText(buf, hits.map((h) => ({ at: h.at, length: h.length, text: h.text }))), output);
   return counts;
 }
 
 /**
  * 가린 사본 만들기. values: 가릴 값 목록 (생략하면 types의 모든 것). output: 결과 경로 (원본과 달라야 함)
- * → { output, replaced, items: [{ value, masked, count }], remaining: [{ type, label, value, masked, where: '본문, xl/…' }], engine, notes: [안내], formulas?: 가린 글로 바꾼 수식 칸 수, unchecked?: 결과가 없어 확인하지 못한 수식 칸 수 }
+ * unchecked가 있으면 remaining이 비었어도 '남은 것이 없다'고 말하면 안 된다.
+ * → { output, replaced, items: [{ value, masked, count }], remaining: [{ type, label, value, masked, where: '본문, xl/…' }], engine, notes: [안내], formulas?: 가린 글로 바꾼 수식 칸 수, unchecked?: 확인하지 못한 곳의 수(결과가 없는 수식 칸 + 열지 못한 개체), uncheckedParts?: [열지 못한 개체의 이름] }
  */
 export async function maskDocument(path, { output, types, values } = {}) {
   path = resolve(path);
@@ -321,31 +329,31 @@ export async function maskDocument(path, { output, types, values } = {}) {
     pick = pick.filter((it) => chosen.includes(it) || (it.where && keys.has(sameKey(it))));
   }
   if (!pick.length) throw new Error('가릴 개인정보가 없어요');
+  const ext = extOf(path);
+  if (CFB_HWP.has(ext)) pick = pick.map((it) => ({ ...it, masked: sameLength(it.value, it.masked) })); // 글자 수를 바꿀 수 없다
   // 긴 값부터 바꾼다 (짧은 값이 긴 값의 일부일 때 먼저 바뀌어 긴 값을 못 찾지 않게)
   const pairs = [...pick].sort((a, b) => b.value.length - a.value.length).map((it) => [it.value, it.masked]);
   let engine = 'file'; let replaced = 0;
   const counts = new Map(pairs.map(([v]) => [v, 0]));
-  const ext = extOf(path); const notes = []; let formulas = 0; let unchecked = 0; const existed = existsSync(output);
+  const notes = []; let formulas = 0; let unchecked = 0; const existed = existsSync(output);
   const add = (more) => { for (const [v, n] of more) { counts.set(v, (counts.get(v) ?? 0) + n); replaced += n; } };
   try {
     if (ext === 'csv') { add(maskCsv(path, pairs, output)); carryZone(path, output); }
-    else if (PACKAGE_EXTS.has(ext) && ext !== 'hwpx') {
-      const r = await maskPackage(path, pairs, output);
+    else if (PACKAGE_EXTS.has(ext) || CFB_HWP.has(ext)) {
+      let from = path;
+      if (CFB_HWP.has(ext)) {
+        // 본문이 암호로 바뀐 것(배포용)과 옛 형식은 엔진으로 풀어 쓴 뒤에
+        const buf = readFileSync(path);
+        if (!isCfb(buf) || isLockedHwp(readCfb(buf))) { const r = await replaceText(path, pairs, { output, engine: 'file' }); engine = r.engine; add(pairs.map(([v], i) => [v, r.counts?.[i] ?? 0])); from = output; }
+      }
+      const r = await maskFile(from, pairs, output);
       add(r.counts); carryZone(path, output);
       formulas = r.formulas; unchecked = r.unknown;
       if (r.formulas) notes.push(`결과가 개인정보인 수식 ${r.formulas}칸은 가린 글로 바꿨습니다 (수식을 두면 다시 계산할 때 원래 번호가 나옵니다)`);
       if (r.unknown) notes.push(`저장된 결과가 없는 수식 ${r.unknown}칸은 확인하지 못했습니다. Excel에서 열어 저장한 뒤 다시 찾아보세요`);
     } else {
-      const hwp = ext === 'hwpx' || CFB_HWP.has(ext);
-      const r = await replaceText(path, pairs, { output, engine: hwp ? 'file' : 'auto' });
+      const r = await replaceText(path, pairs, { output, engine: 'auto' });
       engine = r.engine; add(pairs.map(([v], i) => [v, r.counts?.[i] ?? 0]));
-      if (hwp) {
-        // 본문 밖: 미리 보기·문서 정보·링크 주소와 엔진이 고치지 못한 자리
-        const preview = String((await readDocument(output)).text ?? '').replace(/\r?\n/g, '\r\n');
-        if (ext === 'hwpx') add((await maskPackage(output, pairs, output, { preview })).counts);
-        else { const cfb = readCfb(readFileSync(output)); add(hwpMask(cfb, pairs, preview)); writeDocument(writeCfb(cfb), output); }
-        carryZone(path, output);
-      }
     }
   } catch (e) {
     if (!existed) rmSync(output, { force: true }); // 덜 가린 사본을 남기지 않는다
@@ -353,14 +361,15 @@ export async function maskDocument(path, { output, types, values } = {}) {
   }
   // 확인: 가린 사본을 다시 읽어 고른 값이 어디에 남았는지
   const left = new Map(pick.map((it) => [it.value, []]));
-  for (const s of await documentSections(output)) {
-    for (const f of new Set(findPii(s.text, { types: [...new Set(pick.map((it) => it.type))] }).map((x) => x.value))) if (left.has(f) && !left.get(f).includes(s.where)) left.get(f).push(s.where);
-  }
-  for (const [v, parts] of PACKAGE_EXTS.has(ext) ? await findInPackage(output, [...left.keys()]) : leftInBytes(readFileSync(output), [...left.keys()])) left.set(v, [...new Set([...left.get(v), ...parts])]);
+  const find = makeFinder(pairs);
+  for (const s of await documentSections(output)) for (const v of new Set(find(s.text).map((h) => h.value))) left.get(v).push(s.where);
+  const checked = await checkFile(output, pairs);
+  for (const [v, parts] of checked.left) left.set(v, [...new Set([...left.get(v), ...parts])]);
+  if (checked.unread.length) { unchecked += checked.unread.length; notes.push(uncheckedNote(checked.unread)); }
   const remaining = pick.filter((it) => left.get(it.value).length).map(({ type, label, value, masked }) => ({ type, label, value, masked, where: left.get(value).join(', ') }));
   return {
     output, engine, replaced,
     items: pick.map((it) => ({ type: it.type, label: it.label, value: it.value, masked: it.masked, count: counts.get(it.value) ?? 0 })),
-    remaining, notes, ...(formulas ? { formulas } : {}), ...(unchecked ? { unchecked } : {}),
+    remaining, notes, ...(formulas ? { formulas } : {}), ...(unchecked ? { unchecked } : {}), ...(checked.unread.length ? { uncheckedParts: checked.unread } : {}),
   };
 }

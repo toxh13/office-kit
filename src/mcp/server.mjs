@@ -14,7 +14,7 @@ import {
 } from '../core/index.mjs';
 import { PLACEHOLDER } from '../core/officefile.mjs';
 import { pageImage } from '../core/render.mjs';
-import { PII_TYPES, scanDocument, maskDocument, maskedPathFor } from '../core/pii.mjs';
+import { PII_TYPES, scanDocument, maskDocument, maskedPathFor, uncheckedNote } from '../core/pii.mjs';
 import { collectHwpFiles, convertHwpBatch, planBatchOutputs, writeBatchReport, BATCH_STATUS_KO } from '../core/batch.mjs';
 import { runMerge, writeMergeReport, MERGE_MAX_ROWS } from '../core/merge.mjs';
 import { commonNotes, noticeFirst, planItemText, planSummary, prepareMerge, resultText, rowNotes, summaryText } from '../core/mergetext.mjs';
@@ -537,20 +537,21 @@ export function createServer() {
     title: '개인정보 찾기',
     description: '문서에서 개인정보(주민·외국인등록번호, 휴대전화·전화번호, 이메일, 카드번호, 계좌번호(계좌·은행 같은 말이 앞에 있을 때), '
       + '여권번호, 운전면허번호)를 글자 규칙으로 찾는다. 인터넷·AI 없이 동작하고 파일을 바꾸지 않는다. '
-      + '같은 값은 한 번만, 몇 번 나오는지(count)와 가릴 모양(masked)을 함께 돌려준다. 그림 속 글자는 찾지 못한다.',
+      + '같은 값은 한 번만, 몇 번 나오는지(count)와 가릴 모양(masked)을 함께 돌려준다. 그림 속 글자는 찾지 못하고, 열어 보지 못한 개체는 이름을 알려 준다.',
     inputSchema: { path: pathSchema(), types: piiTypes },
     annotations: { readOnlyHint: true },
   }, tool(async ({ path, types }) => {
     const full = mustExist(path);
     const r = await scanDocument(full, { types });
-    if (!r.items.length) return text(`개인정보를 찾지 못했어요 (${basename(full)}, 글자 ${r.chars}자 확인)`);
-    return text(`${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context, where }) => ({ label, value, masked, count, context, ...(where ? { where } : {}) })))}`);
+    const note = r.uncheckedParts ? `\n참고: ${uncheckedNote(r.uncheckedParts)}` : '';
+    if (!r.items.length) return text(`개인정보를 찾지 못했어요 (${basename(full)}, 글자 ${r.chars}자 확인)${note}`);
+    return text(`${basename(full)}에서 ${r.items.length}가지(모두 ${r.total}번) 찾음\n${json(r.items.map(({ label, value, masked, count, context, where }) => ({ label, value, masked, count, context, ...(where ? { where } : {}) })))}${note}`);
   }));
 
   server.registerTool('office_mask_pii', {
     title: '개인정보 가린 사본 만들기',
     description: '문서의 개인정보를 가린 사본을 만든다 (예: 900101-1234567 → 900101-1******, 010-1234-5678 → 010-****-5678). '
-      + '원본은 바꾸지 않고 output(생략하면 원본 옆 "<이름>_가림.<확장자>")에 원본과 같은 형식으로 저장한 뒤, 사본을 다시 읽어 남은 것(remaining)을 알려 준다. '
+      + '원본은 바꾸지 않고 output(생략하면 원본 옆 "<이름>_가림.<확장자>")에 원본과 같은 형식으로 저장한 뒤, 사본을 다시 읽어 남은 것(remaining)과 확인하지 못한 곳(참고)을 알려 준다. '
       + 'values로 가릴 값만 고를 수 있다 (office_find_pii의 value). 한글·Word·PowerPoint·Excel(xlsx)은 프로그램 없이 된다.',
     inputSchema: {
       path: pathSchema(),
@@ -567,8 +568,8 @@ export function createServer() {
     const r = await maskDocument(full, { output: out, types, values });
     const lines = r.items.map((it) => `- ${it.label}: ${it.value} → ${it.masked} (${it.count}곳)`);
     const left = r.remaining.length
-      ? `\n주의: 가리지 못하고 남은 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => `${x.value} (${x.where})`).join(', ')} — 괄호 안은 남은 자리다. 시트 이름이나 OLE 개체처럼 가릴 수 없는 곳일 수 있으니 직접 확인하세요`
-      : r.unchecked ? '' : '\n확인: 가린 사본을 다시 읽어 고른 개인정보가 남지 않은 것을 확인함';
+      ? `\n주의: 가리지 못하고 남은 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => `${x.value} (${x.where})`).join(', ')} — 괄호 안은 남은 자리다. 시트 이름이나 열지 못한 개체처럼 가릴 수 없는 곳일 수 있으니 직접 확인하세요`
+      : r.unchecked ? '\n주의: 읽을 수 있는 곳에는 남지 않았지만 확인하지 못한 곳이 있다 (위 참고). 모두 가렸다고 말하지 말 것' : '\n확인: 가린 사본을 다시 읽어 고른 개인정보가 남지 않은 것을 확인함';
     const notes = r.notes.map((n) => `\n참고: ${n}`).join('');
     return text(`가린 사본 저장: ${r.output}\n${lines.join('\n')}${notes}${left}`);
   }));
