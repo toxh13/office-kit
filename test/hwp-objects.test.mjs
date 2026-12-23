@@ -150,7 +150,8 @@ for (const ext of ['hwp', 'hwpx']) {
 
 test('무작위 문서: 값은 누름틀 안 제자리에 있거나, 그대로 두고 알린다', { timeout: 120000 }, async () => {
   const seen = { done: 0, refused: 0 };
-  for (let seed = 1; seed <= 120; seed++) {
+  // 뒤의 씨앗들은 예전에 어긋났던 문서다 (안내문 너머로 찾기, 번호가 뒤의 빈칸을 먹은 문단, 번호 자리를 빈칸으로 세기)
+  for (const seed of [...Array.from({ length: 120 }, (_, i) => i + 1), 20766, 400302, 400739]) {
     const r = await randomCase(seed, tmp.path('random'));
     assert.equal(r.fault, null, `씨앗 ${seed} (${r.format}): ${JSON.stringify({ steps: r.steps, src: r.lines, got: r.got, want: r.want })}`);
     if (!r.skipped) seen[r.refused.length ? 'refused' : 'done']++;

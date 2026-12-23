@@ -104,7 +104,7 @@ function asSeen(toks, q) {
     marked.forEach((t, i) => { if (ids.includes(i)) group++; if (t.hint && !(pick >> group & 1)) delete t.hint; });
     if (shown({ toks: marked }) === seen) return marked;
   }
-  return plainly;
+  return markHints(toks.map((t) => ({ ...t }))); // 엔진이 안내문이나 빈칸을 빠뜨린 문단: 파일에 적힌 대로
 }
 /** .hwp에 없는 것(메모 표시)을 HWPX에서 본 자리에 보탠다 */
 function withExtras(toks, xs) {
@@ -539,9 +539,17 @@ export class Hwp {
   // 다만 .hwp에서 개체가 든 문단은 엔진 것이 자리를 지킬 때가 있어, 어긋난 문단이 있으면 한 번은 그것으로 해 본다 (_plan.whole)
   _replace(find, replacement) {
     const body = this._matchedParagraphs(find); const asides = this._asideParagraphs().filter((x) => x.text.includes(find));
-    if (!body.length && !asides.length) return 0;
     const paras = this._paragraphs(); const len = [...find].length;
     this._pairBody(body, paras); this._pairAside(asides, paras.aside);
+    // 엔진이 잘못 읽은 문단에서는 엔진이 찾은 수가 아니라 파일에 적힌 글로 센다 (못 찾은 것도 알린다)
+    const mine = new Map(body.map((x) => [x.key, x]));
+    for (const q of paras.at.values()) {
+      const x = mine.get(q.key); if (x?.q) continue;
+      const hits = countIn(charsOf(q.toks).join(''), find);
+      if (x) x.found = []; else if (!hits || !this._reaches(q.key)) continue;
+      for (let i = hits; i; i--) this._keep(find, 'other');
+    }
+    if (!body.length && !asides.length) return 0;
     let n = 0;
     if (this._plan.whole && body.length) {
       call(this.doc.replaceAll(find, replacement, true), '바꾸기');
@@ -1846,9 +1854,11 @@ export class Hwp {
   _checkFields(bytes, format) {
     const mine = call(this.doc.getFieldList(), '필드 목록');
     if (!mine.length) return;
-    if (format === 'hwpx') { // 쓴 것을 바로 읽어 메모리의 문단들과 견준다. 다르면 아래에서 다시 열어 본다
+    if (format === 'hwpx') { // 쓴 것을 바로 읽어 메모리의 문단들과 견준다 (다시 열어 보면 엔진이 똑같이 잘못 읽어 모른다). 짝을 못 지은 문단이 있으면 아래에서 다시 열어 본다
       const list = this._memory(); const xs = readParagraphs(sectionXmls(bytes)); const order = xmlOrder(list, xs);
-      if (list.every((q) => q.master || !q.toks.some((t) => t.mark) || (xs[order(q)] && sameParagraph(withExtras(q.toks, xs[order(q)].toks), xs[order(q)].toks)))) return;
+      const own = list.filter((q) => !q.master && q.toks.some((t) => t.mark)); const at = (q) => xs[order(q)]?.toks;
+      if (own.some((q) => at(q) && !sameParagraph(withExtras(q.toks, at(q)), at(q)))) throw new Error(FIELD_LOST);
+      if (own.every(at)) return;
     }
     const list = (doc) => { try { return call(doc.getFieldList(), '필드 목록'); } finally { doc.free(); } };
     const lost = fieldDiff(mine, list(new HwpDocument(bytes)));

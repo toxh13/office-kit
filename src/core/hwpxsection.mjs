@@ -2,6 +2,7 @@
 // rhwp 엔진이 알려 주지 않는 것: 본문 밖의 글(머리말·각주 …)이 어디까지 있는지, 변경 추적이 들어 있는지
 import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { guideOf } from './hwpfields.mjs';
+import { markHints } from './hwprecords.mjs';
 
 /** ZIP 바이트에서 이름이 맞는 파일들 [{ name, text }] — 암호·손상된 항목은 건너뛴다 */
 function zipTexts(bytes, wanted) {
@@ -250,7 +251,7 @@ function splice(xml, edits) {
 }
 
 /**
- * 있어야 할 글자들(wanted, 번호 포함) ↔ 엔진이 쓴 글자들 → { chars: 남길 글자들, blanks: 지울 빈칸들, gone: 다시 써 넣을 안내문 글자들 }. 글이 다르면 null
+ * 있어야 할 글자들(wanted, 번호 포함) ↔ 엔진이 쓴 글자들 → { chars: 남길 글자들, blanks: 지울 빈칸들, gone: 다시 써 넣을 안내문과 빈칸 }. 글이 다르면 null
  * 엔진은 번호를 밀어내면서 제자리에 빈칸을 남기기도 하고, 글을 고친 문단의 안내문을 빠뜨리기도 한다
  */
 function matched(wanted, chars) {
@@ -264,7 +265,7 @@ function matched(wanted, chars) {
     } else if (t.hint) {
       while (wanted[i + n]?.hint) n++;
       if (picks.get(i) === true) { /* 빠진 안내문 */ } else if (wanted.slice(i, i + n).every((x, j) => same(x, i + j, k + j))) { forks.push({ i, k }); k += n; } else picks.set(i, true);
-    } else if (same(t, i, k)) k++; else ok = false;
+    } else if (same(t, i, k)) k++; else if (t.c === ' ') picks.set(i, true); else ok = false; // 밀려난 번호가 뒤의 빈칸을 먹기도 한다
     if (ok && !t) break;
     if (ok) { i += n; continue; }
     const back = forks.pop();
@@ -275,13 +276,14 @@ function matched(wanted, chars) {
   const out = { chars: [], blanks: [], gone: new Set() }; k = 0;
   for (i = 0; i < wanted.length; i++) {
     const t = wanted[i]; const picked = picks.get(i) === true;
-    if (t.sig) { if (picked) out.blanks.push(chars[k++]); } else if (t.hint && picked) { for (; wanted[i]?.hint; i++) out.gone.add(wanted[i]); i--; } else if (t.hint) { for (; wanted[i]?.hint; i++) out.chars.push(chars[k++]); i--; } else out.chars.push(chars[k++]);
+    if (t.sig) { if (picked) out.blanks.push(chars[k++]); } else if (!t.hint && picked) out.gone.add(t); else if (t.hint && picked) { for (; wanted[i]?.hint; i++) out.gone.add(wanted[i]); i--; } else if (t.hint) { for (; wanted[i]?.hint; i++) out.chars.push(chars[k++]); i--; } else out.chars.push(chars[k++]);
   }
   return out;
 }
 
 // 문단 하나의 고침들 [{ from, to, put }]: 개체·표시를 모두 들어낸 뒤 제자리에 다시 넣는다. 글이 다르거나 없는 개체가 있으면 null
-function rearranged(xml, p, toks) {
+function rearranged(xml, p, want) {
+  const toks = markHints(want.map((t) => ({ ...t }))); // 엔진이 글로 센 안내문도 쓸 때는 빠뜨릴 수 있다
   const items = p.toks.filter((t) => t.sig); const cuts = items.map((t) => ({ from: t.from, to: t.to, put: '' }));
   const plan = matched(toks.filter((t) => t.c !== undefined), p.toks.filter((t) => !t.sig));
   if (!plan) return null;
