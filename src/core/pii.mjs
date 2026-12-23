@@ -1,12 +1,16 @@
 // pii.mjs — 문서에서 개인정보(주민등록번호·전화번호·이메일·카드·계좌·여권·운전면허)를 찾아 가린 사본을 만든다.
 //   인터넷·AI 없이 글자 규칙으로 찾는다. 원본은 바꾸지 않고 '<이름>_가림.<확장자>'에 쓴 뒤,
-//   가린 사본을 다시 읽어 남은 것이 없는지 확인한다. docx·pptx·xlsx는 본문에 보이지 않는 부품까지 (ooxmlmask.mjs).
+//   가린 사본을 다시 읽어 남은 것이 없는지 확인한다. 본문에 보이지 않는 부품까지: docx·pptx·xlsx·hwpx는 ooxmlmask.mjs, hwp는 hwpmask.mjs.
 //   찾기는 완벽하지 않다 (사진·그림 속 글자, 낯선 꼴로 적은 번호 등) — 화면·보고서에 그렇게 적는다.
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { readDocument, replaceText, extOf } from './index.mjs';
 import { carryZone } from './atomic.mjs';
-import { PACKAGE_EXTS, findInPackage, maskPackage, packageTexts } from './ooxmlmask.mjs';
+import { readCfb, writeCfb } from './cfb.mjs';
+import { decodeBytes, spliceText } from './csvtext.mjs';
+import { hwpMask, hwpTexts, leftInBytes } from './hwpmask.mjs';
+import { writeDocument } from './officefile.mjs';
+import { PACKAGE_EXTS, findInPackage, makeFinder, maskPackage, packageTexts } from './ooxmlmask.mjs';
 
 /** 찾는 종류 (화면 순서) */
 export const PII_TYPES = {
@@ -55,21 +59,29 @@ function rrnBirth(d) {
   return year >= 1920 && date.getMonth() === month - 1 && date.getDate() === day && date <= new Date();
 }
 const RRN_WORDS = /주민|외국인|등록\s?번호/;
-/** 하이픈 없이 적은 번호: 날짜가 맞아야 하고, 붙여 쓴 것은 바코드(88…)·시각(15~18로 시작하는 밀리초)과 헷갈리지 않아야 한다 */
-function looseRrn(d, separated, text, index) {
+// 날짜로 시작하는 다른 번호: 주문번호 2612233123456
+const ORDER_WORDS = /주문|송장|거래|접수|전표|문서|상품|승인|관리\s?번호|일련\s?번호|바코드|order|invoice|tracking|barcode/i;
+/**
+ * 하이픈 없이 적은 번호: 날짜가 맞아야 하고, 붙여 쓴 것은 바코드(88…)·시각(15~18로 시작하는 밀리초)·주문번호와 헷갈리지 않아야 한다.
+ * 주문번호라고 적혀 있을 때만 뺀다 (2020년 10월 뒤의 주민번호는 검증 숫자가 없어 번호만으로는 가를 수 없다)
+ */
+function looseRrn(d, separated, text, index, inColumn) {
   if (!rrnBirth(d)) return false;
-  return separated || rrnChecksum(d) || !/^(?:1[5-8]|88)/.test(d) || near(text, index, RRN_WORDS);
+  if (separated || rrnChecksum(d) || inColumn(RRN_WORDS)) return true;
+  if (inColumn(ORDER_WORDS)) return false;
+  return near(text, index, RRN_WORDS) || !(/^(?:1[5-8]|88)/.test(d) || near(text, index, ORDER_WORDS));
 }
 
 const near = (text, index, re, span = 24) => re.test(text.slice(Math.max(0, index - span), index));
 const ACCOUNT_WORDS = /(계좌|통장|은행|예금주|입금|송금|account)/i;
 const ACCOUNT_JUST_BEFORE = /(계좌|통장|은행|뱅크|예금주|account)[^\d\n]{0,14}$/i;
 
+const ACCOUNT_COLUMN = /계좌|통장|account/i;
 /**
- * 표에서 계좌번호 열의 칸들 → 자리(글자 위치) → 계좌 칸인가.
- * 칸은 탭이나 ' | '로 나뉘고, 이름줄(숫자 없는 칸에 '계좌'·'통장')이 위에 있는 열만 본다
+ * 표에서 이름줄에 word가 든 열의 칸들 → 자리(글자 위치) → 그 열의 칸인가.
+ * 칸은 탭이나 ' | '로 나뉘고, 이름줄(숫자 없는 칸에 '계좌'·'통장' 등)이 위에 있는 열만 본다
  */
-function accountCells(text) {
+function columnCells(text, word) {
   const ranges = [];
   let cols = new Set(); let at = 0;
   for (const line of text.split('\n')) {
@@ -79,7 +91,7 @@ function accountCells(text) {
     cells.forEach((cell, i) => {
       if (i % 2 === 0 && cell.trim()) {
         if (/\d/.test(cell)) { if (cols.has(i)) ranges.push([pos, pos + cell.length]); }
-        else if (/계좌|통장|account/i.test(cell)) cols.add(i);
+        else if (word.test(cell)) cols.add(i);
       }
       pos += cell.length;
     });
@@ -111,7 +123,7 @@ const REGIONS = /(?<![가-힣])(?:서울|부산|대구|인천|광주|대전|울�
 const RULES = [
   { // 주민·외국인 등록번호: 생년월일 6자리 - 성별 1자리 + 6자리. 하이픈이 없으면(빈칸·점·붙여 쓰기) 날짜까지 따진다
     re: rx(`${HEAD}(\\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])(${W}?-${W}?|[ .]|)([1-8])\\d{6}${TAIL}`),
-    type: (m, text) => (m[4].includes('-') || (!inDecimal(m, text) && looseRrn(digits(m[0]), !!m[4], text, m.index)) ? (Number(m[5]) >= 5 ? 'frn' : 'rrn') : null),
+    type: (m, text, inColumn) => (m[4].includes('-') || (!inDecimal(m, text) && looseRrn(digits(m[0]), !!m[4], text, m.index, (word) => inColumn(m.index, word))) ? (Number(m[5]) >= 5 ? 'frn' : 'rrn') : null),
     mask: (v) => maskDigits(v, 7),
   },
   { // 휴대전화 010-1234-5678 / 01012345678 / 010 1234 5678 / (010)1234-5678 / +82-10-1234-5678 / +82 (0)10…
@@ -151,12 +163,12 @@ const RULES = [
   },
   { // 계좌번호: 숫자 묶음 3~5개(하이픈), 합쳐 10~16자리, 앞에 '계좌·은행·입금' 같은 말이 있거나 표의 계좌 열일 때만
     re: rx(`${HEAD}\\d{2,6}(?:-\\d{2,7}){2,4}${TAIL}`),
-    type: (m, text, inAccountColumn) => { const n = digits(m[0]).length; return n >= 10 && n <= 16 && (near(text, m.index, ACCOUNT_WORDS, 30) || inAccountColumn(m.index)) ? 'account' : null; },
+    type: (m, text, inColumn) => { const n = digits(m[0]).length; return n >= 10 && n <= 16 && (near(text, m.index, ACCOUNT_WORDS, 30) || inColumn(m.index, ACCOUNT_COLUMN)) ? 'account' : null; },
     mask: (v) => maskDigits(v, 3, 3),
   },
   { // 붙여 쓴 계좌번호 10~14자리: 바로 앞에 '계좌·은행' 같은 말이 있거나 표의 계좌 열일 때만
     re: /(?<![\w.,-])\d{10,14}(?![\w-]|[.,]\d|\s?원)/g,
-    type: (m, text, inAccountColumn) => (near(text, m.index, ACCOUNT_JUST_BEFORE, 30) || inAccountColumn(m.index) ? 'account' : null),
+    type: (m, text, inColumn) => (near(text, m.index, ACCOUNT_JUST_BEFORE, 30) || inColumn(m.index, ACCOUNT_COLUMN) ? 'account' : null),
     mask: (v) => maskDigits(v, 3, 3),
   },
 ];
@@ -194,11 +206,11 @@ export function findPii(text, { types = PII_DEFAULT_TYPES } = {}) {
   const want = new Set(types);
   const taken = new Uint8Array(text.length); // 이미 찾은 자리
   const out = [];
-  let cells;
-  const inAccountColumn = (index) => (cells ??= accountCells(flat))(index);
+  const columns = new Map();
+  const inColumn = (index, word) => { if (!columns.has(word)) columns.set(word, columnCells(flat, word)); return columns.get(word)(index); };
   for (const rule of RULES) {
     for (const m of flat.matchAll(rule.re)) {
-      const type = rule.type(m, flat, inAccountColumn);
+      const type = rule.type(m, flat, inColumn);
       if (!type || !want.has(type)) continue;
       const s = m.index; const e = s + m[0].length;
       if (taken.subarray(s, e).includes(1)) continue;
@@ -227,6 +239,8 @@ export function groupPii(found, text = '') {
   return [...map.values()];
 }
 
+const CFB_HWP = new Set(['hwp', 'hwt']);
+
 /** 문서의 글 → [{ where, text }]: 본문과 본문 밖의 글(머리말·꼬리말·각주·메모) */
 async function documentSections(path) {
   const r = await readDocument(path);
@@ -240,10 +254,11 @@ export async function scanDocument(path, { types } = {}) {
   const found = findPii(text, { types });
   const items = groupPii(found, text);
   let total = found.length;
-  if (PACKAGE_EXTS.has(extOf(path))) {
+  const inside = PACKAGE_EXTS.has(extOf(path)) ? await packageTexts(path) : CFB_HWP.has(extOf(path)) ? hwpTexts(readFileSync(path)) : null;
+  if (inside) {
     const seen = new Set(items.map((it) => it.value.toLowerCase()));
     const hidden = new Map();
-    for (const { part, text: t } of await packageTexts(path)) {
+    for (const { part, text: t } of inside) {
       for (const it of groupPii(findPii(t, { types }), t)) {
         const key = it.value.toLowerCase();
         if (seen.has(key)) continue;
@@ -276,11 +291,20 @@ export function maskedPathFor(path) {
   return out;
 }
 
-const FILE_ENGINE_EXTS = new Set(['hwp', 'hwpx', 'hwt']);
+/** csv: 가릴 자리의 글자만 바꾼다. Excel을 거치면 앞자리 0·소수·인코딩이 바뀐다 → Map(값 → 바꾼 수) */
+function maskCsv(path, pairs, output) {
+  const buf = readFileSync(path); const masked = new Map(pairs); const counts = new Map();
+  const { text, encoding } = decodeBytes(buf);
+  if (encoding === 'unknown') throw new Error('글자 인코딩을 알 수 없는 csv 파일이라 가린 사본을 만들지 않았어요. Excel이나 메모장에서 UTF-8로 저장한 뒤 다시 하세요');
+  const hits = makeFinder(pairs.map(([v]) => v))(text);
+  for (const { value } of hits) counts.set(value, (counts.get(value) ?? 0) + 1);
+  writeDocument(spliceText(buf, hits.map(({ value, at }) => ({ at, length: value.length, text: masked.get(value) }))), output);
+  return counts;
+}
 
 /**
  * 가린 사본 만들기. values: 가릴 값 목록 (생략하면 types의 모든 것). output: 결과 경로 (원본과 달라야 함)
- * → { output, replaced, items: [{ value, masked, count }], remaining: [{ type, label, value, masked, where: '본문, xl/…' }], engine }
+ * → { output, replaced, items: [{ value, masked, count }], remaining: [{ type, label, value, masked, where: '본문, xl/…' }], engine, notes: [안내], formulas?: 가린 글로 바꾼 수식 칸 수, unchecked?: 결과가 없어 확인하지 못한 수식 칸 수 }
  */
 export async function maskDocument(path, { output, types, values } = {}) {
   path = resolve(path);
@@ -301,25 +325,42 @@ export async function maskDocument(path, { output, types, values } = {}) {
   const pairs = [...pick].sort((a, b) => b.value.length - a.value.length).map((it) => [it.value, it.masked]);
   let engine = 'file'; let replaced = 0;
   const counts = new Map(pairs.map(([v]) => [v, 0]));
-  const packaged = PACKAGE_EXTS.has(extOf(path));
-  if (packaged) {
-    for (const [v, n] of await maskPackage(path, pairs, output)) { counts.set(v, n); replaced += n; }
-    carryZone(path, output);
-  } else {
-    const r = await replaceText(path, pairs, { output, engine: FILE_ENGINE_EXTS.has(extOf(path)) ? 'file' : 'auto' });
-    pairs.forEach(([v], i) => counts.set(v, r.counts?.[i] ?? 0));
-    engine = r.engine; replaced = r.count ?? 0;
+  const ext = extOf(path); const notes = []; let formulas = 0; let unchecked = 0; const existed = existsSync(output);
+  const add = (more) => { for (const [v, n] of more) { counts.set(v, (counts.get(v) ?? 0) + n); replaced += n; } };
+  try {
+    if (ext === 'csv') { add(maskCsv(path, pairs, output)); carryZone(path, output); }
+    else if (PACKAGE_EXTS.has(ext) && ext !== 'hwpx') {
+      const r = await maskPackage(path, pairs, output);
+      add(r.counts); carryZone(path, output);
+      formulas = r.formulas; unchecked = r.unknown;
+      if (r.formulas) notes.push(`결과가 개인정보인 수식 ${r.formulas}칸은 가린 글로 바꿨습니다 (수식을 두면 다시 계산할 때 원래 번호가 나옵니다)`);
+      if (r.unknown) notes.push(`저장된 결과가 없는 수식 ${r.unknown}칸은 확인하지 못했습니다. Excel에서 열어 저장한 뒤 다시 찾아보세요`);
+    } else {
+      const hwp = ext === 'hwpx' || CFB_HWP.has(ext);
+      const r = await replaceText(path, pairs, { output, engine: hwp ? 'file' : 'auto' });
+      engine = r.engine; add(pairs.map(([v], i) => [v, r.counts?.[i] ?? 0]));
+      if (hwp) {
+        // 본문 밖: 미리 보기·문서 정보·링크 주소와 엔진이 고치지 못한 자리
+        const preview = String((await readDocument(output)).text ?? '').replace(/\r?\n/g, '\r\n');
+        if (ext === 'hwpx') add((await maskPackage(output, pairs, output, { preview })).counts);
+        else { const cfb = readCfb(readFileSync(output)); add(hwpMask(cfb, pairs, preview)); writeDocument(writeCfb(cfb), output); }
+        carryZone(path, output);
+      }
+    }
+  } catch (e) {
+    if (!existed) rmSync(output, { force: true }); // 덜 가린 사본을 남기지 않는다
+    throw e;
   }
   // 확인: 가린 사본을 다시 읽어 고른 값이 어디에 남았는지
   const left = new Map(pick.map((it) => [it.value, []]));
   for (const s of await documentSections(output)) {
     for (const f of new Set(findPii(s.text, { types: [...new Set(pick.map((it) => it.type))] }).map((x) => x.value))) if (left.has(f) && !left.get(f).includes(s.where)) left.get(f).push(s.where);
   }
-  if (packaged) for (const [v, parts] of await findInPackage(output, [...left.keys()])) left.get(v).push(...parts);
+  for (const [v, parts] of PACKAGE_EXTS.has(ext) ? await findInPackage(output, [...left.keys()]) : leftInBytes(readFileSync(output), [...left.keys()])) left.set(v, [...new Set([...left.get(v), ...parts])]);
   const remaining = pick.filter((it) => left.get(it.value).length).map(({ type, label, value, masked }) => ({ type, label, value, masked, where: left.get(value).join(', ') }));
   return {
     output, engine, replaced,
     items: pick.map((it) => ({ type: it.type, label: it.label, value: it.value, masked: it.masked, count: counts.get(it.value) ?? 0 })),
-    remaining,
+    remaining, notes, ...(formulas ? { formulas } : {}), ...(unchecked ? { unchecked } : {}),
   };
 }

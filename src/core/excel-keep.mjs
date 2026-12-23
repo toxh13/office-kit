@@ -79,7 +79,8 @@ export function putItem(s, tag, xml) {
 // 원문 조각을 exceljs가 쓴 시트에 넣을 수 있게: 이름공간 접두사(x: 등)를 빼고, 편집 기록용 속성(xr:uid)은 뺀다
 function plain(xml, ns) {
   const x = ns ? xml.replace(new RegExp(`<(/?)${ns}`, 'g'), '<$1') : xml;
-  return x.replace(/\sxr\d*:\w+="[^"]*"/g, '');
+  // 관계 번호의 접두사도 프로그램마다 다르다 → 새 시트가 쓰는 r:로
+  return x.replace(/\sxr\d*:\w+="[^"]*"/g, '').replace(/\s\w+:id="/g, ' r:id="');
 }
 
 // ── exceljs에 읽힐 사본 ──────────────────────────────────
@@ -144,14 +145,15 @@ function moveNotes(xml, vml, place) {
     return setAttr(tag, 'ref', at.ref) + whole.slice(tag.length);
   });
   if (!left) return null;
-  const box = vml.replace(/<v:shape\b[^>]*>[\s\S]*?<\/v:shape>/g, (shape) => {
-    const r = /<x:Row>\s*(\d+)\s*<\/x:Row>/.exec(shape); const c = /<x:Column>\s*(\d+)\s*<\/x:Column>/.exec(shape);
+  // 접두사는 만든 프로그램마다 다르다 (Excel은 v:·x:, openpyxl은 ns0:·ns2: 등). 상자가 어긋나면 Excel이 열지 못한다
+  const box = vml.replace(/<((?:\w+:)?shape)(?=[\s>])[^>]*>[\s\S]*?<\/\1>/g, (shape) => {
+    const r = /<((?:\w+:)?Row)>\s*(\d+)\s*<\/\1>/.exec(shape); const c = /<((?:\w+:)?Column)>\s*(\d+)\s*<\/\1>/.exec(shape);
     if (!r || !c) return shape;
-    const to = kept.get(`${r[1]},${c[1]}`);
+    const to = kept.get(`${r[2]},${c[2]}`);
     if (!to) return '';
-    const dr = to.row - 1 - r[1]; const dc = to.col - 1 - c[1];
-    return shape.replace(r[0], `<x:Row>${to.row - 1}</x:Row>`).replace(c[0], `<x:Column>${to.col - 1}</x:Column>`)
-      .replace(/<x:Anchor>([^<]*)<\/x:Anchor>/, (_m, a) => `<x:Anchor>${a.split(',').map((v, i) => { const n = Number(v); return i % 4 === 0 ? Math.max(0, n + dc) : i % 4 === 2 ? Math.max(0, n + dr) : n; }).join(', ')}</x:Anchor>`);
+    const dr = to.row - 1 - r[2]; const dc = to.col - 1 - c[2];
+    return shape.replace(r[0], `<${r[1]}>${to.row - 1}</${r[1]}>`).replace(c[0], `<${c[1]}>${to.col - 1}</${c[1]}>`)
+      .replace(/<((?:\w+:)?Anchor)>([^<]*)<\/\1>/, (_m, tag, a) => `<${tag}>${a.split(',').map((v, i) => { const n = Number(v); return i % 4 === 0 ? Math.max(0, n + dc) : i % 4 === 2 ? Math.max(0, n + dr) : n; }).join(', ')}</${tag}>`);
   });
   return { xml: out, vml: box };
 }
@@ -213,7 +215,8 @@ export async function restoreSheet({ orig, out, origPart, outPart, place, copier
   };
   const relBy = (id) => rels.find((r) => r.id === id);
 
-  for (const tag of VERBATIM) putItem(out, tag, first(tag).replace(/^<pageSetup\b[^>]*>/, (t) => setAttr(t, 'r:id', null)));
+  for (const tag of VERBATIM) putItem(out, tag, first(tag).replace(/^<pageSetup\b[^>]*>/, (t) => setAttr(t, 'r:id', null))
+    .replace(/^<sheetFormatPr\b[^>]*>/, (t) => (attrOf(t, 'defaultRowHeight') === undefined ? setAttr(t, 'defaultRowHeight', '15') : t))); // 없으면 Excel이 열지 못한다
   let pr = first('sheetPr');
   if (pr && !keep.filtered) pr = pr.replace(/^<sheetPr\b[^>]*>/, (t) => setAttr(t, 'filterMode', null));
   putItem(out, 'sheetPr', pr);

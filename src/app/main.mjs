@@ -592,7 +592,7 @@ async function start() {
       throw Object.assign(fail(`가린 사본을 만들지 못했어요: ${err?.message ?? err}`, 'PII_FAILED'), { detail: err?.stack ?? '' });
     }
     if (!SMOKE) { try { settings.addRecent(r.output); } catch {} }
-    return { output: r.output, items: r.items, remaining: r.remaining, engine: r.engine };
+    return { output: r.output, items: r.items, remaining: r.remaining, engine: r.engine, notes: r.notes, unchecked: r.unchecked ?? 0 };
   }
 
   // ── 오래 걸리는 만들기 (명단으로 여러 장·일괄 변환) ────

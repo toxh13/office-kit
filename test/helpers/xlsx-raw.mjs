@@ -67,3 +67,55 @@ export async function zipPart(file, name) {
   if (!name) return Object.keys(z.files).filter((n) => !z.files[n].dir);
   return z.file(name)?.async('string');
 }
+
+/** Excel이 열기를 거부하거나 고치게 만드는 짜임새 문제 → 목록 (없으면 []): 없는 부품을 가리키는 참조, 행 높이 없는 sheetFormatPr, 머리글뿐인 표, 칸과 어긋난 메모 상자 */
+export async function bookProblems(file) {
+  const z = await JSZip.loadAsync(readFileSync(file));
+  const bad = [];
+  const read = (n) => z.file(n)?.async('string');
+  const get = (tag, a) => new RegExp(`\\s${a}="([^"]*)"`).exec(tag)?.[1];
+  for (const [tag] of (await read('[Content_Types].xml')).matchAll(/<Override\b[^>]*>/g)) if (!z.file(get(tag, 'PartName').slice(1))) bad.push(`콘텐츠 형식: 없는 부품 ${get(tag, 'PartName')}`);
+  const targets = new Map();
+  for (const n of Object.keys(z.files).filter((x) => x.endsWith('.rels'))) {
+    const base = n.replace(/_rels\/([^/]*)\.rels$/, '$1');
+    const ids = new Map(); targets.set(base, ids);
+    for (const [tag] of (await read(n)).matchAll(/<Relationship\b[^>]*>/g)) {
+      ids.set(get(tag, 'Id'), get(tag, 'Target'));
+      if (get(tag, 'TargetMode') === 'External') continue;
+      const part = decodeURI(new URL(get(tag, 'Target'), `zip:///${base}`).pathname).slice(1);
+      ids.set(get(tag, 'Id'), part);
+      if (!z.file(part)) bad.push(`${n}: 없는 부품 ${part}`);
+    }
+  }
+  for (const n of Object.keys(z.files).filter((x) => /^xl\/(?:workbook|worksheets\/[^/]+)\.xml$/.test(x))) {
+    const xml = await read(n);
+    for (const [, id] of xml.matchAll(/\sr:id="([^"]*)"/g)) if (!targets.get(n)?.has(id)) bad.push(`${n}: 없는 관계 ${id}`);
+    const fmt = /<(?:\w+:)?sheetFormatPr\b[^>]*>/.exec(xml)?.[0];
+    if (fmt && !get(fmt, 'defaultRowHeight')) bad.push(`${n}: 행 높이 없는 sheetFormatPr`);
+    const rels = [...(targets.get(n)?.values() ?? [])];
+    const notes = await read(rels.find((x) => /comments?\d*\.xml$/.test(x)) ?? '-'); const vml = await read(rels.find((x) => /\.vml$/.test(x)) ?? '-');
+    if (notes && vml) {
+      const refs = [...notes.matchAll(/<(?:\w+:)?comment\b[^>]*\sref="([^"]*)"/g)].map((m) => m[1]).sort();
+      const boxes = [...vml.matchAll(/<(?:\w+:)?Row>\s*(\d+)[\s\S]*?<(?:\w+:)?Column>\s*(\d+)/g)].map((m) => `${String.fromCharCode(65 + Number(m[2]))}${Number(m[1]) + 1}`).sort();
+      if (refs.join() !== boxes.join()) bad.push(`${n}: 메모 ${refs} ≠ 상자 ${boxes}`);
+    }
+  }
+  for (const n of Object.keys(z.files).filter((x) => /^xl\/tables\/[^/]+\.xml$/.test(x))) {
+    const tag = /<table\b[^>]*>/.exec(await read(n))[0];
+    const [a, b = a] = get(tag, 'ref').split(':').map((x) => Number(x.replace(/\D/g, '')));
+    const need = 1 + (get(tag, 'headerRowCount') === '0' ? 0 : 1) + Number(get(tag, 'totalsRowCount') ?? 0);
+    if (b - a + 1 < need) bad.push(`${n}: 데이터 행 없는 표 ${get(tag, 'ref')}`);
+  }
+  // 계산 순서에 적힌 칸은 수식이 있어야 한다
+  const chain = await read('xl/calcChain.xml');
+  if (chain) {
+    const ids = [...(await read('xl/workbook.xml')).matchAll(/<sheet\b[^>]*>/g)].map((m) => [get(m[0], 'sheetId'), targets.get('xl/workbook.xml').get(get(m[0], 'r:id'))]);
+    let at = null;
+    for (const [tag] of chain.matchAll(/<c\b[^>]*>/g)) {
+      at = get(tag, 'i') ?? at;
+      const xml = await read(ids.find(([id]) => id === at)?.[1] ?? '-') ?? '';
+      if (!new RegExp(`<c r="${get(tag, 'r')}"[^>]*>\\s*<f`).test(xml)) bad.push(`calcChain: 수식 없는 칸 ${get(tag, 'r')}`);
+    }
+  }
+  return bad;
+}

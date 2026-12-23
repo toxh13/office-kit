@@ -412,7 +412,7 @@ async function dropResults(zip, path) {
 }
 
 /** 저장된 계산 결과를 비우고, 열 때 다시 계산하게 한다 */
-export async function recalcBook(zip, path = '') { await dropResults(zip, path); await forceRecalc(zip, path); }
+export async function recalcBook(zip, path = '', opts) { await dropResults(zip, path); await forceRecalc(zip, path, opts); }
 
 // 표 머리글 칸과 표의 열 이름을 맞추고, 바뀐 열을 가리키는 수식(표1[금액])도 고친다. 어긋나면 Excel이 파일을 고친다
 export async function syncTables(zip, path) {
@@ -439,15 +439,16 @@ export async function syncTables(zip, path) {
         const type = /\st="(\w+)"/.exec(attrs)?.[1];
         now[k] = { text: type === 'inlineStr' ? richText(body) : type === 's' ? shared[Number(v)] ?? '' : decode(v ?? ''), string: type === 's' || type === 'inlineStr' };
       });
-      const used = new Set(); const changes = new Map();
+      const used = new Set(); const changes = new Map(); const fixed = [];
       names.forEach((name, k) => {
         const shown = now[k]?.text ?? '';
         let h = shown;
         if (!h.trim() || used.has(h.toLowerCase())) { const base = h.trim() ? h : '열'; for (let n = h.trim() ? 2 : 1; ; n++) if (!used.has(`${base}${n}`.toLowerCase())) { h = `${base}${n}`; break; } }
         used.add(h.toLowerCase());
-        if (h !== shown || !now[k]?.string) xml = setCellInSheet(xml, `${colName(from.col + k)}${from.row}`, h, { literal: true });
+        if (h !== shown || !now[k]?.string) fixed.push({ addr: `${colName(from.col + k)}${from.row}`, value: h, literal: true });
         if (h !== name) changes.set(name, h);
       });
+      if (fixed.length) xml = setCellsInSheet(xml, fixed);
       if (!changes.size) continue;
       let k = 0;
       tx = tx.replace(/<(?:\w+:)?tableColumn\b[^>]*>/g, (m) => { const h = changes.get(names[k++]); return h === undefined ? m : setAttr(m, 'name', tableName.encode(h)); });
@@ -566,67 +567,82 @@ function cellXml(p, ref, style, value, { literal = false } = {}) {
   return `<${p}c r="${ref}"${s} t="inlineStr"><${p}is><${p}t${keep}>${encode(str)}</${p}t></${p}is></${p}c>`;
 }
 
-// 시트 XML 하나에 셀 값을 쓴다 (행·셀이 없으면 순서에 맞춰 만든다)
-function setCellInSheet(xml, addr, value, opts) {
+// 시트 XML 하나에 셀 값들을 쓴다: [{ addr, value, literal? }] (행·셀이 없으면 순서에 맞춰 만든다). 큰 시트도 한 번만 훑는다
+function setCellsInSheet(xml, list) {
   const p = prefixOf(xml, 'worksheet');
-  const { col, row, ref } = parseAddr(addr);
   if (new RegExp(`<${p}sheetData\\s*/>`).test(xml)) xml = xml.replace(new RegExp(`<${p}sheetData\\s*/>`), `<${p}sheetData></${p}sheetData>`);
   const dataOpen = xml.match(new RegExp(`<${p}sheetData\\b[^>]*>`));
   const dataEnd = xml.indexOf(`</${p}sheetData>`);
   if (!dataOpen || dataEnd < 0) throw new Error('시트 구조를 읽을 수 없습니다');
   const dataStart = dataOpen.index + dataOpen[0].length;
   const data = xml.slice(dataStart, dataEnd);
-
-  const rowRe = new RegExp(`<${p}row\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${p}row>)`, 'g');
-  let newData;
-  let found = null; let insertAt = data.length;
   const odd = () => new Error('이 엑셀 파일은 행·셀 번호가 빠져 있어 프로그램 없이 셀을 쓸 수 없습니다 (Excel이 있으면 engine "app")');
-  for (const m of data.matchAll(rowRe)) {
+
+  const byRow = new Map(); // 행 → Map(열 → { ref, value, literal })
+  let area = null;
+  for (const { addr, value, literal } of list) {
+    const { col, row, ref } = parseAddr(addr);
+    if (!byRow.has(row)) byRow.set(row, new Map());
+    byRow.get(row).set(col, { ref, value, literal });
+    area = area ? { c1: Math.min(area.c1, col), r1: Math.min(area.r1, row), c2: Math.max(area.c2, col), r2: Math.max(area.r2, row) } : { c1: col, r1: row, c2: col, r2: row };
+  }
+  const todo = [...byRow.keys()].sort((a, b) => a - b);
+  const sorted = (cells) => [...cells].sort((a, b) => a[0] - b[0]);
+
+  const out = []; let last = 0; let t = 0;
+  const newRow = (row) => `<${p}row r="${row}">${sorted(byRow.get(row)).map(([, x]) => cellXml(p, x.ref, null, x.value, x)).join('')}</${p}row>`;
+  for (const m of data.matchAll(new RegExp(`<${p}row\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${p}row>)`, 'g'))) {
+    if (t >= todo.length) break;
     const r = Number(attr(m[1], 'r'));
     if (!r) throw odd();
-    if (r === row) { found = m; break; }
-    if (r > row) { insertAt = m.index; break; }
+    if (r < todo[t]) continue;
+    out.push(data.slice(last, m.index)); last = m.index;
+    while (t < todo.length && todo[t] < r) out.push(newRow(todo[t++]));
+    if (todo[t] !== r) continue;
+    out.push(`<${p}row${m[1].replace(/\sspans="[^"]*"/, '')}>${rowCells(p, m[1], m[2] ?? '', sorted(byRow.get(r)), odd)}</${p}row>`); // 칸 범위 힌트(spans)는 바뀔 수 있어 뺀다
+    last = m.index + m[0].length; t++;
   }
-  if (!found) {
-    newData = `${data.slice(0, insertAt)}<${p}row r="${row}">${cellXml(p, ref, null, value, opts)}</${p}row>${data.slice(insertAt)}`;
-  } else {
-    const attrs = found[1].replace(/\sspans="[^"]*"/, ''); // 칸 범위 힌트는 바뀔 수 있어 뺀다
-    const cells = found[2] ?? '';
-    const cellRe = new RegExp(`<${p}c\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${p}c>)`, 'g');
-    let cell = null; let at = cells.length;
-    for (const m of cells.matchAll(cellRe)) {
-      const c = attr(m[1], 'r');
-      if (!c) throw odd();
-      const n = colNum(c.replace(/\d+/g, ''));
-      if (n === col) { cell = m; break; }
-      if (n > col) { at = m.index; break; }
-    }
-    let body;
-    if (cell) {
-      if (/<(?:\w+:)?f\b[^>]*\bt="(?:shared|array)"[^>]*\bref="/.test(cell[2] ?? '')) {
-        throw new Error(`${ref} 셀은 여러 셀이 함께 쓰는 수식의 기준 셀이라 프로그램 없이 바꿀 수 없습니다 (Excel이 있으면 engine 'app')`);
-      }
-      body = cells.slice(0, cell.index) + cellXml(p, ref, attr(cell[1], 's'), value, opts) + cells.slice(cell.index + cell[0].length);
-    } else {
-      // 새 셀은 그 행의 서식을 따른다
-      const rowStyle = /\scustomFormat="1"/.test(found[1]) ? attr(found[1], 's') : null;
-      body = cells.slice(0, at) + cellXml(p, ref, rowStyle, value, opts) + cells.slice(at);
-    }
-    newData = `${data.slice(0, found.index)}<${p}row${attrs}>${body}</${p}row>${data.slice(found.index + found[0].length)}`;
-  }
-  xml = xml.slice(0, dataStart) + newData + xml.slice(dataEnd);
+  out.push(data.slice(last));
+  while (t < todo.length) out.push(newRow(todo[t++]));
+  xml = xml.slice(0, dataStart) + out.join('') + xml.slice(dataEnd);
 
   // 사용 범위(dimension) 넓히기
-  const dim = xml.match(new RegExp(`<${p}dimension\\b[^>]*\\sref="([^"]*)"[^>]*/>`));
+  const dim = area && xml.match(new RegExp(`<${p}dimension\\b[^>]*\\sref="([^"]*)"[^>]*/>`));
   if (dim) {
     const [a, b = a] = dim[1].split(':');
     try {
       const x = parseAddr(a); const y = parseAddr(b);
-      const ref2 = `${colName(Math.min(x.col, col))}${Math.min(x.row, row)}:${colName(Math.max(y.col, col))}${Math.max(y.row, row)}`;
+      const ref2 = `${colName(Math.min(x.col, area.c1))}${Math.min(x.row, area.r1)}:${colName(Math.max(y.col, area.c2))}${Math.max(y.row, area.r2)}`;
       xml = xml.replace(dim[0], dim[0].replace(/\sref="[^"]*"/, ` ref="${ref2}"`));
     } catch { /* 이상한 범위는 그대로 */ }
   }
   return xml;
+}
+
+// 있던 행의 칸들에 값을 넣는다. todo: [[열, { ref, value, literal }]] (열 순서대로)
+function rowCells(p, rowAttrs, cells, todo, odd) {
+  // 새 셀은 그 행의 서식을 따른다
+  const rowStyle = /\scustomFormat="1"/.test(rowAttrs) ? attr(rowAttrs, 's') : null;
+  const out = []; let last = 0; let t = 0;
+  const add = () => { const x = todo[t++][1]; out.push(cellXml(p, x.ref, rowStyle, x.value, x)); };
+  for (const m of cells.matchAll(new RegExp(`<${p}c\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${p}c>)`, 'g'))) {
+    if (t >= todo.length) break;
+    const c = attr(m[1], 'r');
+    if (!c) throw odd();
+    const n = colNum(c.replace(/\d+/g, ''));
+    if (n < todo[t][0]) continue;
+    out.push(cells.slice(last, m.index)); last = m.index;
+    while (t < todo.length && todo[t][0] < n) add();
+    if (todo[t]?.[0] !== n) continue;
+    const { ref, value, literal } = todo[t++][1];
+    if (/<(?:\w+:)?f\b[^>]*\bt="(?:shared|array)"[^>]*\bref="/.test(m[2] ?? '')) {
+      throw new Error(`${ref} 셀은 여러 셀이 함께 쓰는 수식의 기준 셀이라 프로그램 없이 바꿀 수 없습니다 (Excel이 있으면 engine 'app')`);
+    }
+    out.push(cellXml(p, ref, attr(m[1], 's'), value, { literal })); last = m.index + m[0].length;
+  }
+  out.push(cells.slice(last));
+  while (t < todo.length) add();
+  return out.join('');
 }
 
 /** 병합돼 가려진 셀: 쓸 셀 주소들 가운데 → [{ addr, top: 보이는(왼쪽 위) 셀 }] */
@@ -657,12 +673,14 @@ export async function setXlsxCells(path, cells, { sheet, output = path } = {}) {
   if (ws.kind !== 'worksheet' || !ws.part || !zip.file(ws.part)) throw new Error(`셀을 쓸 수 없는 시트입니다(차트 시트 등): ${ws.name}`);
   let xml = await zip.file(ws.part).async('string');
   const { checkFormula, fileFormula } = await import('./excel.mjs');
+  const list = [];
   for (const [addr, raw] of Object.entries(cells)) {
     let value = raw; let literal = false;
     if (typeof raw === 'string' && raw.startsWith("'")) { value = raw.slice(1); literal = true; }
     else if (typeof raw === 'string' && raw.startsWith('=')) value = `=${fileFormula(checkFormula(raw, addr, { cell: true }).slice(1))}`;
-    xml = setCellInSheet(xml, addr, value, { literal });
+    list.push({ addr, value, literal });
   }
+  xml = setCellsInSheet(xml, list);
   zip.file(ws.part, xml);
   await syncTables(zip, path);
   await dropResults(zip, path);

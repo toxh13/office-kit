@@ -624,10 +624,11 @@ const COMMANDS = {
     if (opt.json) { print(JSON.stringify(r, null, 2)); return; }
     for (const it of r.items) print(`  ${it.label}  ${it.value} → ${it.masked} (${it.count}곳)`);
     print(`가린 사본: ${r.output}`);
+    for (const n of r.notes) print(`참고: ${n}`);
     if (r.remaining.length) {
       print(`주의: 가리지 못한 것 ${r.remaining.length}가지 — ${r.remaining.map((x) => `${x.value} (${x.where})`).join(', ')} — 직접 확인하세요`);
       process.exitCode = 1;
-    } else print('확인: 가린 사본을 다시 읽어 남은 것이 없습니다.');
+    } else if (!r.unchecked) print('확인: 가린 사본을 다시 읽어 남은 것이 없습니다.');
   },
 
   async pdf([action, ...rest], opt) {

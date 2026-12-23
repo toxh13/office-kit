@@ -70,21 +70,29 @@ function diffSeq(a, b, opts) {
 }
 
 // 글자 단위 비교 → [{ t: '=' | '-' | '+', s }] (붙어 있는 같은 종류는 합친다)
-export function charSegments(oldText, newText) {
+export function charSegments(oldText, newText, maxD = 400) {
   const a = [...oldText]; const b = [...newText];
-  const { ops } = diffSeq(a, b, { maxD: 400 });
+  const { ops } = diffSeq(a, b, { maxD });
   const segs = [];
   const push = (t, ch) => { const last = segs.at(-1); if (last?.t === t) last.s += ch; else segs.push({ t, s: ch }); };
   for (const o of ops) push(o[0], o[0] === '+' ? b[o[1]] : a[o[1]]);
   return segs;
 }
 
-// 바꾼 줄로 짝지을 만큼 비슷한가 (같은 글자가 절반 넘게 남음)
+// 바꾼 줄로 짝지을 만큼 비슷하면(같은 글자가 절반 넘게 남으면) 글자 단위 비교, 아니면 null
 function similar(a, b) {
-  if (!a || !b) return false;
-  if (a.length > CHAR_DIFF_MAX || b.length > CHAR_DIFF_MAX) return false;
-  const same = charSegments(a, b).filter((x) => x.t === '=').reduce((n, x) => n + [...x.s].length, 0);
-  return same * 2 >= Math.max([...a].length, [...b].length);
+  if (!a || !b) return null;
+  if (a.length > CHAR_DIFF_MAX || b.length > CHAR_DIFF_MAX) return null;
+  const x = [...a]; const y = [...b]; const long = Math.max(x.length, y.length);
+  // 차례를 안 보고 겹치는 글자 수만 세어도 절반이 안 되면 볼 것 없다 (순서대로 비교는 느리다)
+  const left = new Map();
+  for (const ch of x) left.set(ch, (left.get(ch) ?? 0) + 1);
+  let common = 0;
+  for (const ch of y) { const n = left.get(ch); if (n) { common++; left.set(ch, n - 1); } }
+  if (common * 2 < long) return null;
+  const segs = charSegments(a, b, Math.min(400, x.length + y.length - long));
+  const same = segs.filter((s) => s.t === '=').reduce((n, s) => n + [...s.s].length, 0);
+  return same * 2 >= long ? segs : null;
 }
 
 /**
@@ -110,8 +118,9 @@ export function diffUnits(oldUnits, newUnits) {
     let p = 0; let q = 0;
     while (p < dels.length || q < adds.length) {
       const o = dels[p]; const nw = adds[q];
-      if (p < dels.length && q < adds.length && similar(a[o], b[nw])) {
-        out.push({ type: 'mod', old: a[o], new: b[nw], segs: charSegments(a[o], b[nw]) }); stats.changed++; p++; q++;
+      const segs = p < dels.length && q < adds.length ? similar(a[o], b[nw]) : null;
+      if (segs) {
+        out.push({ type: 'mod', old: a[o], new: b[nw], segs }); stats.changed++; p++; q++;
       } else if (p < dels.length && (q >= adds.length || dels.length - p >= adds.length - q)) {
         // 빈 줄을 더하고 지운 것은 보이지 않는다 (문단 사이 간격일 뿐)
         if (a[o].trim()) { out.push({ type: 'del', old: a[o] }); stats.removed++; }

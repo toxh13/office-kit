@@ -1,9 +1,10 @@
 // pdftools.mjs — PDF 합치기 · 쪽 뽑기 · 쪽 지우기 · 돌리기 (pdf-lib, MIT — 인터넷·프로그램 없이).
 //   원본은 바꾸지 않고 output에 새로 쓴다. 쪽 번호는 1부터, "1-3,5,8-" 같은 꼴 ("8-"은 8쪽부터 끝까지).
-//   쪽 지우기는 그 문서에서 쪽만 빼므로 입력 칸·책갈피·제목이 남는다. 합치기·뽑기는 새 문서로 옮기므로 빠지는 것을 notes로 알린다.
+//   쪽 지우기는 그 문서에서 쪽만 빼므로 입력 칸·책갈피·제목이 남는다. 뽑기도 나머지 쪽을 빼는 방식이고(고르지 않은 쪽의 글이 링크·입력 칸을 타고 남지 않게)
+//   입력 칸·제목만 남긴다. 합치기는 새 문서로 옮긴다. 빠지는 것은 notes로 알린다.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { PDFArray, PDFDict, PDFDocument, PDFInvalidObject, PDFName, PDFNull, PDFNumber, PDFRef, PDFStream, degrees as deg } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFInvalidObject, PDFName, PDFNull, PDFNumber, PDFPageTree, PDFRef, PDFStream, degrees as deg } from 'pdf-lib';
 import { writeFileAtomic } from './atomic.mjs';
 
 const MAX_INPUTS = 200;
@@ -60,14 +61,12 @@ const N = (s) => PDFName.of(s);
 const dictOf = (d, key) => { const v = d?.lookup(N(key)); return v instanceof PDFDict ? v : null; };
 const arrayOf = (d, key) => { const v = d?.lookup(N(key)); return v instanceof PDFArray ? v : null; };
 
-/** 쪽을 새 문서로 옮길 때: 첫 파일의 제목은 잇고, 따라오지 않는 것은 알릴 글로 */
-function carryOver(out, sources) {
-  let title;
-  try { title = sources[0].getTitle(); } catch { /* 깨진 제목 */ }
-  if (title) out.setTitle(title);
+const titleOf = (doc) => { try { return doc.getTitle(); } catch { return undefined; } }; // 깨진 제목
+/** 결과에 따라오지 않는 것 → 알릴 글 */
+function lostNotes(sources, { form = true } = {}) {
   const has = (test) => sources.some((d) => test(d.catalog));
   return [
-    has((c) => arrayOf(dictOf(c, 'AcroForm'), 'Fields')?.size()) && '원본의 입력 칸(양식)은 결과에서 채울 수 없습니다. 적혀 있던 값은 그대로 보입니다',
+    form && has((c) => arrayOf(dictOf(c, 'AcroForm'), 'Fields')?.size()) && '원본의 입력 칸(양식)은 결과에서 채울 수 없습니다. 적혀 있던 값은 그대로 보입니다',
     has((c) => dictOf(c, 'Outlines')?.has(N('First'))) && '원본의 책갈피(목차)는 결과에 넣지 못했습니다',
     has((c) => dictOf(c, 'Names')?.has(N('EmbeddedFiles'))) && '원본의 첨부 파일은 결과에 넣지 못했습니다',
   ].filter(Boolean);
@@ -130,8 +129,8 @@ function pruneOutline(catalog, gone) {
   if (left) root.set(N('Count'), PDFNumber.of(shown)); else catalog.delete(N('Outlines'));
 }
 
-/** 지운 쪽에 있던 입력 칸을 양식에서 뺀다. annots: 지운 쪽의 주석 ref */
-function pruneForm(catalog, annots) {
+/** 지운 쪽에 있던 입력 칸을 양식에서 뺀다. annots: 지운 쪽의 주석 ref, kept: 남는 쪽의 주석 ref (주면 여기 없는 칸은 모두 뺀다) */
+function pruneForm(catalog, annots, kept) {
   const form = dictOf(catalog, 'AcroForm');
   if (!form) return;
   form.delete(N('XFA')); // 쪽 구성이 따로 든 옛 양식: 남기면 지운 쪽이 다시 보인다
@@ -142,7 +141,8 @@ function pruneForm(catalog, annots) {
     seen.add(list);
     for (let i = list.size() - 1; i >= 0; i--) {
       const ref = list.get(i); const field = list.lookup(i);
-      if (annots.has(ref) || (field instanceof PDFDict && prune(field, 'Kids'))) { annots.add(ref); list.remove(i); }
+      const group = field instanceof PDFDict && arrayOf(field, 'Kids');
+      if (annots.has(ref) || (group ? prune(field, 'Kids') : kept && !kept.has(ref))) { annots.add(ref); list.remove(i); }
     }
     return list.size() === 0;
   };
@@ -188,7 +188,9 @@ export async function mergePdfs(inputs, output) {
     sources.push(src);
     for (const page of await out.copyPages(src, src.getPageIndices())) out.addPage(page);
   }
-  return save(out, output, carryOver(out, sources));
+  const title = titleOf(sources[0]);
+  if (title) out.setTitle(title);
+  return save(out, output, lostNotes(sources));
 }
 
 /** 쪽을 꼭 골라야 하는 작업: 비우면 모든 쪽으로 보지 않고 멈춘다 */
@@ -197,15 +199,57 @@ function pickPages(spec, total) {
   return parsePages(spec, total);
 }
 
-/** 쪽 뽑기 (나누기): 고른 쪽만 새 PDF로 */
+const annotsOf = (page) => (arrayOf(page.node, 'Annots')?.asArray() ?? []).filter((r) => r instanceof PDFRef);
+const INHERITED = ['Resources', 'MediaBox', 'CropBox', 'Rotate'];
+/** 뽑은 문서에 남길 문서 설정. 나머지(책갈피·첨부·스크립트·읽기 구조·속성)에는 고르지 않은 쪽의 글이 들 수 있다 */
+const KEEP_CATALOG = new Set(['Type', 'Version', 'Pages', 'AcroForm', 'Lang', 'ViewerPreferences', 'OCProperties']);
+
+/** 같은 쪽을 한 번 더: 내용은 함께 쓰고, 쪽과 주석만 따로 만든다 (입력 칸은 첫 쪽에만 이어지고 여기에는 보이기만 한다) */
+function copyPage(context, page) {
+  const node = page.node.clone(context); const ref = context.register(node);
+  const list = arrayOf(page.node, 'Annots');
+  if (list) {
+    node.set(N('Annots'), context.obj(list.asArray().flatMap((a) => {
+      const was = context.lookup(a);
+      if (!(was instanceof PDFDict)) return [];
+      const d = was.clone(context);
+      for (const k of ['Parent', 'Popup', 'IRT', 'T']) d.delete(N(k));
+      d.set(N('P'), ref);
+      return [context.register(d)];
+    })));
+  }
+  return ref;
+}
+
+/** 쪽 뽑기 (나누기): 고른 쪽만, 적은 순서대로 */
 export async function extractPages(input, spec, output) {
   input = resolve(input); output = resolve(output);
   checkOutput(output, [input]);
-  const src = await load(input);
-  const idx = pickPages(spec, src.getPageCount());
-  const out = await PDFDocument.create();
-  for (const page of await out.copyPages(src, idx)) out.addPage(page);
-  return save(out, output, carryOver(out, [src]));
+  const doc = await load(input); const { catalog, context } = doc;
+  const idx = pickPages(spec, doc.getPageCount());
+  const notes = lostNotes([doc], { form: false }); const title = titleOf(doc);
+  const pages = doc.getPages(); const keep = new Set(idx); const rest = pages.filter((_p, i) => !keep.has(i));
+  const gone = new Set(rest.map((p) => p.ref)); const annots = new Set(rest.flatMap(annotsOf));
+  pruneForm(catalog, annots, new Set([...keep].flatMap((i) => annotsOf(pages[i]))));
+  for (const [k] of catalog.entries()) if (!KEEP_CATALOG.has(k.decodeText())) catalog.delete(k);
+  context.trailerInfo.Info = undefined;
+  if (title) doc.setTitle(title);
+
+  // 쪽 묶음을 새로 짠다. 위 묶음에서 물려받던 크기·방향 등은 쪽에 적어 둔다
+  const tree = context.nextRef(); const used = new Set();
+  for (const i of keep) {
+    const { node } = pages[i];
+    for (const k of INHERITED) { const v = node.getInheritableAttribute(N(k)); if (v && !node.has(N(k))) node.set(N(k), v); }
+    node.delete(N('B')); node.delete(N('StructParents')); // 이어 읽기·읽기 구조는 문서 설정과 함께 빠졌다
+  }
+  const kids = idx.map((i) => { if (used.has(i)) return copyPage(context, pages[i]); used.add(i); return pages[i].ref; });
+  for (const ref of kids) context.lookup(ref).set(N('Parent'), tree);
+  context.assign(tree, PDFPageTree.withContext(context));
+  const root = context.lookup(tree);
+  root.set(N('Kids'), context.obj(kids)); root.set(N('Count'), PDFNumber.of(kids.length));
+  catalog.set(N('Pages'), tree);
+  sweep(doc, new Set([...gone, ...annots]));
+  return { ...await save(doc, output, notes), pages: kids.length };
 }
 
 /** 쪽 지우기: 고른 쪽을 뺀 나머지 */
@@ -218,7 +262,7 @@ export async function deletePages(input, spec, output) {
   if (drop.size >= total) throw new Error('모든 쪽을 지울 수는 없습니다');
   const pages = src.getPages();
   const gone = new Set([...drop].map((i) => pages[i].ref));
-  const annots = new Set([...drop].flatMap((i) => arrayOf(pages[i].node, 'Annots')?.asArray() ?? []).filter((r) => r instanceof PDFRef));
+  const annots = new Set([...drop].flatMap((i) => annotsOf(pages[i])));
   pruneOutline(src.catalog, gone);
   pruneForm(src.catalog, annots);
   for (const i of [...drop].sort((a, b) => b - a)) src.removePage(i);
