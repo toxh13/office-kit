@@ -11,7 +11,7 @@
     "start": "electron .",
     "cli": "node src/cli.mjs",
     "mcp": "node src/mcp/server.mjs",
-    "test": "node --test test/*.test.mjs scripts/office-editor/*.test.mjs",
+    "test": "node --test --test-force-exit test/*.test.mjs scripts/office-editor/*.test.mjs",
     "editor:build": "node scripts/build-editor.mjs",
     "office-editor:build": "node scripts/build-office-editor.mjs",
     "rhwp-cli:build": "node scripts/build-rhwp-cli.mjs",
