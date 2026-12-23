@@ -1174,8 +1174,8 @@ async function start() {
   let OFFICE_DRAFTS = 'office-drafts';
   /** 시작할 때 바꿔 연 임시 사본 정리 (editor-window.mjs) */
   let cleanConvertedCopies = null;
-  /** 자동 저장 사본 경로 (editor-window.mjs의 draftPathFor: 아직 불러오지 않은 탭의 저장 안 한 내용 판정, OV6) */
-  let draftPathFor = null;
+  /** 자동 저장 사본 경로 (editor-window.mjs의 draftFilesFor: 아직 불러오지 않은 탭의 저장 안 한 내용 판정, OV6) */
+  let draftFilesFor = null;
   /** 파일 경로 → 'hwp' | 'office' | null */
   const editorKind = (p) => Object.keys(EDITOR_KINDS).find((k) => EDITOR_KINDS[k].includes(extOf(p))) ?? null;
   /** 파일 경로 → '한글 편집' | '문서 편집' | '표 편집' | '슬라이드 편집' */
@@ -1188,7 +1188,7 @@ async function start() {
     } else if (Array.isArray(m.EDITABLE_EXTS)) EDITOR_KINDS = { ...EDITOR_KINDS, hwp: [...m.EDITABLE_EXTS] };
     if (typeof m.OFFICE_DRAFTS_DIR === 'string') OFFICE_DRAFTS = m.OFFICE_DRAFTS_DIR;
     if (typeof m.cleanConvertedCopies === 'function') cleanConvertedCopies = m.cleanConvertedCopies;
-    if (typeof m.draftPathFor === 'function') draftPathFor = m.draftPathFor;
+    if (typeof m.draftFilesFor === 'function') draftFilesFor = m.draftFilesFor;
     // 개발 중 시험용: 편집기 묶음 폴더 바꾸기(없는 폴더 = 묶음 없음), 편집 창 시험 고리(window.__editorTest·__officeTest),
     // 글꼴 모듈 바꾸기 (설치본에서는 모두 무시)
     const dev = !app.isPackaged;
@@ -1256,11 +1256,12 @@ async function start() {
 
   // ── 자동 저장 사본 정리 (Office) ─────────────────────
   // 편집기의 10분 자동 저장은 userData/office-drafts/<경로 sha1>.<ext>에만 쓴다. 정상 저장·정상 닫기에서는 편집 창이 지운다.
+  // '복구 / 버리기'에 답하지 않은 사본은 <경로 sha1>.<시각>[-n].<ext>로 따로 둔다 (같은 기준으로 정리)
   // 강제 종료·충돌로 남은 사본은 다음에 그 문서를 열 때 '복구 / 버리기'로 묻고, 오래 안 연 것은 여기서 지운다
   const DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   const DRAFT_KEEP = 50;
   const DRAFT_TMP_AGE_MS = 60 * 60 * 1000;
-  const DRAFT_NAME = /^[0-9a-f]{40}\.(docx|xlsx|pptx|hwp|hwpx|hwt)$/i;
+  const DRAFT_NAME = /^[0-9a-f]{40}\.(?:\d+(?:-\d+)?\.)?(docx|xlsx|pptx|hwp|hwpx|hwt)$/i;
 
   /** 30일 넘은 사본, 쓰다 남은 임시 파일, 50개 넘는 것(오래된 것부터) 지우기. 열린 편집 창 문서의 사본은 남긴다 → 지운 개수 */
   function cleanOfficeDrafts({ now = Date.now() } = {}) {
@@ -1270,7 +1271,7 @@ async function start() {
     const inUse = new Set();
     for (const p of editors?.list() ?? []) {
       const d = editors.draftPath?.(p);
-      if (d) inUse.add(basename(d).toLowerCase());
+      if (d) inUse.add(basename(d).slice(0, 40).toLowerCase());
     }
     let removed = 0;
     const drop = (file) => { try { rmSync(file, { force: true }); removed++; } catch {} };
@@ -1279,7 +1280,7 @@ async function start() {
       const file = join(dir, name);
       let st;
       try { st = statSync(file); } catch { continue; }
-      if (!st.isFile() || inUse.has(name.toLowerCase())) continue;
+      if (!st.isFile() || inUse.has(name.slice(0, 40).toLowerCase())) continue;
       const age = now - st.mtimeMs;
       if (!DRAFT_NAME.test(name)) { if (age > DRAFT_TMP_AGE_MS) drop(file); continue; }
       if (age > DRAFT_MAX_AGE_MS) drop(file);
@@ -2418,15 +2419,15 @@ async function start() {
   }
 
   /** 편집 창에 저장 안 한 내용이 있는가: 편집 창이 알린 상태이거나, 열린 창의 자동 저장 사본이 원본 파일보다 새것 (OV6) */
-  // 아직 불러오지 않은 탭(뷰 없음, 지난 세션 복원)은 자동 저장 사본(draftPathFor)으로 판정한다. 바꿔 연 탭은 원본 경로·새 형식 확장자로 찾는다
+  // 아직 불러오지 않은 탭(뷰 없음, 지난 세션 복원)은 자동 저장 사본(draftFilesFor)으로 판정한다. 바꿔 연 탭은 원본 경로·새 형식 확장자로 찾는다
   const unsaved = (p) => {
     if (editors?.isDirty(p)) return true;
-    const newer = (d) => !!d && existsSync(d) && statSync(d).mtimeMs > statSync(p).mtimeMs;
+    const newer = (list) => list.some((d) => statSync(d).mtimeMs > statSync(p).mtimeMs);
     try {
-      if (editors?.isOpen(p)) return newer(editors.draftPath?.(p));
+      if (editors?.isOpen(p)) return newer(editors.draftFiles(p));
       const lazy = lazyTabs().find((t) => t.type === 'editor' && samePath(t.convertedFrom ?? t.path, p));
-      if (!lazy || !draftPathFor) return false;
-      return newer(draftPathFor(userData, p, lazy.convertedFrom ? CONVERT_FOR_EDIT[extOf(p)] : extOf(p)));
+      if (!lazy || !draftFilesFor) return false;
+      return newer(draftFilesFor(userData, p, lazy.convertedFrom ? CONVERT_FOR_EDIT[extOf(p)] : extOf(p)));
     } catch { return false; }
   };
 

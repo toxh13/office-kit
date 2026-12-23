@@ -108,9 +108,14 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
   const drafts = join(ud, 'office-drafts');
   const oldDraft = join(drafts, `${'a'.repeat(40)}.docx`);
   const freshDraft = join(drafts, `${'b'.repeat(40)}.xlsx`);
+  // 답하지 않은 사본(<sha1>.<시각>[-n].<확장자>)도 같은 기준 (한 시간 지난 임시 파일로 보지 않는다)
+  const oldOffer = join(drafts, `${'a'.repeat(40)}.1700000000000.docx`);
+  const freshOffer = join(drafts, `${'b'.repeat(40)}.1700000000000-1.xlsx`);
   const oldTmp = join(drafts, `.${'c'.repeat(40)}.docx.1234.abcd.tmp`);
   const freshTmp = join(drafts, `.${'d'.repeat(40)}.pptx.1234.abcd.tmp`);
-  for (const f of [oldDraft, freshDraft, oldTmp, freshTmp]) put(f, 'PK');
+  for (const f of [oldDraft, freshDraft, oldOffer, freshOffer, oldTmp, freshTmp]) put(f, 'PK');
+  utimesSync(oldOffer, new Date(Date.now() - 40 * DAY), new Date(Date.now() - 40 * DAY));
+  utimesSync(freshOffer, new Date(Date.now() - DAY), new Date(Date.now() - DAY));
   utimesSync(oldDraft, new Date(Date.now() - 40 * DAY), new Date(Date.now() - 40 * DAY));
   utimesSync(oldTmp, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000));
 
@@ -214,6 +219,8 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
 
   await t.test('시작: 오래된 자동 저장 사본과 쓰다 남은 임시 파일을 지운다 (최근 것은 둔다)', () => {
     assert.equal(existsSync(oldDraft), false, '30일 넘은 사본');
+    assert.equal(existsSync(oldOffer), false);
+    assert.equal(existsSync(freshOffer), true, '답하지 않은 사본');
     assert.equal(existsSync(oldTmp), false, '한 시간 넘은 임시 파일');
     assert.equal(existsSync(freshDraft), true);
     assert.equal(existsSync(freshTmp), true, '쓰는 중일 수 있는 임시 파일은 남긴다');
@@ -2238,7 +2245,7 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     for (const v of editorsOpen) assert.equal(v.webContents.isDestroyed(), true, v.opts.webPreferences.partition);
     assert.equal(fake.dialogs.length, closeAsked + 2, '깨끗한 편집 창은 묻지 않는다');
     assert.equal(sha(docPath), hash);
-    assert.deepEqual(readdirSync(join(ud, 'office-drafts')).filter((n) => /^[0-9a-f]{40}\./.test(n) && n !== basename(freshDraft)), [], '정상 닫기 → 복구 사본 없음');
+    assert.deepEqual(readdirSync(join(ud, 'office-drafts')).filter((n) => /^[0-9a-f]{40}\./.test(n) && n !== basename(freshDraft) && n !== basename(freshOffer)), [], '정상 닫기 → 복구 사본 없음');
   });
 
   await t.test('마지막 탭 창을 닫은 뒤 끝내기(window-all-closed)는 막지 않고, 세션도 다시 확정하지 않는다', () => {

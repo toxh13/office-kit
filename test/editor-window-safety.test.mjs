@@ -10,7 +10,7 @@ import JSZip from 'jszip';
 import { makeFakeElectron } from './helpers/fake-electron.mjs';
 import { createTabWindow } from '../src/app/tab-window.mjs';
 import { createBlankDocument } from '../src/core/create.mjs';
-import { createEditorManager, draftPathFor } from '../src/app/editor-window.mjs';
+import { createEditorManager, draftFilesFor, draftOffersFor, draftPathFor } from '../src/app/editor-window.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const put = (p, data = 'x') => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, data); };
@@ -67,9 +67,9 @@ async function rig(t, extra = {}) {
   }
   let seq = 0;
   /** 옛 형식 문서를 바꿔 연 것처럼 → { src, temp, wc } */
-  async function openConverted(name, from = 'doc', to = 'docx') {
+  async function openConverted(name, from = 'doc', to = 'docx', { keepSrc = false } = {}) {
     const src = join(docs, `${name}.${from}`);
-    put(src, 'old');
+    if (!keepSrc) put(src, 'old');
     const temp = join(ud, 'converted', `시험-${++seq}`, `${name}.${to}`);
     mkdirSync(dirname(temp), { recursive: true });
     await createBlankDocument(temp);
@@ -186,7 +186,7 @@ test('복구하다 실패한 창을 닫아도 복구 사본을 지우지 않는�
   assert.ok(doc.draft);
   assert.equal((await fake.invoke(wc, 'editor:draft', 'read')).ok, true);
   assert.equal(await mgr.close(p), true); // 못 연 창은 '바뀜 없음'으로 답한다
-  assert.equal(existsSync(draft), true);
+  assert.equal(draftOffersFor(ud, p).length, 1);
   // 제대로 복구한 창에서 '저장 안 함'을 고르면 지운다
   ({ wc, doc } = await open(p));
   assert.ok(doc.draft, '다시 묻는다');
@@ -194,14 +194,14 @@ test('복구하다 실패한 창을 닫아도 복구 사본을 지우지 않는�
   fake.replies.set(wc.id, true);
   fake.dialogAnswers.push(1);
   assert.equal(await mgr.close(p), true);
-  assert.equal(existsSync(draft), false);
+  assert.deepEqual(draftFilesFor(ud, p), []);
   // 복구한 내용을 저장해도 지운다
   put(draft, bytes);
   past(p);
   ({ wc } = await open(p));
   await fake.invoke(wc, 'editor:draft', 'read');
   assert.equal((await fake.invoke(wc, 'editor:save', bytes, { reason: 'user' })).ok, true);
-  assert.equal(existsSync(draft), false);
+  assert.deepEqual(draftFilesFor(ud, p), []);
 });
 
 test('한글: 다른 이름으로 저장하면 옛 문서의 복구 사본을 지운다', async (t) => {
@@ -344,4 +344,122 @@ test('Windows를 끝낼 때: 바뀐 편집 탭마다 복구 사본을 남기게 
   assert.equal(existsSync(draftPathFor(ud, a)), true);
   assert.equal(existsSync(draftPathFor(ud, c)), true);
   assert.equal(existsSync(draftPathFor(ud, b)), false);
+});
+
+// ── 답하지 않은 복구 사본 ────────────────────────────────
+
+/** 이전에 비정상으로 끝난 창이 남긴 자동 저장 사본: 문서보다 새롭다 */
+async function crashed(ud, p, name = 'old.txt') {
+  if (!existsSync(p)) await createBlankDocument(p);
+  put(draftPathFor(ud, p), await withPart(readFileSync(p), name, '저장 안 한 내용'));
+  past(p);
+}
+const zipHas = async (bytes, name) => !!(await JSZip.loadAsync(bytes)).file(name);
+const auto = (fake, wc, bytes) => fake.invoke(wc, 'editor:save', bytes, { reason: 'auto' });
+
+test("'복구 / 버리기'에 답하지 않고 입력해도 자동 저장이 그 사본을 덮어쓰지 않는다", async (t) => {
+  const { ud, docs, fake, mgr, open } = await rig(t);
+  for (const name of ['메모.docx', '공문.hwpx']) {
+    const p = join(docs, name);
+    await crashed(ud, p);
+    let { wc, doc } = await open(p);
+    assert.ok(doc.draft, name);
+    const today = await withPart(readFileSync(p), 'today.txt', '1');
+    let r = await auto(fake, wc, today);
+    assert.equal(r.value?.draft, true, r.error);
+    r = await fake.invoke(wc, 'editor:draft', 'read');
+    assert.equal(r.ok, true, r.error);
+    assert.equal(await zipHas(r.value.bytes, 'old.txt'), true, '띠가 권한 그 내용');
+    // 그 사이 친 내용도 잃지 않는다: 다음 사본으로 권한다
+    assert.ok(r.value.next, '오늘 친 내용');
+    r = await fake.invoke(wc, 'editor:draft', 'read');
+    assert.equal(await zipHas(r.value.bytes, 'today.txt'), true);
+    // 또 비정상으로 끝나도 둘 다 남는다
+    await mgr.closeAll({ force: true });
+    ({ wc, doc } = await open(p));
+    const seen = [];
+    for (let d = doc.draft; d;) {
+      r = await fake.invoke(wc, 'editor:draft', 'read');
+      seen.push(await zipHas(r.value.bytes, 'old.txt') ? 'old' : 'today');
+      d = (await fake.invoke(wc, 'editor:draft', 'keep')).value.next;
+      assert.ok(d, '되돌리면 다시 권한다');
+      const next = (await fake.invoke(wc, 'editor:draft', 'discard')).value.next;
+      d = next ?? null;
+    }
+    assert.deepEqual(seen.sort(), ['old', 'today']);
+    await mgr.close(p);
+    assert.deepEqual(draftOffersFor(ud, p), []);
+  }
+});
+
+test("'복구 / 버리기'에 답하지 않고 저장해도 다음에 다시 권한다", async (t) => {
+  const { ud, docs, fake, mgr, open } = await rig(t);
+  for (const name of ['메모.docx', '공문.hwpx']) {
+    const p = join(docs, name);
+    await crashed(ud, p);
+    let { wc, doc } = await open(p);
+    const mtimeMs = doc.draft.mtimeMs;
+    fake.noUserAct = false;
+    const r = await fake.invoke(wc, 'editor:save', await withPart(readFileSync(p), 'today.txt', '1'), { reason: 'user' });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(await mgr.close(p), true);
+    ({ wc, doc } = await open(p));
+    assert.ok(doc.draft, '문서가 더 새로워도 답할 때까지 권한다');
+    assert.equal(Math.round(doc.draft.mtimeMs), Math.round(mtimeMs));
+    assert.deepEqual((await fake.invoke(wc, 'editor:draft', 'discard')).value, { discarded: true });
+    await mgr.close(p);
+    assert.equal((await open(p)).doc.draft, null, '버리면 끝');
+  }
+});
+
+test('답하지 않은 사본은 이름을 바꿔 저장해도 남고, 바꿔 연 문서면 새 파일을 따라간다', async (t) => {
+  const { ud, docs, fake, mgr, open, openConverted } = await rig(t);
+  const p = join(docs, '메모.docx');
+  await crashed(ud, p);
+  const { wc } = await open(p);
+  const copy = join(docs, '메모 사본.docx');
+  fake.saveDialogAnswers.push({ canceled: false, filePath: copy });
+  const mine = await withPart(readFileSync(p), 'today.txt', '1');
+  assert.equal((await fake.invoke(wc, 'editor:save-as', mine, 'docx')).ok, true);
+  assert.equal(draftOffersFor(ud, p).length, 1, '옛 파일 몫');
+  const r = await fake.invoke(wc, 'editor:draft', 'read');
+  assert.equal(await zipHas(r.value.bytes, 'old.txt'), true, '띠는 그대로 쓸 수 있다');
+  await fake.invoke(wc, 'editor:draft', 'keep');
+  await mgr.close(copy);
+  assert.equal(draftOffersFor(ud, p).length, 1);
+
+  const src = join(docs, '표.xls');
+  const blank = join(docs, '빈.xlsx');
+  await createBlankDocument(blank);
+  put(src, 'old'); past(src);
+  put(draftPathFor(ud, src, 'xlsx'), await withPart(readFileSync(blank), 'old.txt', '1'));
+  const c = await openConverted('표', 'xls', 'xlsx', { keepSrc: true });
+  assert.ok(c.doc.draft);
+  const target = join(docs, '표.xlsx');
+  fake.saveDialogAnswers.push({ canceled: false, filePath: target });
+  assert.equal((await fake.invoke(c.wc, 'editor:save', new Uint8Array(readFileSync(c.temp)), { reason: 'user' })).ok, true);
+  await mgr.close(target);
+  assert.ok((await open(target)).doc.draft, '새 파일에서 이어서 권한다');
+});
+
+test('복구한 뒤 자동 저장·저장하면 그 사본은 지우고, 답하지 않은 다른 사본은 남긴다', async (t) => {
+  const { ud, docs, fake, mgr, open } = await rig(t);
+  const p = join(docs, '메모.docx');
+  await crashed(ud, p, 'a.txt');
+  await open(p);
+  await mgr.closeAll({ force: true });
+  await new Promise((r) => setTimeout(r, 20));
+  await crashed(ud, p, 'b.txt');
+  const { wc } = await open(p);
+  assert.equal(draftOffersFor(ud, p).length, 2);
+  const r = await fake.invoke(wc, 'editor:draft', 'read');
+  assert.equal(await zipHas(r.value.bytes, 'b.txt'), true, '새 것부터');
+  assert.equal((await auto(fake, wc, r.value.bytes)).ok, true);
+  assert.equal(draftOffersFor(ud, p).length, 1);
+  assert.equal(existsSync(draftPathFor(ud, p)), true);
+  assert.equal((await fake.invoke(wc, 'editor:save', r.value.bytes, { reason: 'user' })).ok, true);
+  assert.equal(existsSync(draftPathFor(ud, p)), false);
+  const left = draftOffersFor(ud, p);
+  assert.equal(left.length, 1);
+  assert.equal(await hasPart(left[0].file, 'a.txt'), true);
 });

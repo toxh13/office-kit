@@ -710,7 +710,7 @@ test('office-preload.cjs: window.officeKitOffice만, editor:* 채널로', async 
   assert.deepEqual(Object.keys(exposed), ['officeKitOffice']);
   const api = exposed.officeKitOffice;
   assert.deepEqual(Object.keys(api).sort(), [
-    'close', 'discardDraft', 'download', 'getDocument', 'i18n', 'log', 'onCommand', 'onExternalChange', 'onRequestClose',
+    'close', 'discardDraft', 'download', 'getDocument', 'i18n', 'keepDraft', 'log', 'onCommand', 'onExternalChange', 'onRequestClose',
     'panel', 'print', 'readDraft', 'reportDirty', 'save', 'saveAs', 'saveStart', 'state',
   ]);
   assert.deepEqual(api.i18n, { lang: 'en', dict: { 저장: 'Save' } }, '화면 번역 사전은 editor:i18n으로 처음에 받는다');
@@ -730,9 +730,10 @@ test('office-preload.cjs: window.officeKitOffice만, editor:* 채널로', async 
   await api.state('get', 'k');
   await api.state('set', 'k', { a: 1 });
   await api.state('drop', 'k', 1);
+  await api.keepDraft();
   assert.deepEqual(invoked.map((c) => c[0]), [
     'editor:get-document', 'editor:draft', 'editor:draft', 'editor:save', 'editor:save', 'editor:save', 'editor:save-as',
-    'editor:download', 'editor:print', 'editor:state', 'editor:state', 'editor:state',
+    'editor:download', 'editor:print', 'editor:state', 'editor:state', 'editor:state', 'editor:draft',
   ]);
   assert.deepEqual(invoked[1], ['editor:draft', 'read']);
   assert.deepEqual(invoked[2], ['editor:draft', 'discard']);
@@ -744,6 +745,7 @@ test('office-preload.cjs: window.officeKitOffice만, editor:* 채널로', async 
   assert.deepEqual(invoked[9], ['editor:state', 'get', 'k']);
   assert.deepEqual(invoked[10], ['editor:state', 'set', 'k', { a: 1 }]);
   assert.deepEqual(invoked[11], ['editor:state', 'get', 'k'], '모르는 op는 get');
+  assert.deepEqual(invoked[12], ['editor:draft', 'keep']);
 
   api.reportDirty(1);
   api.reportDirty(true);

@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync,
-  rmSync, statSync, watch, writeSync,
+  rmSync, statSync, utimesSync, watch, writeSync,
 } from 'node:fs';
 import { isIP } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
@@ -221,6 +221,33 @@ export function officeOpenProblem(path, { maxBytes = MAX_BYTES } = {}) {
  */
 export function draftPathFor(userData, docPath, ext = extOf(docPath)) {
   return join(userData, OFFICE_DRAFTS_DIR, `${createHash('sha1').update(keyOf(docPath)).digest('hex')}.${ext}`);
+}
+
+/**
+ * 그 문서의 '복구 / 버리기'에 아직 답하지 않은 사본들: <sha1>.<사본 시각 ms>[-n].<확장자> → [{ file, size, mtimeMs }] (새 것부터).
+ * 파일이 있으면 답하지 않은 것이다 (문서와 시각을 견주지 않는다). 자동 저장은 <sha1>.<확장자>에만 쓰므로 여기를 덮어쓰지 않는다
+ */
+export function draftOffersFor(userData, docPath, ext = extOf(docPath)) {
+  const dir = join(userData, OFFICE_DRAFTS_DIR);
+  const sha = basename(draftPathFor(userData, docPath, ext)).split('.')[0];
+  let names;
+  try { names = readdirSync(dir); } catch { return []; }
+  const out = [];
+  for (const name of names) {
+    const m = /^([0-9a-f]{40})\.\d+(?:-\d+)?\.([a-z]+)$/i.exec(name);
+    if (!m || m[1].toLowerCase() !== sha || m[2].toLowerCase() !== ext) continue;
+    try {
+      const st = statSync(join(dir, name));
+      if (st.isFile() && st.size > 0) out.push({ file: join(dir, name), size: st.size, mtimeMs: st.mtimeMs });
+    } catch {}
+  }
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.file < b.file ? 1 : -1));
+}
+
+/** 그 문서의 복구 사본 전부 (자동 저장 사본 + 답하지 않은 사본) */
+export function draftFilesFor(userData, docPath, ext = extOf(docPath)) {
+  const live = draftPathFor(userData, docPath, ext);
+  return [...(existsSync(live) ? [live] : []), ...draftOffersFor(userData, docPath, ext).map((d) => d.file)];
 }
 
 /**
@@ -641,9 +668,7 @@ export function createEditorManager({
     };
     if (entry.kind !== 'office') {
       const ok = available('hwp');
-      const hwpDraft = draftOffer(entry, st);
-      entry.draftPending = !!hwpDraft;
-      entry.draftRead = false;
+      const hwpDraft = loadOffers(entry, st);
       const studioUrl = `${server.studioUrl}${server.studioUrl.includes('?') ? '&' : '?'}lang=${lang() === 'ko' ? 'ko' : 'en'}`;
       // 변경 추적이 든 HWPX: 편집기 엔진은 그 표시를 버린다(지운 글이 되살아남) → 읽기 전용으로 열고 저장을 막는다
       entry.tracked = isTrackedHwpx(buf);
@@ -651,10 +676,7 @@ export function createEditorManager({
       return { ...base, available: ok.available, reason: ok.reason, studioUrl, draft: hwpDraft, pdfAvailable: typeof toPdf === 'function' };
     }
     const ok = available('office');
-    const draft = draftOffer(entry, st);
-    // 복구 / 버리기를 고르기 전에 창을 닫아도 사본을 지우지 않는다 (다음에 다시 묻는다)
-    entry.draftPending = !!draft;
-    entry.draftRead = false;
+    const draft = loadOffers(entry, st);
     return {
       ...base, available: ok.available, reason: ok.reason,
       appUrl: server.officeUrl, locale: lang() === 'ko' ? 'ko-KR' : 'en-US', mime: OOXML_MIME[ext] ?? '', title: labelOf('office', ext),
@@ -666,17 +688,30 @@ export function createEditorManager({
     };
   });
 
-  // 자동 저장 복구 사본 (op: 'read' → { bytes, size, mtimeMs } | 'discard' → { discarded: true })
+  // 띠가 권한 복구 사본. 답하지 않은 사본이 더 있으면 next에 다음 것 { size, mtimeMs }
+  //   'read' → { bytes, size, mtimeMs, next? } | 'discard' → { discarded: true, next? } | 'keep'(복구하지 못함 → 다시 권한다) → { next? }
   handle('editor:draft', async (entry, op) => {
-    if (op === 'discard') { entry.draftPending = false; entry.draftRead = false; removeDraft(entry); return { discarded: true }; }
+    if (op === 'discard') {
+      if (entry.offer) removeDraftFile(entry.offer.file);
+      else { removeDraftFile(entry.restored); entry.restored = null; }
+      return { discarded: true, ...nextOffer(entry) };
+    }
+    if (op === 'keep') { entry.restored = null; return nextOffer(entry); }
     if (op !== 'read') throw fail('알 수 없는 요청입니다', 'BAD_OP');
+    // 끝나 가는 저장이 방금 복구한 사본까지 '저장됐다'고 지우지 않게
+    if (entry.saving) throw fail('저장하는 중입니다. 잠시 뒤 다시 시도하세요.', 'BUSY');
+    if (entry.drafting) throw fail('자동 저장하는 중입니다.', 'BUSY');
     const d = readDraft(entry);
     if (!d) throw fail('복구할 자동 저장 사본이 없습니다', 'NO_DRAFT');
     // 복구함 → 편집 창이 저장 안 한 내용으로 들고 있다 (닫을 때 저장 여부를 묻는다).
-    // 아직 제대로 열렸는지 모르므로 저장하거나 '저장 안 함'을 고를 때까지 사본은 남긴다
-    entry.draftPending = false;
-    entry.draftRead = true;
-    return d;
+    // 아직 제대로 열렸는지 모르므로 저장하거나 '저장 안 함'을 고를 때까지 사본은 남긴다.
+    // 이 창에서 치던 내용의 사본은 이제 화면에 없다 → 그것도 답할 때까지 남긴다
+    const { file } = entry.offer;
+    const live = draftFileOf(entry);
+    if (entry.drafted && file !== live && statOf(live)) setAside(live);
+    entry.drafted = false;
+    entry.restored = file;
+    return { ...d, ...nextOffer(entry) };
   });
 
   // Office 편집기 틀(제3자 코드)이 사용자 조작 없이 원본을 덮어쓰거나 저장 창·PDF 앱을 띄우지 못하게:
@@ -741,8 +776,8 @@ export function createEditorManager({
     const res = await saveTo(entry, target, bytes, ext);
     entry.convertedFrom = null; // 제목을 새 파일 이름으로 (rekey가 제목을 고친다)
     rekey(entry, target);
-    if (!entry.draftPending) removeDraftFile(oldDraft);
-    entry.draftRead = false;
+    dropOwnDrafts(entry, oldDraft);
+    moveOffers(entry, target); // 다음에는 원본이 아니라 새 파일을 연다 → 답하지 않은 사본도 따라간다
     dropConvertedTemp(entry, temp);
     return res;
   }
@@ -771,10 +806,8 @@ export function createEditorManager({
     const res = await saveTo(entry, target, bytes, ext);
     if (keyOf(target) !== entry.key) {
       rekey(entry, target);
-      // 편집 내용은 새 파일에 저장됐다. 단 '복구 / 버리기'에 답하지 않은 사본은 옛 파일 몫으로 남긴다
-      if (!entry.draftPending) removeDraftFile(oldDraft);
-      entry.draftPending = false;
-      entry.draftRead = false;
+      // 편집 내용은 새 파일에 저장됐다. '복구 / 버리기'에 답하지 않은 사본은 옛 파일 몫으로 남는다
+      dropOwnDrafts(entry, oldDraft);
     }
     return res;
   });
@@ -1014,14 +1047,16 @@ export function createEditorManager({
       // 덮어쓰기 전의 파일을 백업해 둔다 (실수로 저장해도 백업 폴더에서 되찾게)
       const backup = backupIfExists(target);
       const buf = Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+      // 다른 문서 위에 저장: 그 문서에 비정상 종료로 남은 사본이 있으면 이 창의 자동 저장이 덮어쓰지 않게 옮겨 둔다
+      if (userData && keyOf(target) !== entry.key) {
+        const left = draftPathFor(userData, target);
+        if (isNewerDraft(statOf(left), before)) setAside(left);
+      }
       try { await atomicWrite(target, buf); } catch (err) { throw saveError(err, name); }
       const st = statOf(target);
       if (keyOf(target) === entry.key) entry.known = { mtimeMs: st?.mtimeMs ?? 0, size: buf.length, hash: hashOf(buf), missing: false };
-      // 정상 저장 → 복구 사본은 필요 없다 (복구 / 버리기를 아직 고르지 않았으면 남긴다)
-      if (keyOf(target) === entry.key) {
-        if (!entry.draftPending) removeDraft(entry);
-        entry.draftRead = false;
-      }
+      // 정상 저장 → 이 창의 복구 사본은 필요 없다 (답하지 않은 사본은 답할 때까지 남긴다)
+      if (keyOf(target) === entry.key) dropOwnDrafts(entry);
       log(`저장: ${target} (${buf.length}바이트)`);
       try { onSaved?.(target); } catch (err) { log('onSaved 오류:', err); }
       const res = { name, ext: extOf(target), size: buf.length, mtimeMs: st?.mtimeMs ?? null, backup };
@@ -1064,10 +1099,18 @@ export function createEditorManager({
     try {
       const file = draftFileOf(entry);
       mkdirSync(dirname(file), { recursive: true });
+      // 답하지 않은 사본을 옮겨 두지 못했으면 다시 해 보고, 그래도 안 되면 덮어쓰지 않는다
+      if (entry.offer?.file === file && statOf(file)) {
+        entry.offer = { ...entry.offer, file: setAside(file) };
+        if (entry.offer.file === file) throw fail('이전 자동 저장 사본을 옮기지 못해 자동 저장하지 않았습니다.', 'BUSY');
+      }
       const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       try { await atomicWrite(file, buf); } catch (err) { throw saveError(err, basename(file)); }
       const st = statOf(file);
-      entry.draftRead = false; // 이 창의 지금 내용으로 바뀌었다 (복구가 잘 됐다는 뜻이기도 하다)
+      // 이 창의 지금 내용이 사본에 있다 → 복구했던 사본은 필요 없다 (복구가 잘 됐다는 뜻이기도 하다)
+      entry.drafted = true;
+      removeDraftFile(entry.restored);
+      entry.restored = null;
       log(`자동 저장 사본: ${basename(entry.path)} → ${file} (${buf.length}바이트)`);
       return { draft: true, size: buf.length, mtimeMs: st?.mtimeMs ?? null };
     } finally {
@@ -1084,26 +1127,96 @@ export function createEditorManager({
     return draftPathFor(userData, entry.convertedFrom ?? entry.path, extOf(entry.path));
   }
 
-  function removeDraft(entry) { removeDraftFile(draftFileOf(entry)); }
+  /** 이 창이 쓴 자동 저장 사본과 복구한 사본 지우기 (답하지 않은 사본은 그대로) */
+  function dropOwnDrafts(entry, live = draftFileOf(entry)) {
+    if (!entry.draftLoaded) return; // 문서를 받기 전: 무엇이 남아 있는지 아직 모른다
+    if (entry.offer?.file !== live) removeDraftFile(live);
+    removeDraftFile(entry.restored);
+    entry.restored = null;
+    entry.drafted = false;
+  }
   function removeDraftFile(file) {
     if (!file) return;
     try { rmSync(file, { force: true }); } catch (err) { log('복구 사본을 지우지 못했습니다:', err?.message ?? err); }
   }
 
-  /** 복구 사본이 파일보다 새로우면 → { size, mtimeMs } (host가 '복구 / 버리기' 띠를 띄운다) */
-  function draftOffer(entry, st) {
+  const isNewerDraft = (d, doc) => !!d && !!doc && d.size > 0 && d.size <= maxBytes && d.mtimeMs > doc.mtimeMs;
+
+  /**
+   * 편집 창이 문서를 받을 때: 이전 창이 남긴 자동 저장 사본이 문서보다 새로우면 답할 때까지 따로 둔다 (자동 저장이 덮어쓰지 않는 이름)
+   * → 권할 사본 { size, mtimeMs } | null (host가 '복구 / 버리기' 띠를 띄운다)
+   */
+  function loadOffers(entry, st) {
+    entry.draftLoaded = true;
+    entry.offer = null;
+    entry.restored = null;
+    entry.drafted = false;
     if (!userData) return null;
-    const d = statOf(draftFileOf(entry));
     // 바꿔 연 문서의 임시 사본은 열 때마다 새로 만들어지므로 원본 옛 형식 파일과 비교한다
     const doc = (entry.convertedFrom && statOf(entry.convertedFrom)) || st;
-    if (!d || d.size === 0 || d.size > maxBytes || d.mtimeMs <= doc.mtimeMs) return null;
+    const live = draftFileOf(entry);
+    entry.offerDoc = entry.convertedFrom ?? entry.path;
+    const d = statOf(live);
+    const kept = isNewerDraft(d, doc) ? setAside(live) : null;
+    const next = nextOffer(entry).next ?? null;
+    if (kept !== live) return next;
+    entry.offer = { file: live, size: d.size, mtimeMs: d.mtimeMs }; // 옮기지 못함 → 그 자리의 것을 권하고 saveDraft가 덮어쓰지 않는다
     return { size: d.size, mtimeMs: d.mtimeMs };
   }
 
-  /** 복구 사본 읽기 → { bytes, size, mtimeMs } | null (형식이 맞지 않으면 null) */
+  /** 이 창에서 권할 다음 사본을 고른다 → { next: { size, mtimeMs } } | {} */
+  function nextOffer(entry) {
+    entry.offer = userData && entry.offerDoc
+      ? draftOffersFor(userData, entry.offerDoc, extOf(entry.path)).find((d) => d.file !== entry.restored && d.size <= maxBytes) ?? null
+      : null;
+    return entry.offer ? { next: { size: entry.offer.size, mtimeMs: entry.offer.mtimeMs } } : {};
+  }
+
+  /** 자동 저장 사본을 답하지 않은 사본 이름으로 옮긴다 (옮기지 못하면 복사) → 지금 자리 (둘 다 안 되면 원래 자리) */
+  function setAside(file) {
+    try {
+      const st = statSync(file);
+      const [, sha, ext] = /^([0-9a-f]{40})\.([a-z]+)$/i.exec(basename(file));
+      let hash = null;
+      let to;
+      for (let n = 0; !to || existsSync(to); n++) {
+        if (to && statOf(to)?.size === st.size) {
+          hash ??= hashOf(readFileSync(file));
+          if (hashOf(readFileSync(to)) === hash) { removeDraftFile(file); return to; } // 옮기다 만 같은 사본
+        }
+        to = join(dirname(file), `${sha}.${Math.round(st.mtimeMs)}${n ? `-${n}` : ''}.${ext}`);
+      }
+      try { renameSync(file, to); } catch {
+        copyFileSync(file, to);
+        utimesSync(to, st.atime, st.mtime);
+        removeDraftFile(file);
+      }
+      return to;
+    } catch (err) {
+      log('복구 사본을 옮기지 못했습니다:', err?.message ?? err);
+      return file;
+    }
+  }
+
+  /** 답하지 않은 사본을 다른 문서 몫으로 옮긴다 (옛 형식에서 바꿔 연 문서를 새 파일로 저장한 뒤) */
+  function moveOffers(entry, target) {
+    if (!userData || !entry.offerDoc) return;
+    const ext = extOf(entry.path);
+    const sha = basename(draftPathFor(userData, target, ext)).split('.')[0];
+    let moved = true;
+    for (const d of draftOffersFor(userData, entry.offerDoc, ext)) {
+      const to = join(dirname(d.file), `${sha}${basename(d.file).slice(sha.length)}`);
+      try { if (existsSync(to)) throw new Error(`EEXIST: ${to}`); renameSync(d.file, to); } catch (err) { moved = false; log('복구 사본을 옮기지 못했습니다:', err?.message ?? err); }
+    }
+    if (!moved) return; // 옛 문서 몫으로 남는다 (띠는 지금 것을 계속 가리킨다)
+    entry.offerDoc = target;
+    if (entry.offer) nextOffer(entry);
+  }
+
+  /** 권한 사본 읽기 → { bytes, size, mtimeMs } | null (형식이 맞지 않으면 null) */
   function readDraft(entry) {
-    if (!userData) return null;
-    const file = draftFileOf(entry);
+    const file = entry.offer?.file;
+    if (!file) return null;
     const d = statOf(file);
     if (!d || d.size === 0 || d.size > maxBytes) return null;
     try {
@@ -1306,7 +1419,7 @@ export function createEditorManager({
         if (response === 2) return false;
         if (response === 0) {
           if (!(await saveForClose(entry, dirty))) return false;
-        } else if (dirty) entry.draftRead = false; // 복구한 내용을 버리기로 했다
+        } else if (dirty) { removeDraftFile(entry.restored); entry.restored = null; } // 복구한 내용을 버리기로 했다
       }
       if (!alive(entry)) return true;
       const closed = new Promise((r) => entry.wc.once('destroyed', () => r(true)));
@@ -1473,7 +1586,7 @@ export function createEditorManager({
       log('편집 창 화면 종료:', d.reason);
       if (d.reason === 'clean-exit' || wc.isDestroyed()) return;
       entry.dirty = false;
-      entry.draftPending = true; // 다시 불러와 사본이 있는지 보기 전에 닫아도 지우지 않는다
+      entry.draftLoaded = false; // 다시 불러와 사본이 있는지 보기 전에 닫아도 지우지 않는다
       updateTitle(entry);
       try { onDirtyChange?.(entry.path, false); } catch {}
       dialog.showMessageBox(parentOf(entry), {
@@ -1491,9 +1604,10 @@ export function createEditorManager({
       byWc.delete(wc.id);
       if (entries.get(entry.key) === entry) entries.delete(entry.key);
       for (const [id, p] of pending) if (p.entry === entry) { clearTimeout(p.timer); pending.delete(id); p.resolve(null); }
-      // 정상 닫기 → 복구 사본을 지운다. 단 '복구 / 버리기'에 아직 답하지 않았으면 남긴다 (다음에 열 때 다시 묻는다).
-      // 복구한 내용을 저장하지도 버리지도 않았으면(복구하다 실패한 창 등) 그때도 남긴다
-      if (entry.cleanClose && !entry.draftPending && !entry.draftRead) removeDraft(entry);
+      // 정상 닫기 → 이 창의 자동 저장 사본을 지운다. '복구 / 버리기'에 답하지 않은 사본과,
+      // 복구했지만 저장하지도 버리지도 않은 사본(복구하다 실패한 창 등)은 남긴다 (다음에 열 때 다시 묻는다)
+      entry.restored = null;
+      if (entry.cleanClose) dropOwnDrafts(entry);
       // 옛 형식에서 바꿔 연 임시 사본은 저장하지 않고 닫으면 지운다 (원본은 그대로)
       if (entry.convertedFrom) dropConvertedTemp(entry, entry.path);
       try { host.detach(view); } catch {}
@@ -1576,8 +1690,10 @@ export function createEditorManager({
       const entry = {
         path: p, key: keyOf(p), kind, host: null, view: null, wc: null, dirty: false, known: null, saving: false, drafting: false,
         allowClose: false, cleanClose: false, closing: null, watcher: null, watchTimer: null,
-        // 복구 사본이 있는지는 get-document에서 안다 → 그 전에 닫으면 지우지 않게 처음엔 '아직 답 안 함'
-        draftPending: true, draftRead: false, saveAllowedUntil: 0, printing: false, lastPrintAt: 0, printAllowed: false,
+        // 복구 사본이 있는지는 get-document에서 안다 (draftLoaded) → 그 전에 닫으면 지우지 않는다.
+        // offer: 띠가 권하는 사본, offerDoc: 그 사본들의 문서 경로, restored: 복구했지만 아직 저장하지 않은 사본,
+        // drafted: 이 창이 자동 저장 사본을 썼다
+        draftLoaded: false, offer: null, offerDoc: null, restored: null, drafted: false, saveAllowedUntil: 0, printing: false, lastPrintAt: 0, printAllowed: false,
         convertedFrom: typeof convertedFrom === 'string' && convertedFrom ? resolve(convertedFrom) : null, convertedHash: null,
       };
       if (entry.convertedFrom) { try { entry.convertedHash = hashOf(readFileSync(p)); } catch {} }
@@ -1672,6 +1788,12 @@ export function createEditorManager({
       if (!userData || typeof path !== 'string') return null;
       const e = entries.get(keyOf(path));
       return e ? draftFileOf(e) : draftPathFor(userData, path);
+    },
+    /** 그 문서의 복구 사본 전부 (자동 저장 사본 + 답하지 않은 사본) */
+    draftFiles: (path) => {
+      if (!userData || typeof path !== 'string') return [];
+      const e = entries.get(keyOf(path));
+      return e ? draftFilesFor(userData, e.convertedFrom ?? e.path, extOf(e.path)) : draftFilesFor(userData, path);
     },
     /**
      * 모든 편집 탭 닫기 = closeMany(list()) → 다 닫혔으면 true (사용자가 '취소'하면 false)

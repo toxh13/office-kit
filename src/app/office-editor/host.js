@@ -703,6 +703,7 @@ function startPage() {
     banner: null, frame: null, helloTimer: 0, graceTimer: 0,
     suppressUntil: 0, // 앱이 보낸 저장 실패 알림을 이 시각까지 숨긴다 (host가 이미 띠로 알림)
     reloading: false,
+    offer: null, answering: false, // 답하지 않은 복구 사본 { size, mtimeMs }, 복구·버리기를 하는 중
   };
 
   const log = (message) => { try { api?.log(String(message)); } catch {} };
@@ -799,6 +800,8 @@ function startPage() {
     if (kind && state.banner !== kind) return;
     state.banner = null;
     $('banner').hidden = true;
+    // 답하지 않은 복구 사본은 다른 띠가 물러나면 다시 권한다 (저장해도 사라지지 않는다)
+    if (state.offer) offerDraft();
   }
   const closeAction = (kind) => ({ label: '닫기', onClick: () => hideBanner(kind) });
 
@@ -866,7 +869,7 @@ function startPage() {
           // 다른 이름으로 저장, 또는 옛 형식에서 바꿔 연 문서의 첫 저장(새 이름) → 이름을 바꿔 보인다
           if (result?.name && (as || result.name !== state.doc?.name)) { state.doc = { ...state.doc, name: result.name, ext: result.ext ?? state.doc.ext, convertedFrom: null }; setDocInfo(state.doc); }
           if (state.banner === 'converted') hideBanner('converted');
-          if (state.banner === 'save-error' || state.banner === 'missing' || state.banner === 'changed' || state.banner === 'draft') hideBanner();
+          if (state.banner === 'save-error' || state.banner === 'missing' || state.banner === 'changed') hideBanner();
           if (result?.warning) showBanner('save-warning', String(result.warning), [closeAction('save-warning')]);
           toast(as ? `다른 이름으로 저장했습니다: ${result?.name ?? ''}` : '저장했습니다');
         } else if (!canceled) {
@@ -928,6 +931,7 @@ function startPage() {
       state.doc = doc;
       state.autoPending = false;
       state.restoredDraft = false;
+      state.offer = doc.draft ?? null;
       setDocInfo(doc);
       hideBanner();
       try { await bridge.closeRequest({ waitMs: 50, idleMs: 200 }); } catch {}
@@ -974,8 +978,9 @@ function startPage() {
 
   // ── 복구용 사본 ──
 
-  function offerDraft(draft) {
-    const when = Number.isFinite(draft?.mtimeMs) ? new Date(draft.mtimeMs).toLocaleString(document.documentElement.lang || 'ko', { dateStyle: 'medium', timeStyle: 'short' }) : '';
+  /** state.offer를 권한다. 복구나 버리기를 고를 때까지 남는다 */
+  function offerDraft() {
+    const when = Number.isFinite(state.offer?.mtimeMs) ? new Date(state.offer.mtimeMs).toLocaleString(document.documentElement.lang || 'ko', { dateStyle: 'medium', timeStyle: 'short' }) : '';
     showBanner('draft', `자동 저장된 편집 내용이 있습니다${when ? ` (${when})` : ''}. 복구하면 그 내용으로 다시 열고, 저장해야 파일에 들어갑니다.`, [
       { label: '복구', primary: true, onClick: () => { void restoreDraft(); } },
       { label: '버리기', onClick: () => { void discardDraft(); } },
@@ -983,29 +988,41 @@ function startPage() {
   }
 
   async function restoreDraft() {
+    if (state.answering) return;
+    if (state.saving) { toast('저장하는 중에는 복구할 수 없습니다', 'info'); return; }
+    state.answering = true;
+    let read = false;
     try {
+      // 여기서 고친 내용도 사본으로 남긴다 → 복구한 뒤에 이어서 권한다
+      if (state.connected && state.appDirty && !(await bridge.requestSave({ auto: true })).ok) {
+        throw new Error('지금 고친 내용을 사본으로 남기지 못했습니다. 잠시 뒤 다시 하거나 먼저 저장하세요.');
+      }
       const d = unwrap(await api.readDraft());
+      read = true;
       if (!(d?.bytes instanceof Uint8Array) || !d.bytes.byteLength) throw new Error('복구용 사본이 비어 있습니다');
-      if (state.saving) { toast('저장하는 중에는 복구할 수 없습니다', 'info'); return; }
       state.doc = { ...state.doc, bytes: d.bytes, size: d.bytes.byteLength };
+      state.offer = d.next ?? null;
       hideBanner('draft');
       startApp();
       state.restoredDraft = true;
       refresh();
       toast('자동 저장된 내용으로 다시 열었습니다. 저장하면 파일에 들어갑니다', 'info');
     } catch (err) {
+      if (read) { try { state.offer = unwrap(await api.keepDraft()).next ?? null; } catch {} }
       showBanner('draft-error', `복구하지 못했습니다: ${err.message}`, [closeAction('draft-error')], 'error');
-    }
+    } finally { state.answering = false; }
   }
 
   async function discardDraft() {
+    if (state.answering) return;
+    state.answering = true;
     try {
-      unwrap(await api.discardDraft());
+      state.offer = unwrap(await api.discardDraft()).next ?? null;
       hideBanner('draft');
       toast('자동 저장된 내용을 버렸습니다', 'info');
     } catch (err) {
       showBanner('draft-error', `복구용 사본을 지우지 못했습니다: ${err.message}`, [closeAction('draft-error')], 'error');
-    }
+    } finally { state.answering = false; }
   }
 
   // ── 정보 · 라이선스 ──
@@ -1247,7 +1264,8 @@ function startPage() {
     setDocInfo(doc);
     if (!doc.available) { fail(doc.reason || '편집기 파일이 없습니다.'); return; }
     if (!(doc.bytes instanceof Uint8Array) || typeof doc.appUrl !== 'string') { fail('문서를 받지 못했습니다.'); return; }
-    if (doc.draft) offerDraft(doc.draft);
+    state.offer = doc.draft ?? null;
+    if (state.offer) offerDraft();
     // 옛 형식(doc·xls·ppt …)을 바꿔 연 문서: 저장하면 새 형식으로 따로 저장된다고 알린다
     else if (doc.convertedFrom) {
       showBanner('converted', `‘${doc.convertedFrom}’을(를) 고칠 수 있게 .${doc.ext} 형식으로 바꿔 열었어요. 저장하면 원본 옆에 새 .${doc.ext} 파일로 따로 저장되고, 원본은 그대로예요.`, [closeAction('converted')], 'info');

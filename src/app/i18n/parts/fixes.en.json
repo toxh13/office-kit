@@ -320,5 +320,7 @@
  "멈추면 지금 바꾸는 문서까지만 바꾸고 닫아요. 바꾼 문서는 남아요.": "If you stop, Office Kit finishes the current document and then closes. Documents already converted are kept.",
  "비워 둔 칸:": "Fields left empty:",
  "{0}장을 만들었어요": "{0} documents were created",
- "PDF {0}개는 만들지 못했어요": "{0} PDFs could not be created"
+ "PDF {0}개는 만들지 못했어요": "{0} PDFs could not be created",
+ "지금 고친 내용을 사본으로 남기지 못했습니다. 잠시 뒤 다시 하거나 먼저 저장하세요.": "Your current edits could not be kept as a copy. Try again in a moment, or save first.",
+ "이전 자동 저장 사본을 옮기지 못해 자동 저장하지 않았습니다.": "Autosave was skipped because the earlier autosaved copy could not be moved."
 }

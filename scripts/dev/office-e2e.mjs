@@ -881,7 +881,7 @@ export async function runOfficeE2E(opts = {}) {
   const note = (s) => { report.notes.push(s); log(`NOTE  ${s}`); };
   const core = await import(pathToFileURL(join(ROOT, 'src', 'core', 'index.mjs')).href);
   const create = await import(pathToFileURL(join(ROOT, 'src', 'core', 'create.mjs')).href);
-  const { draftPathFor } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'editor-window.mjs')).href);
+  const { draftFilesFor, draftPathFor } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'editor-window.mjs')).href);
 
   if (!existsSync(join(ROOT, 'vendor', 'office-editor', 'VERSION.json'))) throw new Error('vendor/office-editor 묶음이 없습니다 (npm run office-editor:build)');
 
@@ -1021,7 +1021,7 @@ export async function runOfficeE2E(opts = {}) {
         const s = await e.ctrlS(spec.path, original2);
         d.save = { ms: s.ms, ok: s.ok, state: s.state };
         check(g, 'Ctrl+S → 파일 저장·저장됨', s.ok, { ms: s.ms, state: s.state });
-        check(g, '정상 저장 뒤 복구 사본 없음', !existsSync(draft), draft);
+        check(g, '정상 저장 뒤 복구 사본 없음', !draftFilesFor(ud, spec.path).length, draft);
         d.shots.saved = await e.shot(`${g}-3-saved`);
         const titles2 = app.ps('titles')?.titles ?? [];
         check(g, '저장 뒤 창 제목에 * 없음', titles2.includes(`${basename(spec.path)} - ${LABEL[spec.ext]} (Office Kit)`), titles2);
@@ -1124,7 +1124,7 @@ export async function runOfficeE2E(opts = {}) {
     }
 
     // 3) 흐름 (자동 저장·바깥 변경·멈춤 뒤 복구·원래대로·닫기 확인)
-    if (opts.flows !== false) await runFlows({ app, report, check, ud, core, create, draftPathFor, openEditor });
+    if (opts.flows !== false) await runFlows({ app, report, check, ud, core, create, draftFilesFor, draftPathFor, openEditor });
 
     // AI는 어디서도 시작되지 않았어야 한다 (가짜 AI 모듈의 로그)
     check('app', 'AI가 시작된 적 없음', !app.stdout.includes('[e2e-ai] startChat'));
@@ -1170,7 +1170,7 @@ export async function runOfficeE2E(opts = {}) {
  * 편집 창 흐름: 바깥 변경(깨끗할 때·고쳤을 때) → 자동 저장 → 멈춤 뒤 복구 → 원래대로 → 닫기 확인.
  * host·main 쪽 흐름이라 종류마다 같다 → 문서(docx) 하나로 (편집기 안 글 찾기도 docx API)
  */
-async function runFlows({ app, report, check, ud, core, create, draftPathFor, openEditor }) {
+async function runFlows({ app, report, check, ud, core, create, draftFilesFor, draftPathFor, openEditor }) {
   const ext = 'docx';
   const g = `flow-${ext}`;
   const f = report.flows;
@@ -1275,7 +1275,7 @@ async function runFlows({ app, report, check, ud, core, create, draftPathFor, op
       check(g, "'복구' → 사본 내용으로 다시 열림, 저장 안 됨", st4.restoredDraft && st4.dirty && await has('멈춤 전 편집'), st4);
       const s = await e.ctrlS(path, sha(path));
       const rd = await core.readDocument(path);
-      check(g, '복구한 내용을 Ctrl+S → 파일에 들어가고 사본 지워짐', s.ok && flat(rd.text).includes(flat('멈춤 전 편집')) && !existsSync(draft), { save: s.ok, draft: existsSync(draft) });
+      check(g, '복구한 내용을 Ctrl+S → 파일에 들어가고 사본 지워짐', s.ok && flat(rd.text).includes(flat('멈춤 전 편집')) && !draftFilesFor(ud, path).length, { save: s.ok, draft: draftFilesFor(ud, path) });
     } catch (err) {
       check(g, '멈춤 뒤 복구 흐름', false, String(err?.message ?? err));
     }
@@ -1323,7 +1323,7 @@ async function runFlows({ app, report, check, ud, core, create, draftPathFor, op
     const closed2 = await e.waitClosed(60_000);
     const rd2 = await core.readDocument(path);
     check(g, "'저장' → 저장하고 닫힘", c2?.clicked === '저장' && closed2 && sha(path) !== before && flat(rd2.text).includes(flat('닫기 전에 저장')), { clicked: c2?.clicked, closed: closed2 });
-    check(g, '정상 닫기 뒤 복구 사본 없음', !existsSync(draft));
+    check(g, '정상 닫기 뒤 복구 사본 없음', !draftFilesFor(ud, path).length);
 
     // 저장 안 함 → 닫히고 파일 그대로
     const o2 = await openEditor({ method: 'create', ext, path });

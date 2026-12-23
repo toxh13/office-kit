@@ -75,6 +75,7 @@ contextBridge.exposeInMainWorld('officeKitEditor', {
   /** 자동 저장 복구 사본 읽기 → { bytes, size, mtimeMs } · 버리기 */
   readDraft: () => rpc.draft('read'),
   discardDraft: () => rpc.draft('discard'),
+  keepDraft: () => rpc.draft('keep'),
   /** 지금 내용(hwp 바이트)을 PDF로: op 'print'(기본 PDF 앱으로 인쇄) | 'save'(PDF로 저장) */
   pdf: (bytes, op) => rpc.hwpPdf(toBytes(bytes), op === 'save' ? 'save' : 'print'),
   /** 다른 이름으로 저장 (ext: 'hwp' | 'hwpx', bytes는 그 형식) → { canceled } | { name, ext, size, mtimeMs } */
