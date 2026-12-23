@@ -311,12 +311,13 @@ function freePath(folder, stem, ext, taken, last) {
  * 만들기 전 계획 → { template, roster(명단 경로), outDir, fields, unreachable: ['이름 (자리)'], hidden, pairs: [[칸, 열 | '' (비워 두기) | null (짝 없음)]], unmatched, items: [{ line, out, values: {칸: 값}, empty: [값이 빈 칸] }] }
  * roster: readRoster() 결과. map: { 칸: 열 이름 | '' (비워 두기) }, 없는 칸은 이름으로 짝짓는다.
  * name: 파일 이름 틀 ({{열 이름}}, {{번호}})
+ * form: 읽어 둔 { fields, unreachable } (양식을 다시 읽지 않는다), first: 앞의 몇 줄만 계획 — 둘 다 화면에 첫 장 이름을 보일 때
  */
-export async function planMerge({ template, roster, map = {}, name, outDir, exists = existsSync } = {}) {
+export async function planMerge({ template, roster, map = {}, name, outDir, exists = existsSync, form = null, first = Infinity } = {}) {
   if (!outDir) throw fail('NO_FOLDER', '저장할 폴더를 골라 주세요');
   template = resolve(template);
   outDir = resolve(outDir);
-  const { fields, unreachable } = await inspectTemplate(template);
+  const { fields, unreachable } = form ?? await inspectTemplate(template);
   if (!fields.length && unreachable.length) {
     // 번역 사전은 목록을 옮기지 못하므로 하나만 적고 수를 알린다 (전체는 error.unreachable)
     const [one] = unreachable;
@@ -350,7 +351,7 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
   const width = String(rows.length).length;
   const used = new Set();
   const last = new Map();
-  const items = rows.map((row, i) => {
+  const items = rows.slice(0, first).map((row, i) => {
     const at = (column) => (column ? row.values[columns.indexOf(column)] ?? '' : '');
     const number = String(i + 1).padStart(width, '0');
     const raw = pattern.replace(tokens, (_, token) => (token === '번호' ? number : at(findColumn(token, columns))));

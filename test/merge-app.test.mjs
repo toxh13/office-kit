@@ -2,7 +2,7 @@
 // 프로그램(COM)·인터넷·진짜 AI는 쓰지 않는다. PDF는 한글 내장 변환만
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -89,6 +89,16 @@ test('info: 열린 문서에 채울 칸이 있으면 그 문서가 양식, 아�
   const r = await ok('merge:info', { open: true });
   assert.equal(r.form.path, form);
   assert.deepEqual(r.form.fields, ['성명', '학번']);
+  // 손으로 고르지 않은 양식은 열 때마다 지금 보던 문서로
+  const other = join(docs, '확인서.hwpx');
+  await createDocument(other, '{{이름}}');
+  await ok('doc:open', other);
+  assert.equal((await ok('merge:info', {})).form.path, form, '창이 열려 있는 동안은 그대로');
+  assert.equal((await ok('merge:info', { open: true })).form.path, other);
+  await ok('doc:open', form);
+  assert.equal((await ok('merge:info', { open: true })).form.path, form);
+  answer(other); await ok('merge:pickForm');
+  assert.equal((await ok('merge:info', { open: true })).form.path, other, '손으로 고른 것은 그대로');
 });
 
 test('미리보기: 저장 폴더를 고르기 전에도 되고 양식 폴더에 아무것도 만들지 않는다. 만들기는 폴더를 묻는다', async () => {
@@ -271,6 +281,60 @@ test('만들기: 한 번에 하나만, 멈추면 만든 것까지만 남는다',
   assert.equal(readdirSync(out).length, s.ok);
 });
 
+test('info: 첫 장 이름은 읽어 둔 칸과 첫 줄로 짓고(양식을 다시 읽지 않는다), 이미 있는 파일을 피한 진짜 이름이다', async () => {
+  const f = join(dir(), '양식.hwpx');
+  await createDocument(f, '{{성명}} {{학번}}');
+  const at = new Date(1_700_000_000_000);
+  utimesSync(f, at, at);
+  const out = await pick({ f });
+  assert.equal((await ok('merge:info', { name: '{{성명}}' })).example, '홍길동.hwpx');
+  // 크기와 고친 때가 그대로인 깨진 파일: 다시 읽으면 오류가 난다
+  writeFileSync(f, Buffer.alloc(statSync(f).size));
+  utimesSync(f, at, at);
+  put(join(out, '홍길동.hwpx'));
+  const r = await ok('merge:info', { name: '{{성명}}' });
+  assert.equal(r.form.error, null);
+  assert.equal(r.example, '홍길동 (2).hwpx');
+  assert.match((await ok('merge:info', { name: '{{없는열}}' })).nameError, /없는열/);
+});
+
+test('만들기: 화면이 보여 준 뒤 명단이 바뀌었으면, 그 사이 조용히 다시 읽었어도 거절한다', async () => {
+  const l = csv('성명,학번\n가,1\n');
+  const out = await pick({ l });
+  const seen = await ok('merge:info', {});
+  const stamps = { form: seen.form.stamp, list: seen.list.stamp };
+  writeFileSync(l, '성명,학번\n가,1\n나,2\n');
+  await ok('merge:info', {}); // 창으로 돌아올 때의 읽기. 답이 화면에 닿기 전에 만들기를 눌렀다
+  for (const ch of ['merge:start', 'merge:preview']) {
+    const r = await call(ch, { map: {}, stamps });
+    assert.deepEqual([r.ok, r.code], [false, 'LIST_CHANGED'], ch);
+  }
+  assert.deepEqual(readdirSync(out), []);
+  const now = await ok('merge:info', {});
+  assert.equal((await ok('merge:start', { map: {}, stamps: { form: now.form.stamp, list: now.list.stamp } })).summary.ok, 2);
+});
+
+test('만들기: 비워 두기로 한 칸은 결과에 한 번 적는다', async () => {
+  await pick();
+  const r = await ok('merge:start', { map: { 학번: '' } });
+  assert.deepEqual(r.blank, ['학번']);
+  assert.deepEqual(r.results.map((x) => x.empty), [[], [], []], '줄마다는 적지 않는다');
+  const t = shown({ attrs: {}, children: V.sharedNotes(r, ui) }, (s) => s);
+  assert.deepEqual(t.filter((s) => s.trim()), ['비워 둔 칸:', '학번']);
+});
+
+test('만들기: PDF를 못 만든 장이 있으면 모두 만들었다고 하지 않는다', async () => {
+  const f = join(dir(), '양식.docx');
+  await createDocument(f, '{{성명}} {{학번}}');
+  writeFileSync(`${f}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n'); // 인터넷에서 받은 문서는 Word를 띄우지 않고 거절한다
+  await pick({ f });
+  const r = await ok('merge:start', { map: {}, pdf: true });
+  assert.deepEqual([r.summary.ok, r.pdfFail], [3, 3]);
+  assert.deepEqual(V.doneTexts(r), ['3장을 만들었어요', 'PDF 3개는 만들지 못했어요']);
+  assert.deepEqual(V.doneTexts({ summary: { total: 3, ok: 3, fail: 0, cancelled: 0 }, pdfFail: 0 }), ['3장을 모두 만들었어요']);
+  assert.deepEqual(V.doneTexts({ summary: { total: 3, ok: 2, fail: 1, cancelled: 0 }, pdfFail: 1 }), ['3장 가운데 2장을 만들었어요', 'PDF 1개는 만들지 못했어요']);
+});
+
 test('만들기: 확인한 뒤 명단·양식이 바뀌거나 없어지면 알리고 아무것도 만들지 않는다', async () => {
   const l = csv('성명,학번\n가,1\n');
   const f = join(dir(), '양식.hwpx');
@@ -331,9 +395,30 @@ function shown(node, t, skip = false) {
 }
 const dict = (lang) => globalThis.OfficeKitI18n.compile(JSON.parse(readFileSync(join(ROOT, 'src', 'app', 'i18n', `${lang}.json`), 'utf8')), lang).t;
 
-test('화면: 짝은 사람이 고른 것이 먼저, 없어진 열은 저절로 맞춘 것으로, 비워 두기는 남는다', () => {
+test('화면: 짝은 이 명단에서 사람이 고른 것이 먼저, 없어진 열은 저절로 맞춘 것으로', () => {
   const m = V.chosenMap({ fields: ['가', '나', '다', '라'], columns: ['A', 'B'], auto: { 가: 'A', 나: 'B', 다: null, 라: null }, picked: new Map([['가', 'B'], ['나', '없어진 열'], ['다', '']]) });
   assert.deepEqual([...m], [['가', 'B'], ['나', 'B'], ['다', ''], ['라', null]]);
+});
+
+test('화면: 고른 열은 그 양식·명단에서만. 다른 파일이면 모두, 다른 시트나 새로 생긴 열이면 맞는 열이 있는 칸만 버린다', () => {
+  const picked = new Map([['학번', ''], ['비고', '메모']]);
+  const info = (o = {}) => ({ form: { path: 'f' }, list: { path: 'l', sheet: '1반', columns: ['성명', '메모'], error: null, ...o }, map: { 성명: '성명', 학번: null, 비고: null, ...o.map } });
+  const seen = V.seenOf(null, info());
+  const kept = (next) => [...V.keepPicks(picked, seen, next)];
+  const right = { columns: ['성명', '학번', '메모'], map: { 학번: '학번' } };
+  assert.deepEqual(kept(info()), [...picked], '그대로 다시 읽음');
+  assert.deepEqual(kept(info({ ...right, path: '다른 명단' })), []);
+  assert.deepEqual(kept({ ...info(), form: { path: '다른 양식' } }), []);
+  assert.deepEqual(kept(info({ ...right, sheet: '2반' })), [['비고', '메모']], '다른 시트에 학번이 있다');
+  assert.deepEqual(kept(info(right)), [['비고', '메모']], '같은 시트에 학번이 새로 생겼다');
+  // 열이 있는데도 일부러 비워 둔 칸은 같은 시트를 다시 읽어도 그대로, 시트를 바꾸면 버린다
+  const own = V.seenOf(null, info(right));
+  assert.deepEqual([...V.keepPicks(picked, own, info({ ...right, columns: ['성명', '학번', '메모', '반'] }))], [...picked]);
+  assert.deepEqual([...V.keepPicks(picked, own, info({ ...right, sheet: '2반' }))], [['비고', '메모']]);
+  // 잠깐 못 읽은 동안(오류)에는 버리지 않고, 마지막으로 본 것과 견준다
+  const broken = { ...info({ columns: [], error: '열려 있어요' }), map: {} };
+  assert.deepEqual([...V.keepPicks(picked, own, broken)], [...picked]);
+  assert.equal(V.seenOf(own, broken), own);
 });
 
 test('화면: 결과는 실패 → 확인할 것 → 만듦 → 안 만듦, 같은 갈래는 명단 차례', () => {

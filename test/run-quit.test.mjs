@@ -59,7 +59,7 @@ after(async () => {
 
 const ROWS = 12;
 /** 새로 켠 앱: 다른 한글 문서가 편집 탭에 있고, 양식·명단·저장 폴더를 고른 상태 */
-async function boot() {
+async function boot({ windows = 1 } = {}) {
   if (boots++) shutdown();
   fake.app.removeAllListeners();
   fake.ipcMain.handlers.clear(); fake.ipcMain.listeners.clear();
@@ -78,23 +78,25 @@ async function boot() {
   await core.createDocument(form, '# 신청서\n\n성명: {{성명}}');
   const list = join(docs, '명단.csv');
   writeFileSync(list, `성명\n${Array.from({ length: ROWS }, (_, i) => `이름${i}`).join('\n')}\n`, 'utf8');
-  const session = { v: 1, at: 2000, explorer: false, finalized: true, windows: [{ bounds: { x: 100, y: 80, width: 1300, height: 850 }, maximized: false, active: 1, tabs: [{ type: 'editor', path: doc }] }] };
+  const session = { v: 1, at: 2000, explorer: false, finalized: true, windows: Array.from({ length: windows }, (_, i) => ({ bounds: { x: 100, y: 80, width: 1300, height: 850 }, maximized: false, active: i ? 0 : 1, tabs: i ? [] : [{ type: 'editor', path: doc }] })) };
   put(join(ud, 'settings.json'), JSON.stringify({ lastTabSession: session, tabSession: session }));
   await import(`${pathToFileURL(join(ROOT, 'src', 'app', 'main.mjs')).href}?quit=${boots}`);
   const viewWc = () => fake.windows[0]?.contentView.children.map((v) => v.webContents).find((wc) => wc?.mainFrame.url.endsWith('?view=home'));
   const editor = () => fake.views.find((v) => v.opts?.webPreferences?.partition && !v.webContents.isDestroyed())?.webContents;
   assert.ok(await until(() => viewWc() && editor()), '탭 창과 편집 탭');
   const home = viewWc();
-  const call = (ch, ...args) => fake.invokeFrom(home, ch, ...args);
-  for (const [ch, p] of [['merge:pickForm', form], ['merge:pickList', list], ['merge:pickOut', out]]) {
-    fake.openDialogAnswers.push({ canceled: false, filePaths: [p] });
-    assert.equal((await call(ch)).ok, true, ch);
-  }
+  const pickAll = async (wc) => {
+    for (const [ch, p] of [['merge:pickForm', form], ['merge:pickList', list], ['merge:pickOut', out]]) {
+      fake.openDialogAnswers.push({ canceled: false, filePaths: [p] });
+      assert.equal((await fake.invokeFrom(wc, ch)).ok, true, ch);
+    }
+  };
+  await pickAll(home);
   const files = () => readdirSync(out);
   const app = {
-    docs, out, home, call, files, window: fake.windows[0], editor: editor(),
+    docs, out, home, files, pickAll, call: (ch, ...args) => fake.invokeFrom(app.home, ch, ...args), window: fake.windows[0], editor: editor(),
     temp: () => files().filter((f) => f.startsWith('~officekit-')),
-    progress: (ch) => home.sent.filter((s) => s.channel === ch).length,
+    progress: (ch) => app.home.sent.filter((s) => s.channel === ch).length,
     done: false,
   };
   // 앱이 정말 끝나는 순간의 저장 폴더를 적어 둔다
@@ -182,6 +184,62 @@ test('창 닫기: 만드는 중이면 묻고, 취소하면 그대로, 멈추면 
   assert.equal(app.done, true);
   assert.deepEqual(app.temp(), []);
   assert.equal(fake.dialogs.length, 2);
+});
+
+/** 한글 문서를 문서 탭(미리보기)으로 열고 그 탭에서 만들기 창을 쓴다 → 그 탭의 { wc, id } */
+async function useDocTab(app) {
+  const p = join(app.docs, '자료.hwpx');
+  await core.createDocument(p, '# 자료');
+  assert.equal((await app.call('settings:set', { openAction: 'preview' })).ok, true);
+  assert.equal((await app.call('doc:open', p)).ok, true);
+  const find = () => app.window.contentView.children.map((v) => v.webContents).find((wc) => wc?.mainFrame.url.endsWith('?view=doc'));
+  assert.ok(await until(find), '문서 탭');
+  const wc = find();
+  const strip = app.window.contentView.children.map((v) => v.webContents).find((x) => /tabstrip/.test(x?.mainFrame.url ?? ''));
+  const id = strip.sent.filter((s) => s.channel === 'tabs:list').at(-1).data.tabs.find((t) => t.path === p).id;
+  await app.pickAll(wc);
+  app.home = wc;
+  return { wc, close: () => fake.invokeFrom(strip, 'tabs:close', id) };
+}
+
+test('문서 탭에서 만드는 중: 탭 닫기는 묻고, 직접 편집은 그 탭을 바꾸지 않는다', async () => {
+  const app = await boot();
+  const tab = await useDocTab(app);
+  const run = await start(app);
+  const edit = await app.call('doc:edit');
+  assert.deepEqual([edit.ok, edit.code], [false, 'BUSY']);
+  assert.equal(tab.wc.isDestroyed(), false);
+  fake.dialogAnswers.push(1);
+  assert.deepEqual(await tab.close(), { ok: true, value: false });
+  assert.match(asked()[0], /명단으로 만드는 중이에요/);
+  assert.equal(tab.wc.isDestroyed(), false);
+  assert.equal((await run.result).value.summary.ok, ROWS, '취소하면 끝까지 만들고 결과를 본다');
+
+  await start(app);
+  fake.dialogAnswers.push(0);
+  assert.deepEqual(await tab.close(), { ok: true, value: true });
+  assert.equal(app.done, true, '하던 문서까지 마친 뒤 닫힌다');
+  assert.equal(tab.wc.isDestroyed(), true);
+  assert.deepEqual(app.temp(), []);
+  assert.equal(fake.dialogs.length, 2);
+  assert.equal(app.window.isDestroyed(), false);
+});
+
+test('탭 창이 여럿: 만드는 창을 닫으면 묻고, 다른 창은 묻지 않고 닫힌다', async () => {
+  const app = await boot({ windows: 3 });
+  assert.ok(await until(() => fake.windows.length === 3), '탭 창 셋');
+  await start(app);
+  fake.windows.find((w) => w !== app.window).close();
+  assert.ok(await until(() => fake.windows.filter((w) => w.isDestroyed()).length === 1), '다른 창은 닫힌다');
+  assert.equal(fake.dialogs.length, 0);
+  assert.equal(app.done, false);
+  fake.dialogAnswers.push(0);
+  app.window.close();
+  assert.ok(await until(() => app.window.isDestroyed()));
+  assert.equal(fake.dialogs.length, 1);
+  assert.equal(app.done, true);
+  assert.deepEqual(app.temp(), []);
+  assert.equal(fake.quitDone, 0, '남은 창이 있다');
 });
 
 test('일괄 변환도 같다: 끝내기에서 묻고, 취소하면 이어 하고, 멈추면 하던 문서까지 마친다', async () => {

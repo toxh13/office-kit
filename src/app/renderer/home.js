@@ -964,9 +964,9 @@
 
   const MV = OKMergeView;
   const mg = {
-    info: null, sheet: undefined, picked: new Map(), sig: '', seq: 0, nameTimer: null,
+    info: null, sheet: undefined, picked: new Map(), seen: null, sig: '', seq: 0, nameTimer: null,
     view: 'setup',          // 'setup' | 'preview' | 'run'(만드는 중과 결과)
-    loading: false, running: false, stopping: false, failed: 0, results: null, asking: false,
+    loading: false, previewing: false, running: false, stopping: false, failed: 0, results: null, asking: false,
   };
   const mergeUI = { h, icon };
 
@@ -976,7 +976,7 @@
     const dlg = $('#dlg-merge');
     if (dlg.open) return;
     dlg.showModal();
-    if (mg.view !== 'setup') { mergeFocusResult(); return; } // 지난 결과가 남아 있으면 그대로 보인다 ('돌아가기'로 다시 시작)
+    if (mg.view !== 'setup') setMergeView('setup'); // 지난 결과는 닫으면서 다 본 것이다 (만드는 중에는 닫히지 않는다)
     $('#merge-form-pick').focus();
     mergeRefresh({ open: true }).then((ok) => {
       // 양식이 이미 골라져 있으면(열린 문서) 다음에 고를 것으로
@@ -997,7 +997,7 @@
   }
   function mergeNote(text, error = false) {
     const note = $('#merge-note');
-    note.textContent = text;
+    note.replaceChildren(...[].concat(text).flatMap((t, i) => [...(i ? [' · '] : []), h('span', { text: t })]));
     note.classList.toggle('error', error);
   }
   function mergeFail(err) { const text = String(err?.message ?? err); mergeNote(text, true); mergeSay(text); }
@@ -1010,6 +1010,7 @@
   const mergeChoices = () => ({
     sheet: mg.sheet, name: $('#merge-name').value, pdf: $('#merge-pdf').checked && !$('#merge-pdf').disabled,
     map: Object.fromEntries([...mergeFields()].filter(([, c]) => c !== null)),
+    stamps: { form: mg.info?.form?.stamp, list: mg.info?.list?.stamp }, // 이 화면이 본 뒤에 바뀌었으면 main이 거절한다
   });
 
   /** main에게 지금 고른 것을 다시 읽게 한다. quiet: 이름 틀을 적을 때·창에 돌아왔을 때 (단추를 잠그거나 읽어 주지 않는다) */
@@ -1020,6 +1021,10 @@
     try { info = await call(K.merge.info({ sheet: mg.sheet, name: $('#merge-name').value, open })); } catch (err) { if (seq === mg.seq) { mg.loading = false; renderMergeFoot(); mergeFail(err); } }
     if (!info || seq !== mg.seq) return false;
     mg.info = info;
+    const picked = MV.keepPicks(mg.picked, mg.seen, info);
+    if (picked.size !== mg.picked.size) mg.sig = ''; // 버린 것이 있으면 다시 그린다
+    mg.picked = picked;
+    mg.seen = MV.seenOf(mg.seen, info);
     mg.sheet = info.list?.sheet ?? undefined;
     mg.loading = false;
     renderMergeSetup();
@@ -1112,6 +1117,8 @@
   /** 아래 단추와 안내 (화면마다) */
   function renderMergeFoot() {
     const setup = mg.view === 'setup';
+    // 첫 장을 만드는 동안 파일·시트를 바꾸면 그 첫 장은 이미 옛것이다
+    for (const id of ['form-pick', 'list-pick', 'out-pick', 'sheet']) $(`#merge-${id}`).disabled = mg.previewing;
     const made = mg.view === 'run' && !mg.running;
     $('#merge-first').hidden = !setup;
     $('#merge-start').hidden = !setup;
@@ -1155,16 +1162,25 @@
 
   async function actMergeFirst() {
     if (mg.loading) return;
+    clearTimeout(mg.nameTimer);
     const seq = ++mg.seq;
-    mg.loading = true;
+    mg.loading = mg.previewing = true;
     renderMergeFoot();
     mergeNote('첫 장을 만드는 중…');
-    let r = null; let failed = null;
-    try { r = await call(K.merge.preview(mergeChoices())); } catch (err) { failed = err; }
-    if (seq !== mg.seq) return;
+    let r = null; let failed = null; let sent = '';
+    // 만드는 사이 열이나 이름을 바꿨으면 바꾼 것으로 다시 만든다
+    const same = () => sent === JSON.stringify(mergeChoices());
+    do {
+      sent = JSON.stringify(mergeChoices());
+      r = null; failed = null;
+      try { r = await call(K.merge.preview(JSON.parse(sent))); } catch (err) { failed = err; }
+    } while (seq === mg.seq && $('#dlg-merge').open && !same());
+    mg.previewing = false;
+    clearTimeout(mg.nameTimer);
+    if (seq !== mg.seq) { renderMergeFoot(); return; } // 닫았다 다시 열었다
     mg.loading = false;
     if (!$('#dlg-merge').open) { renderMergeFoot(); return; }
-    if (failed) { await mergeRefused(failed); $('#merge-first').focus(); return; }
+    if (failed) { await mergeRefused(failed); if ($('#merge-first').disabled) mergeFocusSetup(); else $('#merge-first').focus(); return; }
     setMergeView('preview');
     $('#merge-preview-head').replaceChildren(...[
       h('div', { class: 'nd-msg' }, h('span', { text: `명단 ${r.line}번째 줄로 만든 첫 장이에요. 아직 저장하지 않았어요.` }), h('bdi', { class: 'merge-example', text: r.name, 'data-no-i18n': true })),
@@ -1214,17 +1230,13 @@
     $('#merge-progress').hidden = true;
     $('#merge-table').hidden = false;
     $('#merge-stats').replaceChildren(...MV.resultPills(n, mergeUI));
-    $('#merge-common').replaceChildren(...[
-      ...r.common.map((n) => h('div', { class: 'nd-msg' }, icon('info'), h('span', { text: n }))),
-      r.summary.ok > 0 && MV.unreachableNote(r.unreachable, mergeUI),
-    ].filter(Boolean));
+    $('#merge-common').replaceChildren(...MV.sharedNotes(r, mergeUI));
     $('#merge-rows').replaceChildren(...MV.inOrder(r.results).map((x) => MV.resultRow(x, { ...mergeUI, onopen: mergeOpen })));
     $('#merge-body').scrollTop = 0;
     renderMergeFoot();
-    const s = r.summary;
-    const [ok, total] = [s.ok.toLocaleString(), s.total.toLocaleString()];
-    mergeNote(s.cancelled ? `멈췄어요. ${total}장 가운데 ${ok}장을 만들었어요` : s.fail ? `${total}장 가운데 ${ok}장을 만들었어요` : `${ok}장을 모두 만들었어요`);
-    mergeSay($('#merge-note').textContent, n.fail && `실패 ${n.fail.toLocaleString()}장`, n.check && `확인할 것 ${n.check.toLocaleString()}장`);
+    const done = MV.doneTexts(r);
+    mergeNote(done);
+    mergeSay(...done, n.fail && `실패 ${n.fail.toLocaleString()}장`, n.check && `확인할 것 ${n.check.toLocaleString()}장`);
     if (!mg.asking) mergeFocusResult();
   }
   // 멈추기 단추는 끝나면 숨는다. 막 누르려던 사람이 창을 닫지 않게 닫기가 아닌 단추로 보낸다
@@ -1292,7 +1304,7 @@
     $('#tool-merge').addEventListener('click', openMerge);
     for (const kind of ['form', 'list', 'out']) $(`#merge-${kind}-pick`).addEventListener('click', () => mergePick(kind));
     $('#merge-sheet').addEventListener('change', (e) => { mg.sheet = e.target.value; mergeRefresh(); });
-    $('#merge-name').addEventListener('input', () => { clearTimeout(mg.nameTimer); mg.nameTimer = setTimeout(() => { if (mg.view === 'setup') mergeRefresh({ quiet: true }); }, 200); });
+    $('#merge-name').addEventListener('input', () => { clearTimeout(mg.nameTimer); mg.nameTimer = setTimeout(() => { if (mg.view === 'setup' && !mg.previewing) mergeRefresh({ quiet: true }); }, 200); });
     $('#merge-first').addEventListener('click', actMergeFirst);
     $('#merge-start').addEventListener('click', actMergeStart);
     $('#merge-stop').addEventListener('click', mergeStop);
@@ -2196,7 +2208,7 @@
     K.on.menu((cmd) => {
       if (cmd === 'open') pickFile();
       else if (cmd === 'new') openNewDoc();
-      else if (cmd === 'edit') { if (state.doc) actEdit(); }
+      else if (cmd === 'edit') { if (state.doc && !$('#dlg-merge').open) actEdit(); } // 편집 탭으로 바뀌면 만들기 창도 함께 없어진다
       else if (cmd === 'refresh') { if (state.doc) refreshPreview({ reason: 'manual' }); }
       else if (cmd === 'settings') openSettings('ai');
       else if (cmd === 'pii') openPii();

@@ -317,5 +317,8 @@
  "명단으로 만드는 중이에요.": "Documents are being created from the list.",
  "멈추면 지금 만드는 문서까지만 만들고 닫아요. 만든 문서는 남아요.": "If you stop, Office Kit finishes the current document and then closes. Documents already created are kept.",
  "한글 문서를 HWPX로 바꾸는 중이에요.": "Hangul documents are being converted to HWPX.",
- "멈추면 지금 바꾸는 문서까지만 바꾸고 닫아요. 바꾼 문서는 남아요.": "If you stop, Office Kit finishes the current document and then closes. Documents already converted are kept."
+ "멈추면 지금 바꾸는 문서까지만 바꾸고 닫아요. 바꾼 문서는 남아요.": "If you stop, Office Kit finishes the current document and then closes. Documents already converted are kept.",
+ "비워 둔 칸:": "Fields left empty:",
+ "{0}장을 만들었어요": "{0} documents were created",
+ "PDF {0}개는 만들지 못했어요": "{0} PDFs could not be created"
 }

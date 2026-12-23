@@ -596,6 +596,8 @@ async function start() {
     run.done = (async () => fn(run))().finally(() => runs.delete(run));
     return run.done;
   }
+  /** 그 문서 탭에서 시작한 것 (탭의 뷰가 없어지면 결과를 볼 곳도 없다) */
+  const runsIn = (tw, id) => [...runs].filter((r) => r.wc === tw?.docViews.get(id)?.webContents);
   // 미리보기는 금방 끝나고 앱 폴더에만 만들므로 묻지 않고 기다리기만 한다
   const RUN_ASK = {
     merge: { message: '명단으로 만드는 중이에요.', detail: '멈추면 지금 만드는 문서까지만 만들고 닫아요. 만든 문서는 남아요.' },
@@ -686,6 +688,7 @@ async function start() {
       map: Object.fromEntries(Object.entries(a.map && typeof a.map === 'object' ? a.map : {}).filter(([, v]) => typeof v === 'string')),
       name: typeof a.name === 'string' ? a.name.slice(0, 1000) : '',
       pdf: a.pdf === true,
+      stamps: a.stamps && typeof a.stamps === 'object' ? a.stamps : {}, // 화면이 마지막으로 보여 준 양식·명단 (mergeInfo의 stamp)
     };
   };
   const stampOf = (p) => { const st = statOf(p); return st ? `${st.mtimeMs}:${st.size}` : ''; };
@@ -729,16 +732,19 @@ async function start() {
     const r = await dialog.showOpenDialog(winOf(hub), { ...opts, defaultPath });
     if (r.canceled || !r.filePaths[0]) return { canceled: true };
     if (kind === 'out') desk.out = r.filePaths[0];
-    else desk[kind] = { path: r.filePaths[0] };
+    else desk[kind] = { path: r.filePaths[0], picked: true };
     return { canceled: false };
   }
 
-  /** 열린 문서(문서 탭이면 그 문서, 홈이면 그 탭 창에서 마지막에 본 문서)에 채울 칸이 있으면 양식으로 */
+  /** 열린 문서(문서 탭이면 그 문서, 홈이면 그 탭 창에서 마지막에 본 문서)에 채울 칸이 있으면 양식으로. 손으로 고른 양식은 그대로 */
   async function mergeSeed(desk, hub, tw) {
     const p = hub?.current?.path ?? tw?.tabs.get(tw.lastDocTab)?.path;
-    if (!p || !(await loadMerge()).MERGE_TEMPLATE_EXTS.includes(extOf(p))) return;
-    const form = { path: p };
-    try { await mergeForm({ form }); if (!desk.form) desk.form = form; } catch {} // 채울 칸이 없으면 고르게 둔다
+    let form = null;
+    if (p && (await loadMerge()).MERGE_TEMPLATE_EXTS.includes(extOf(p))) {
+      const it = desk.form?.path === p ? desk.form : { path: p };
+      try { await mergeForm({ form: it }); form = it; } catch {} // 채울 칸이 없으면 고르게 둔다
+    }
+    if (!desk.form?.picked) desk.form = form;
   }
 
   /** 지금 고른 것의 상태. 오류는 단계(양식·명단·이름 틀·폴더)마다 따로 담아, 한 단계가 틀려도 나머지는 그대로 보인다 */
@@ -746,7 +752,7 @@ async function start() {
     const m = await loadMerge();
     const desk = mergeDesk(wc);
     const { sheet, name } = mergeChoices(args);
-    if (args?.open === true && !desk.form) await mergeSeed(desk, hub, tw);
+    if (args?.open === true && !desk.form?.picked) await mergeSeed(desk, hub, tw);
     const why = (err) => mergeError(desk, err).message;
     const r = { form: null, list: null, out: desk.out ? { path: desk.out, error: null } : null, map: {}, example: '', nameError: null, nameColumn: '' };
     const file = (p) => ({ path: p, name: basename(p), dir: dirname(p), error: null });
@@ -754,22 +760,23 @@ async function start() {
     if (desk.form) {
       const p = desk.form.path;
       r.form = { ...file(p), ext: extOf(p), fields: [], unreachable: [], dirty: unsaved(p), pdf: core.isHwp(extOf(p)) || !core.isFromInternet(p) };
-      try { form = await mergeForm(desk); Object.assign(r.form, form); } catch (err) { r.form.error = why(err); }
+      try { form = await mergeForm(desk); Object.assign(r.form, form, { stamp: desk.form.stamp }); } catch (err) { r.form.error = why(err); }
     }
     if (desk.list) {
       r.list = { ...file(desk.list.path), sheet: null, sheets: [], columns: [], count: 0, hidden: 0, dirty: unsaved(desk.list.path) };
       try {
         // 고른 시트가 그 사이 없어졌으면 첫 시트로 (화면이 돌려받은 시트를 보인다)
         const got = await mergeList(desk, sheet).catch((err) => { if (err?.code === 'NO_SHEET' && sheet) return mergeList(desk); throw err; });
-        Object.assign(r.list, { sheet: got.sheet, sheets: got.sheets, columns: got.columns, count: got.rows.length, hidden: got.hidden });
+        Object.assign(r.list, { stamp: desk.list.stamp, sheet: got.sheet, sheets: got.sheets, columns: got.columns, count: got.rows.length, hidden: got.hidden });
         list = got;
       } catch (err) { r.list.error = why(err); }
     }
     if (form && list) {
-      const planOf = (roster, more) => m.planMerge({ template: desk.form.path, roster, exists: () => false, ...more });
+      // 읽어 둔 칸과 첫 줄로만 짓는다 (이름 틀을 적을 때마다 부르므로 양식을 다시 읽지 않는다)
+      const planOf = (roster, more) => m.planMerge({ template: desk.form.path, form, first: 1, roster, ...more });
       const mapOf = (plan) => { r.map = Object.fromEntries(plan.pairs); };
       try {
-        const plan = await planOf(list, { name, outDir: desk.out || dirname(desk.form.path) });
+        const plan = await planOf(list, desk.out ? { name, outDir: desk.out } : { name, outDir: dirname(desk.form.path), exists: () => false });
         mapOf(plan);
         r.example = basename(plan.items[0].out);
       } catch (err) {
@@ -787,14 +794,15 @@ async function start() {
 
   /** 미리보기·만들기 앞의 확인과 계획. 화면이 본 뒤에 파일이 바뀌었으면 만들지 않고 다시 확인하게 한다 */
   async function mergePlanOf(desk, args, { fallbackOut = '' } = {}) {
-    const { sheet, map, name } = mergeChoices(args);
+    const { sheet, map, name, stamps } = mergeChoices(args);
     if (!desk.form) throw fail('양식을 골라 주세요', 'NO_TEMPLATE');
     if (!desk.list) throw fail('명단을 골라 주세요', 'NO_ROSTER');
     if (unsaved(desk.form.path)) throw fail('양식에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요', 'EDITOR_DIRTY');
     if (unsaved(desk.list.path)) throw fail('명단에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요', 'EDITOR_DIRTY');
-    const changed = (x) => { const now = stampOf(x.path); return !!now && !!x.value && x.stamp !== now; };
-    if (changed(desk.form)) throw fail('확인한 뒤에 양식이 바뀌었어요. 칸을 다시 확인해 주세요', 'TEMPLATE_CHANGED');
-    if (changed(desk.list)) throw fail('확인한 뒤에 명단이 바뀌었어요. 줄 수와 칸을 다시 확인해 주세요', 'LIST_CHANGED');
+    // 화면이 보여 준 것과 견준다: 그 사이 조용히 다시 읽었어도(창으로 돌아올 때) 화면이 아직 못 봤으면 바뀐 것이다
+    const changed = (x, seen) => { const now = stampOf(x.path); return !!now && (seen ? seen !== now : !!x.value && x.stamp !== now); };
+    if (changed(desk.form, stamps.form)) throw fail('확인한 뒤에 양식이 바뀌었어요. 칸을 다시 확인해 주세요', 'TEMPLATE_CHANGED');
+    if (changed(desk.list, stamps.list)) throw fail('확인한 뒤에 명단이 바뀌었어요. 줄 수와 칸을 다시 확인해 주세요', 'LIST_CHANGED');
     await mergeForm(desk);
     const roster = await mergeList(desk, sheet);
     return (await loadMerge()).planMerge({ template: desk.form.path, roster, map, name, outDir: desk.out || fallbackOut });
@@ -833,8 +841,9 @@ async function start() {
   const mergeStart = (wc, args) => mergeAlone('merge', wc, async (desk, run) => {
     const plan = await mergePlanOf(desk, args);
     const m = await loadMerge();
+    const { pdf } = mergeChoices(args);
     const r = await m.runMerge(plan, {
-      pdf: mergeChoices(args).pdf,
+      pdf,
       // 탭·창을 닫아 결과를 볼 화면이 없어지면 거기서 멈춘다 (만든 파일은 남는다)
       isCancelled: () => run.cancelled || wc.isDestroyed(),
       onProgress: ({ index, total, result }) => sendTo(wc, 'merge:progress', { index, total, result }),
@@ -844,6 +853,8 @@ async function start() {
     // 모든 줄에 똑같이 붙는 것(내장 엔진 PDF 안내, 못 채우는 자리)은 한 번만 보인다 (줄마다 '확인하세요'가 되지 않게. 보고서에는 그대로)
     return {
       summary: r.summary, common: m.commonNotes(r), unreachable: plan.unreachable,
+      blank: plan.pairs.filter(([, c]) => c === '').map(([f]) => f), // 비워 두기로 고른 칸
+      pdfFail: pdf ? r.results.filter((x) => x.status === 'ok' && !x.pdf).length : 0,
       results: r.results.map((x, i) => ({ ...x, ...ownNotes(m, plan.items[i], m.rowNotes(plan, x)) })),
     };
   });
@@ -1128,7 +1139,7 @@ async function start() {
     const tw = ctx.tw && tabWindows.has(ctx.tw.shell.id) ? ctx.tw : recentWindow() ?? createTabWindowFor({ bounds: initialBounds() });
     // 지워진 그 문서의 문서 탭이 남아 있으면 닫고 새로 연다
     const old = findTab(plan.path);
-    if (old?.tab.type === 'doc') closeDocTab(old.tw, old.tab.id);
+    if (old?.tab.type === 'doc' && !runsIn(old.tw, old.tab.id).length) closeDocTab(old.tw, old.tab.id);
     // 편집 탭으로 열 수 있는 형식(한글·docx·xlsx·pptx)은 만든 뒤 바로 편집 탭으로 (못 열어도 문서는 만들었으므로 실패로 돌려주지 않고 문서 탭으로)
     let editor = null; let editorError = null;
     if (args.edit === true && editorKind(plan.path)) {
@@ -1380,6 +1391,7 @@ async function start() {
   /** 문서 탭의 '직접 편집': 그 탭을 같은 자리 편집 탭으로 바꾼다 (판정 7) */
   async function editDocument(ctx) {
     const doc = needDoc(ctx.hub);
+    if (runsIn(ctx.tw, ctx.hub.tabId).length) throw fail('이미 만드는 중이에요. 끝난 뒤에 다시 해 주세요', 'BUSY');
     return editPath(ctx.hub.tw ?? ctx.tw, doc.path, { replaceId: ctx.hub.tabId, noted: true });
   }
 
@@ -1881,12 +1893,18 @@ async function start() {
   async function closeTab(tw, id) {
     let t = tw.tabs.get(id);
     if (!t || t.type === 'home') return false;
+    // 이 탭에서 만드는 중이면 묻는다 (AI 확인은 '멈추고 닫기'에서 바로 멈추므로 이것이 먼저다)
+    if (!(await confirmStopRuns(tw.shell.win, runsIn(tw, id)))) return false;
     // 읽기 재료로만 쓰이는 탭은 묻지 않는다 (재료 목록은 보낼 때 고정했다)
     if (t.path && !(await confirmStopAi(tw.shell.win, aiEditsIn([t.path]), { tab: true }))) return false;
     // 묻는 사이 탭이 이미 닫혔을 수 있다
     t = tw.tabs.get(id);
     if (!t) return true;
-    if (t.type === 'doc') { closeDocTab(tw, id); return true; }
+    if (t.type === 'doc') {
+      await stopRuns(runsIn(tw, id)); // 하던 문서까지 마친 뒤 닫는다
+      if (tw.tabs.get(id)) closeDocTab(tw, id);
+      return true;
+    }
     let r = editors ? await editors.close(t.path) : null;
     // 지연 탭을 불러오는 중이면 기다리는 사이 편집 뷰가 막 붙었을 수 있다 → 그 뷰도 닫는다 (탭 없는 뷰를 남기지 않게)
     if (r === null && editors?.isOpen(t.path) && tw.tabs.get(id)) r = await editors.close(t.path);
@@ -3027,8 +3045,9 @@ async function start() {
   handle('doc:pickFolder', ({ hub }, start) => pickFolder(hub, start));
   handle('doc:new', (ctx, args) => newDocument(ctx, args));
   // 문서 탭의 '닫기' = 그 탭 닫기
-  handle('doc:close', ({ hub, tw }) => {
-    if (hub?.tabId && hub.tabId !== 'home' && tw?.tabs.get(hub.tabId)) closeDocTab(tw, hub.tabId);
+  handle('doc:close', async ({ hub, tw }) => {
+    if (runsIn(tw, hub?.tabId).length) await closeTab(tw, hub.tabId);
+    else if (hub?.tabId && hub.tabId !== 'home' && tw?.tabs.get(hub.tabId)) closeDocTab(tw, hub.tabId);
     else if (hub) closeDocument(hub);
     return null;
   });

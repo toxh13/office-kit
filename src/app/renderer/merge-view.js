@@ -17,12 +17,38 @@
     }));
   }
 
+  /** 짝을 마지막으로 보여 준 양식·명단 → { form, list, sheet, columns }. 지금 못 읽으면 앞의 것 그대로 */
+  function seenOf(seen, { form, list, map }) {
+    if (!form || !list || list.error || !Object.keys(map ?? {}).length) return seen;
+    return { form: form.path, list: list.path, sheet: list.sheet, columns: list.columns };
+  }
+  /**
+   * 새로 읽은 뒤에도 남길 고른 열. 다른 양식·명단이면 모두 버리고, 다른 시트이거나 열이 새로 생겼으면 이름이 맞는 열이 있는 칸만 버린다
+   * (앞 명단에 없던 열이라 '비워 두기'로 한 것이 그 열이 있는 명단에 그대로 쓰이지 않게)
+   */
+  function keepPicks(picked, seen, { form, list, map }) {
+    if (!seen) return picked;
+    if ((form && form.path !== seen.form) || (list && list.path !== seen.list)) return new Map();
+    const had = new Set(list?.sheet === seen.sheet ? seen.columns : []);
+    return new Map([...picked].filter(([field]) => !map?.[field] || had.has(map[field])));
+  }
+
   /** 결과 한 줄의 갈래: 만들었어도 메모나 값이 빈 칸이 있으면 확인할 것 */
   const kindOf = (r) => (r.status === 'ok' && (r.notes?.length || r.empty?.length) ? 'check' : r.status);
   const ORDER = ['fail', 'check', 'ok', 'cancelled'];
   /** 실패 → 확인할 것 → 만듦 → 안 만듦, 같은 갈래는 명단 차례 */
   const inOrder = (results) => ORDER.flatMap((k) => results.filter((r) => kindOf(r) === k));
   const counts = (results) => Object.fromEntries(ORDER.map((k) => [k, results.filter((r) => kindOf(r) === k).length]));
+
+  /** 다 끝난 뒤의 한마디 → 글 조각들 (글마다 따로 넣어야 번역된다) */
+  function doneTexts({ summary: s, pdfFail }) {
+    const [ok, total] = [s.ok.toLocaleString(), s.total.toLocaleString()];
+    return [
+      s.cancelled ? `멈췄어요. ${total}장 가운데 ${ok}장을 만들었어요` : s.fail ? `${total}장 가운데 ${ok}장을 만들었어요`
+        : pdfFail ? `${ok}장을 만들었어요` : `${ok}장을 모두 만들었어요`,
+      ...(pdfFail ? [`PDF ${pdfFail.toLocaleString()}개는 만들지 못했어요`] : []),
+    ];
+  }
 
   const PILL = { fail: ['실패', 'err'], check: ['확인하세요', 'warn'], ok: ['만듦', 'on'], cancelled: ['안 만듦', 'off'] };
 
@@ -69,6 +95,13 @@
       h('ul', { class: 'merge-places' }, ...places.map((p) => h('li', { text: p })))));
   }
 
+  /** 모든 줄에 해당하는 것: 표 위에 한 번만 */
+  const sharedNotes = (r, { h, icon }) => (!r.summary.ok ? [] : [
+    ...r.common.map((n) => h('div', { class: 'nd-msg' }, icon('info'), h('span', { text: n }))),
+    ...(r.blank.length ? [h('div', { class: 'nd-msg' }, icon('info'), named('비워 둔 칸:', r.blank, { h }))] : []),
+    ...[unreachableNote(r.unreachable, { h, icon })].filter(Boolean),
+  ]);
+
   function resultRow(r, { h, icon, onopen }) {
     const [label, cls] = PILL[kindOf(r)];
     const name = baseName(r.out);
@@ -85,5 +118,5 @@
   const resultPills = (n, { h }) => ORDER.filter((k) => n[k])
     .map((k) => h('span', { class: `pill ${PILL[k][1]}` }, h('span', { text: k === 'check' ? '만들었지만 확인하세요' : PILL[k][0] }), ` ${n[k].toLocaleString()}`));
 
-  globalThis.OKMergeView = Object.freeze({ chosenMap, kindOf, inOrder, counts, named, memos, mapRow, unreachableNote, resultRow, resultPills });
+  globalThis.OKMergeView = Object.freeze({ chosenMap, seenOf, keepPicks, kindOf, inOrder, counts, named, memos, mapRow, unreachableNote, sharedNotes, doneTexts, resultRow, resultPills });
 })();
