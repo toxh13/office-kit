@@ -162,7 +162,7 @@ export async function readRoster(path, { sheet } = {}) {
   const filled = [];
   read.grid.forEach((values, i) => { if (values?.some((v) => v !== undefined && !isBlank(v))) filled.push({ line: i + 1, values }); });
   const [head, ...body] = filled.filter((r) => !read.hiddenRows.has(r.line));
-  const hidden = head ? filled.filter((r) => r.line > head.line && read.hiddenRows.has(r.line)).length : 0;
+  const hidden = filled.filter((r) => read.hiddenRows.has(r.line)).length; // 열 이름 줄이 숨겨졌으면 그것도
   // csv는 머리줄의 빈 끝 칸도 열로 센다 (이름,이름, → 3열)
   let width = head ? Math.max(read.width, isCsv ? head.values.length : 0) : 0;
   if (isCsv) for (const r of body) for (let c = r.values.length; c > width; c--) if (!isBlank(r.values[c - 1])) width = c;
@@ -200,7 +200,7 @@ async function templateFields(template) {
 // XML 부품의 글을 문단·칸 단위로 (여러 조각으로 나뉜 {{이름}}도 이어서 본다)
 const BLOCK_END = /<\/(?:\w+:)?(?:p|si|is|f|c|v|pt|text|comment|(?:odd|even|first)(?:Header|Footer))>/g;
 const xmlTexts = (xml) => xml.replace(/<((?:\w+:)?(?:delText|instrText|rPh))[\s>][\s\S]*?<\/\1>/g, '')
-  .replace(BLOCK_END, '\0').replace(/<[^>]*>/g, '').split('\0').map(unxml);
+  .replace(BLOCK_END, '\0').replace(/<(?:"[^"]*"|'[^']*'|[^>"'])*>/g, '').split('\0').map(unxml);
 
 // 부품 이름 → 사람이 아는 자리 이름
 const PLACES = [
@@ -210,6 +210,39 @@ const PLACES = [
 ];
 const HIDDEN_PARTS = /^(docProps|customXml)\/|\/(theme|glossary|tags)\/|styles\.xml$|Content_Types/;
 
+// '이름 (자리)': 자리마다 틀을 따로 두어야 번역 사전이 자리 이름까지 옮긴다
+const LABEL = {
+  '본문': (n) => `${n} (본문)`, '시트': (n) => `${n} (시트)`, '슬라이드': (n) => `${n} (슬라이드)`,
+  '슬라이드 레이아웃': (n) => `${n} (슬라이드 레이아웃)`, '슬라이드 마스터': (n) => `${n} (슬라이드 마스터)`, '노트 마스터': (n) => `${n} (노트 마스터)`,
+  '메모': (n) => `${n} (메모)`, '차트': (n) => `${n} (차트)`, 'SmartArt': (n) => `${n} (SmartArt)`,
+  '그림·글상자': (n) => `${n} (그림·글상자)`, '머리글·바닥글': (n) => `${n} (머리글·바닥글)`, '다른 곳': (n) => `${n} (다른 곳)`,
+  '머리말': (n) => `${n} (머리말)`, '꼬리말': (n) => `${n} (꼬리말)`, '각주': (n) => `${n} (각주)`,
+  '미주': (n) => `${n} (미주)`, '숨은 설명': (n) => `${n} (숨은 설명)`, '시트 머리글·바닥글': (n) => `${n} (시트 머리글·바닥글)`,
+  '시트 수식': (n) => `${n} (시트 수식)`, '시트 이름': (n) => `${n} (시트 이름)`, '대체 텍스트': (n) => `${n} (대체 텍스트)`,
+  '입력 안내': (n) => `${n} (입력 안내)`, '표 열 이름': (n) => `${n} (표 열 이름)`, '링크 설명': (n) => `${n} (링크 설명)`,
+  '내용 컨트롤 제목': (n) => `${n} (내용 컨트롤 제목)`, '구역 이름': (n) => `${n} (구역 이름)`,
+};
+
+// 사람 눈에 보이는 속성 값: 요소 이름 → [속성들, 자리]
+const ALT = [['descr', 'title'], '대체 텍스트'];
+const LINK = [['tooltip'], '링크 설명'];
+const SEEN_ATTRS = {
+  sheet: [['name'], '시트 이름'], tableColumn: [['name'], '표 열 이름'], section: [['name'], '구역 이름'],
+  dataValidation: [['prompt', 'promptTitle', 'error', 'errorTitle'], '입력 안내'], alias: [['val'], '내용 컨트롤 제목'],
+  cNvPr: ALT, docPr: ALT, tblCaption: [['val'], '대체 텍스트'], tblDescription: [['val'], '대체 텍스트'],
+  hyperlink: LINK, hlinkClick: LINK, hlinkHover: LINK, hlinkMouseOver: LINK,
+};
+const TAG = /<(?:[\w-]+:)?([\w-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))+)\s*\/?>/g;
+const ATTR = /(?:[\w.-]+:)?([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+
+function attrLeftovers(xml, add) {
+  for (const [, tag, attrs] of xml.matchAll(TAG)) {
+    if (!Object.hasOwn(SEEN_ATTRS, tag)) continue;
+    const [names, place] = SEEN_ATTRS[tag];
+    for (const [, name, a, b] of attrs.matchAll(ATTR)) if (names.includes(name)) add([unxml(a ?? b)], place);
+  }
+}
+
 async function zipLeftovers(path, add) {
   const zip = await JSZip.loadAsync(readFileSync(path));
   for (const f of zip.file(/\.xml$/)) {
@@ -217,6 +250,8 @@ async function zipLeftovers(path, add) {
     let xml = await f.async('string');
     if (!xml.includes('{')) continue;
     const place = PLACES.find(([re]) => re.test(f.name))?.[1] ?? '다른 곳';
+    if (f.name === 'xl/workbook.xml') xml = xml.replace(/<((?:\w+:)?)definedNames>[\s\S]*?<\/\1definedNames>/, ''); // 이름 정의는 화면에 안 보인다
+    attrLeftovers(xml, add);
     if (/^xl\/worksheets\//.test(f.name)) {
       xml = xml.replace(/<((?:\w+:)?)headerFooter[\s>][\s\S]*?<\/\1headerFooter>/g, (part) => { add(xmlTexts(part), '시트 머리글·바닥글'); return ''; });
       xml = xml.replace(/<((?:\w+:)?f)(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/\1>/g, (part) => { add(xmlTexts(part), '시트 수식'); return ''; });
@@ -226,13 +261,13 @@ async function zipLeftovers(path, add) {
   }
 }
 
-function hwpLeftovers(path, fields, add) {
+function hwpLeftovers(path, add) {
   const h = Hwp.open(path);
   try {
     add([h.text()], '본문');
     for (const a of h.asideTexts()) add([a.text], a.where);
     // 머리말 같은 곳의 누름틀은 글에 {{}}가 없다
-    for (const a of h.aside()) add(a.fields.filter((f) => fields.includes(f)).map((f) => `{{${f}}}`), a.where);
+    for (const a of h.aside()) add(a.fields.filter(Boolean).map((f) => `{{${f}}}`), a.where);
   } finally { h.close(); }
 }
 
@@ -247,8 +282,8 @@ async function inspectTemplate(template) {
     const trial = join(work, `trial.${extOf(template)}`);
     const { missing } = await fillFields(template, Object.fromEntries(listed.map((f) => [f, ''])), { output: trial, engine: 'file' });
     const found = new Set();
-    const add = (texts, place) => { for (const t of texts) for (const m of t.matchAll(PLACEHOLDER)) found.add(`${m[1]} (${place})`); };
-    if (isHwp(extOf(template))) hwpLeftovers(trial, listed, add);
+    const add = (texts, place) => { for (const t of texts) for (const m of t.matchAll(PLACEHOLDER)) found.add(LABEL[place]?.(m[1]) ?? `${m[1]} (${place})`); };
+    if (isHwp(extOf(template))) hwpLeftovers(trial, add);
     else await zipLeftovers(trial, add);
     return { fields: listed.filter((f) => !missing.includes(f)), unreachable: [...found] };
   } finally { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); }
@@ -282,7 +317,13 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
   template = resolve(template);
   outDir = resolve(outDir);
   const { fields, unreachable } = await inspectTemplate(template);
-  if (!fields.length && unreachable.length) throw fail('NO_FIELDS', `채울 수 있는 칸이 없어요. 이 자리의 칸은 채우지 못해요: ${unreachable.join(', ')}. 본문이나 표 안에 적어 주세요`);
+  if (!fields.length && unreachable.length) {
+    // 번역 사전은 목록을 옮기지 못하므로 하나만 적고 수를 알린다 (전체는 error.unreachable)
+    const [one] = unreachable;
+    throw Object.assign(fail('NO_FIELDS', unreachable.length === 1
+      ? `채울 수 있는 칸이 없어요. 이 자리의 칸은 채우지 못해요: ${one}. 본문이나 표 안에 적어 주세요`
+      : `채울 수 있는 칸이 없어요. ${one} 같은 자리(모두 ${unreachable.length}곳)의 칸은 채우지 못해요. 본문이나 표 안에 적어 주세요`), { unreachable });
+  }
   if (!fields.length) throw fail('NO_FIELDS', `이 양식에는 채울 칸이 없어요. 값이 들어갈 자리에 ${FIELD_EXAMPLE}처럼 적거나 한글 누름틀을 넣어 주세요`);
   const { columns, rows } = roster;
   if (!rows.length) throw fail('NO_ROWS', '명단에 만들 줄이 없어요. 첫 줄은 열 이름, 그 아래 줄부터 값이에요');
@@ -363,8 +404,8 @@ async function makeOne(plan, item) {
     const notes = [];
     if (out !== item.out) notes.push(`같은 이름의 파일이 이미 있어 ‘${basename(out)}’로 저장`);
     if (item.empty.length) notes.push(`값이 빈 칸: ${item.empty.join(', ')}`);
-    if (plan.unreachable.length) notes.push(`채우지 못하는 자리라 그대로 남았어요: ${plan.unreachable.join(', ')}`);
-    else if (r.unreached) notes.push(unreachedNote(r.unreached));
+    for (const where of plan.unreachable) notes.push(`채우지 못하는 자리라 그대로 남았어요: ${where}`);
+    if (!plan.unreachable.length && r.unreached) notes.push(unreachedNote(r.unreached));
     return { out, notes };
   } finally { drop(tmp); }
 }

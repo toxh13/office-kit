@@ -154,19 +154,6 @@ function fillInteger(tokens, digits, group) {
   return out.join('');
 }
 
-// 분모가 max 이하인 가장 가까운 분수: 엑셀처럼 연분수의 근사분수에서 고른다 (0.3 → 1/3)
-function nearest(x, max) {
-  let [p0, q0, num, den] = [0, 1, 1, 0];
-  for (let rest = x, i = 0; i < 40; i++) {
-    const a = Math.floor(rest + 1e-9); // 2.9999999999999973은 3
-    if (a * den + q0 > max) break;
-    [p0, q0, num, den] = [num, den, a * num + p0, a * den + q0];
-    if (rest - a < 1e-9) break;
-    rest = 1 / (rest - a);
-  }
-  return { num, den };
-}
-
 function fraction(n, tokens) {
   const slash = tokens.findIndex((t) => t.v === '/');
   const after = tokens.slice(slash + 1);
@@ -174,7 +161,13 @@ function fraction(n, tokens) {
   const max = 10 ** after.filter((t) => t.t === 'digit').length - 1;
   const whole = tokens.slice(0, slash).some((t) => t.v === ' ');
   const base = whole ? Math.floor(n) : 0;
-  const best = fixedDen ? { num: Math.round((n - base) * fixedDen), den: fixedDen } : nearest(n - base, max);
+  // 그 자릿수의 분모 가운데 가장 가까운 것
+  let best = { num: 0, den: 1, err: Infinity };
+  for (let den = fixedDen || 1; den <= (fixedDen || Math.min(max, 999)); den++) {
+    const num = Math.round((n - base) * den);
+    const err = Math.abs(n - base - num / den);
+    if (err < best.err - 1e-12) best = { num, den, err };
+  }
   const carry = whole && best.num === best.den;
   const w = base + (carry ? 1 : 0);
   if (!whole) return `${best.num}/${best.den}`;
