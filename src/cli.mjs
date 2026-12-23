@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sameFile } from './core/atomic.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(here, '..');
@@ -171,6 +172,11 @@ function intOpt(v, name, min) {
 const outOf = (opt, fallback) => {
   const out = opt.out ? resolve(opt.out) : fallback;
   if (out) mkdirSync(dirname(out), { recursive: true });
+  return out;
+};
+// 원본과 형식이 다른 결과(글·그림·보고서 …)를 원본 자리에 쓰지 않는다. 대소문자나 링크만 다른 같은 파일도 막는다
+const notSource = (out, ...sources) => {
+  if (sources.some((s) => sameFile(s, out))) throw new Error(`출력이 원본과 같은 파일이라 저장하지 않았습니다: ${out} — 다른 이름을 지정하세요`);
   return out;
 };
 const print = (s = '') => process.stdout.write(`${s}\n`);
@@ -381,8 +387,9 @@ async function editDoc(src, out, ops, opt) {
         }
       }
       mkdirSync(dirname(out), { recursive: true });
+      const note = h.lossNote(out);
       const how = h.saveChanges(src, out);
-      return { format, engine: 'rhwp', output: out, lines, notes: [], pages: h.pageCount, ...(how === 'same' ? { unchanged: true } : {}) };
+      return { format, engine: 'rhwp', output: out, lines, notes: note ? [note] : [], pages: h.pageCount, ...(how === 'same' ? { unchanged: true } : {}) };
     } finally { h.close(); }
   }
   mkdirSync(dirname(out), { recursive: true });
@@ -494,7 +501,9 @@ const COMMANDS = {
   async text([file], opt) {
     need([file], 1, 'text <파일> [--out 파일]');
     const { readDocument, TRACKED_NOTE } = await core();
-    const doc = await readDocument(fileArg(file), { engine: opt.engine });
+    const src = fileArg(file);
+    if (opt.out) notSource(resolve(opt.out), src);
+    const doc = await readDocument(src, { engine: opt.engine });
     if (doc.tracked) console.error(`※ ${TRACKED_NOTE}`);
     if (doc.aside?.length) console.error(`※ 본문 밖의 글은 뺐습니다: ${doc.aside.map((a) => a.where).join(', ')}`);
     if (opt.out) { writeFileSync(outOf(opt), doc.text, 'utf8'); print(`저장: ${resolve(opt.out)} (${doc.text.length}자)`); }
@@ -518,6 +527,7 @@ const COMMANDS = {
     const r = await fillFields(src, vals, { output: outOf(opt, src), engine: opt.engine });
     print(`채움: ${r.filled.join(', ') || '없음'}`);
     if (r.missing.length) print(`못 찾음: ${r.missing.join(', ')}`);
+    if (r.note) print(`참고: ${r.note}`);
     if (r.unreached) print(`※ ${unreachedNote(r.unreached)}`);
     print(`저장: ${r.output}`);
   },
@@ -529,6 +539,7 @@ const COMMANDS = {
     const src = fileArg(file);
     const r = await replaceText(src, [[find, repl]], { output: outOf(opt, src), engine: opt.engine });
     print(`${r.count}곳 바꿈 (${r.engine})`);
+    if (r.note) print(`참고: ${r.note}`);
     if (r.unreached) print(`※ ${unreachedNote(r.unreached)}`);
     print(`${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
   },
@@ -548,6 +559,7 @@ const COMMANDS = {
     const { items, truncated } = b.collectHwpFiles(paths.map((p) => resolve(p)));
     if (!items.length) throw new Error('바꿀 한글(.hwp) 파일을 찾지 못했습니다');
     const outDir = opt.out ? resolve(opt.out) : undefined;
+    if (opt.report) notSource(resolve(opt.report), ...items.map((x) => x.src));
     print(`한글 → HWPX ${items.length}개${truncated ? ` (파일이 많아 앞 ${items.length}개만)` : ''}${outDir ? ` → ${outDir}` : ''}`);
     const r = await b.convertHwpBatch(items, {
       outDir, overwrite: !!opt.overwrite,
@@ -606,7 +618,7 @@ const COMMANDS = {
       print('가린 사본을 만들려면 --mask');
       return;
     }
-    const out = opt.out ? resolve(opt.out) : m.maskedPathFor(src);
+    const out = notSource(opt.out ? resolve(opt.out) : m.maskedPathFor(src), src);
     if (existsSync(out) && !opt.overwrite) throw new Error(`이미 있는 파일입니다: ${out} (덮어쓰려면 --overwrite)`);
     const r = await m.maskDocument(src, { output: out, types });
     if (opt.json) { print(JSON.stringify(r, null, 2)); return; }
@@ -642,7 +654,7 @@ const COMMANDS = {
     const { convertDocument } = await core();
     const src = fileArg(input);
     const out = resolve(output);
-    if (src.toLowerCase() === out.toLowerCase()) throw new Error('입력과 다른 출력 경로를 지정하세요');
+    notSource(out, src);
     mkdirSync(dirname(out), { recursive: true });
     const r = await convertDocument(src, out);
     print(`변환 완료 (${ENGINE_NAME[r.engine] ?? r.engine}${r.pages ? `, ${r.pages}쪽` : ''}): ${r.output}`);
@@ -653,7 +665,7 @@ const COMMANDS = {
     need([manuscript, output].filter(Boolean), 2, 'new <원고.md> <출력>');
     const { createDocument } = await core();
     const md = await readTextFile(fileArg(manuscript));
-    const out = resolve(output);
+    const out = notSource(resolve(output), fileArg(manuscript));
     if (existsSync(out) && !opt.force) throw new Error(`이미 있는 파일입니다: ${out} (덮어쓰려면 --force)`);
     mkdirSync(dirname(out), { recursive: true });
     await createDocument(out, md);
@@ -665,6 +677,7 @@ const COMMANDS = {
     if (!/^\d+$/.test(page)) throw new Error(`쪽 번호는 1 이상의 정수여야 합니다: ${page}`);
     const { pageImage } = await import('./core/render.mjs');
     const src = fileArg(file);
+    if (opt.out) notSource(resolve(opt.out), src);
     const r = await pageImage(src, Number(page), { dpi: opt.dpi ? Number(opt.dpi) : undefined });
     const out = outOf(opt) ?? resolve(`${basename(src, extname(src))}-p${r.page}.png`);
     writeFileSync(out, r.png);
