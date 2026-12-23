@@ -2,12 +2,13 @@
 //   app  엔진: 설치된 Excel (COM, scripts/com/excel-ops.ps1) — 모든 작업, 원본 그대로
 //   file 엔진: exceljs (Excel 없이) — 표에서 ○인 작업만. 보존하지 못하는 내용(차트·피벗 등)이 있으면 고치지 않는다
 // 작업은 순서대로 모두 적용한 뒤 한 번만 저장한다. 하나라도 실패하면 아무것도 저장하지 않는다.
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { comCall, comAvailableFor, probe } from './com.mjs';
+import { writeFileAtomic } from './atomic.mjs';
 import { decodeBytes, encodeBytes, guessSeparator } from './csvtext.mjs';
 import { parseCsv } from './officefile.mjs';
 import { assertTrustedForApp, isFromInternet } from './index.mjs';
@@ -2493,12 +2494,7 @@ async function postProcess(st, buf) {
 }
 
 function atomicWrite(output, buf) {
-  const tmp = join(dirname(output), `.~${basename(output)}.${process.pid}.${Date.now()}.tmp`);
-  try {
-    writeFileSync(tmp, buf);
-    renameSync(tmp, output);
-  } catch (e) {
-    rmSync(tmp, { force: true });
+  try { writeFileAtomic(output, buf); } catch (e) {
     if (e.code === 'EBUSY' || e.code === 'EPERM' || e.code === 'EACCES') throw new Error(`파일이 다른 프로그램에서 열려 있거나 쓰기 권한이 없어 저장하지 못했습니다: ${output}`);
     throw e;
   }

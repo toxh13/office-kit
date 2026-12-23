@@ -55,6 +55,13 @@ describe('링크', () => {
   });
 });
 
+test('아주 긴 파일 이름으로도 저장됨 (임시 파일 이름이 255자를 넘지 않게)', async () => {
+  const src = await book([{ name: '자료', data: row(1, num('A1', 1)) }]);
+  const out = tmp.path(`${'가'.repeat(240)}.xlsx`);
+  await excelEdit(src, [set()], { output: out, engine: 'file' });
+  assert.match(await sheet(out), /r="Z9"/);
+});
+
 describe('메모', () => {
   const shape = (id, r, c, w) => `<v:shape id="_x0000_s${id}" type="#_x0000_t202" style="width:${w}pt;height:50pt"><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:Anchor>${c + 1}, 15, ${r}, 2, ${c + 3}, 15, ${r + 4}, 4</x:Anchor><x:Row>${r}</x:Row><x:Column>${c}</x:Column></x:ClientData></v:shape>`;
   const make = () => book([{
