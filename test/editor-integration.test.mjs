@@ -1423,8 +1423,15 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     await sleep(200);
     assert.equal(editorViews().length, nViews);
     assert.equal(tabList().tabs.length, nTabs);
-    const temp = (await import('node:path')).dirname(join(ud, 'converted'));
-    void temp;
+    // AI에게는 임시 사본을 고치게 하되, 새로 만드는 파일은 원본 폴더에 두게 한다 (임시 폴더는 곧 지워진다)
+    const sent = await call('ai:send', { prompt: '고쳐줘', editorOk: true });
+    assert.equal(sent.ok, true, sent.error);
+    assert.ok(await until(() => lastSent('ai:event', (e) => e.type === 'end')));
+    const tg = globalThis.__okTargets.at(-1);
+    assert.ok(tg.edit.startsWith(join(ud, 'converted')), tg.edit);
+    assert.equal(tg.outDir, docs);
+    assert.equal(tg.zone3, false);
+    assert.equal(globalThis.__okChats.at(-1).outDir, docs);
     // 첫 저장: 원본 옆 '명단.xlsx'를 고르게 하고, 그 파일을 편집하는 창이 된다
     const target = join(docs, '명단.xlsx');
     fake.saveDialogAnswers.push({ canceled: false, filePath: target });

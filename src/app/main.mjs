@@ -2268,7 +2268,9 @@ async function start() {
       }
     }
     // 인터넷에서 받은 파일: 재료와 고칠 문서 자체(인터넷에서 받은 한글 문서 등) 모두 (D15 — 폴더 읽기 없이 파일 단위)
-    const zone3Keys = [...(edit && core.isFromInternet(edit) ? [edit] : []), ...read.filter((p) => core.isFromInternet(p))].map(key);
+    // 옛 형식에서 바꿔 연 문서는 원본도 본다 (임시 사본에는 인터넷 표시가 없다)
+    const original = edit ? editors?.originalOf?.(edit) ?? null : null;
+    const zone3Keys = [...(edit && (core.isFromInternet(edit) || (original && core.isFromInternet(original))) ? [edit] : []), ...read.filter((p) => core.isFromInternet(p))].map(key);
     const zone3 = zone3Keys.length > 0;
     const gen = restoreGen.get(k) ?? 0;
     const ai = await loadAi();
@@ -2296,7 +2298,9 @@ async function start() {
     //     고치기는 그 문서와 새로 만든 파일만 (다른 파일은 덮어쓰지 않음)
     //   인터넷 재료가 있으면 ① 대신 문서 파일 하나만 읽는다 (폴더 통째 읽기 없음)
     //   재료 전용(고칠 문서 없음)이면 재료 파일만 읽고, 출력 폴더에 새 파일만 만든다
-    const target2 = edit ? { edit, read, zone3 } : { edit: null, read, outDir: out, zone3 };
+    //   바꿔 연 문서: 고치기는 임시 사본, 새 파일은 원본 폴더에 (임시 폴더는 닫으면 지워진다)
+    const newDir = original ? dirname(original) : null;
+    const target2 = edit ? { edit, read, zone3, ...(newDir ? { outDir: newDir } : {}) } : { edit: null, read, outDir: out, zone3 };
     const mcp = { ...base, env: { ...(base.env ?? {}), ...ai.aiMcpEnv(target2, { comPidDir }) } };
     // AI가 고치기 전 상태를 버전으로 남긴다 (대화 한 번마다. 내용이 같으면 있던 것을 다시 씀)
     // → 끝날 때 이 버전과 다르면 화면에 '바뀐 내용 보기 · 이 대화 전으로 되돌리기'를 띄운다. 고칠 문서가 없으면 남기지 않는다
@@ -2332,7 +2336,7 @@ async function start() {
         provider: selected, prompt, sessionId: sess?.provider === selected ? sess.sessionId : undefined,
         // 대화 기록은 같은 작업 폴더에서만 이어지므로 ai.mjs의 고정 폴더를 쓴다
         cwd: typeof ai.defaultWorkspace === 'function' ? ai.defaultWorkspace() : join(userData, 'ai'),
-        filePath: edit, materials: read, outDir: edit ? null : out, mcp, model, onEvent, lang: i18n.lang,
+        filePath: edit, materials: read, outDir: edit ? newDir : out, mcp, model, onEvent, lang: i18n.lang,
       });
     } catch (err) {
       // 대화를 시작하지 못했으면 만든 PID 폴더도 남기지 않는다

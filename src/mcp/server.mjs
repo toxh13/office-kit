@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // server.mjs — office-kit MCP 서버 (stdio). Claude/Codex가 문서 도구를 쓰게 한다.
 // stdout은 프로토콜 전용이므로 로그는 모두 stderr로 보낸다.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,6 +39,9 @@ const abs = (p) => resolve(process.cwd(), String(p).trim().replace(/^"(.*)"$/, '
 // 기존 파일은 overwrite=true여도 덮어쓰지 않는다 — 이 서버가 이번에 새로 만든 파일만 다시 고칠 수 있다
 // (문서 속 지시문에 휘둘린 AI가 같은 폴더의 다른 문서를 백업 없이 망가뜨리지 못하게). "[]"은 재료만 넘긴 대화 = 기존 파일 모두 잠금
 const createdHere = new Set();
+// 도구 한 번이 새로 만들려는 파일. 도구가 성공해야 createdHere로 옮긴다
+// (실패한 이름을 남기면 나중에 사용자가 그 이름으로 만든 파일을 덮어쓸 수 있다)
+const creating = new AsyncLocalStorage();
 const keyOfPath = (p) => (process.platform === 'win32' ? realOf(p).toLowerCase() : realOf(p));
 
 /**
@@ -91,7 +95,7 @@ function realOf(p) {
   try { cur = realpathSync.native(cur); } catch {}
   return join(cur, ...rest);
 }
-const inside = (p, root) => { const r = relative(root, p); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); };
+const inside = (p, root) => { const r = relative(root, p); return r === '' || (!/^\.\.(?:[\\/]|$)/.test(r) && !isAbsolute(r)); };
 
 // 값: JSON 배열(앱이 넘김 — 폴더 이름에 ;가 있어도 갈라지지 않게) 또는 경로 구분자(;)로 이은 글
 function rawListOf(name, env = process.env) {
@@ -140,19 +144,21 @@ function outPath(output, { source, allow, overwrite = false }) {
   const ext = extOf(full);
   if (!allow.has(ext)) throw new Error(`.${ext || '(확장자 없음)'} 파일로는 저장할 수 없습니다 (가능: ${[...allow].join(', ')})`);
   const roots = writeRoots();
-  if (roots.length && !roots.some((r) => inside(realOf(full), r))) {
+  const editable = rootsOf('OFFICEKIT_EDIT_FILES');
+  const mayEdit = editable.some((f) => keyOfPath(f) === keyOfPath(full));
+  // 앱이 고치라고 넘긴 문서는 저장 폴더 밖이어도 된다 (옛 형식에서 바꿔 연 임시 사본)
+  if (roots.length && !mayEdit && !roots.some((r) => inside(realOf(full), r))) {
     throw new Error(`이 대화에서는 다음 폴더 안에만 저장할 수 있습니다: ${roots.join(', ')} (요청한 경로: ${full})`);
   }
-  const editable = rootsOf('OFFICEKIT_EDIT_FILES');
   const exists = existsSync(full);
-  if (editLocked() && exists && !editable.some((f) => keyOfPath(f) === keyOfPath(full)) && !createdHere.has(keyOfPath(full))) {
+  if (editLocked() && exists && !mayEdit && !createdHere.has(keyOfPath(full))) {
     throw new Error(`이 대화에서는 열린 문서와 이번에 새로 만든 파일만 고칠 수 있습니다. 다른 파일은 덮어쓰지 않으니 새 이름으로 저장하세요: ${full}`);
   }
   if (exists && !(source && samePath(full, source)) && !overwrite) {
     throw new Error(`이미 있는 파일입니다: ${full} (덮어쓰려면 overwrite=true)`);
   }
   mkdirSync(dirname(full), { recursive: true });
-  if (editLocked() && !exists) createdHere.add(keyOfPath(full));
+  if (editLocked() && !exists) creating.getStore()?.add(full);
   return full;
 }
 
@@ -213,7 +219,12 @@ const json = (o) => JSON.stringify(o, null, 2);
 // 실패는 isError + 한국어 메시지로 돌려준다
 function tool(fn) {
   return async (...args) => {
-    try { return await fn(...args); } catch (e) {
+    const made = new Set();
+    try {
+      const res = await creating.run(made, () => fn(...args));
+      if (!res?.isError) for (const f of made) if (existsSync(f)) createdHere.add(keyOfPath(f));
+      return res;
+    } catch (e) {
       log('도구 오류:', process.env.OFFICEKIT_DEBUG ? e?.stack ?? e : koreanError(e));
       return { content: [{ type: 'text', text: `오류: ${koreanError(e)}` }], isError: true };
     }
@@ -566,7 +577,8 @@ export function createServer() {
     const dir = outDir ? abs(outDir) : undefined;
     // 이름이 겹쳐 번호를 붙인 것까지 최종 저장 경로를 모두 먼저 확인한다 (하나라도 안 되면 시작하지 않는다)
     const plan = planBatchOutputs(items, dir);
-    for (const p of plan) outPath(p.out, { allow: new Set(['hwpx']), overwrite: true });
+    // 덮어쓰지 않을 때 이미 있는 결과는 건너뛰므로 확인하지 않는다 (하나 때문에 전체가 막히지 않게)
+    for (const p of plan) if (overwrite || !existsSync(p.out)) outPath(p.out, { allow: new Set(['hwpx']), overwrite: true });
     const reportPath = report ? outPath(report, { allow: new Set(['csv']), overwrite }) : null;
     const r = await convertHwpBatch(items, { outDir: dir, overwrite, plan });
     let reportError = '';
