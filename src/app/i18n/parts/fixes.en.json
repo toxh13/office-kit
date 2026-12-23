@@ -322,5 +322,6 @@
  "{0}장을 만들었어요": "{0} documents were created",
  "PDF {0}개는 만들지 못했어요": "{0} PDFs could not be created",
  "지금 고친 내용을 사본으로 남기지 못했습니다. 잠시 뒤 다시 하거나 먼저 저장하세요.": "Your current edits could not be kept as a copy. Try again in a moment, or save first.",
- "이전 자동 저장 사본을 옮기지 못해 자동 저장하지 않았습니다.": "Autosave was skipped because the earlier autosaved copy could not be moved."
+ "이전 자동 저장 사본을 옮기지 못해 자동 저장하지 않았습니다.": "Autosave was skipped because the earlier autosaved copy could not be moved.",
+ "설정 파일을 읽지 못해 바꾸지 않았습니다. 잠시 뒤 다시 하세요.": "The settings file could not be read, so nothing was changed. Try again in a moment."
 }

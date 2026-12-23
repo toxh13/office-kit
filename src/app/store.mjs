@@ -65,14 +65,14 @@ export function writeJsonAtomic(path, data) {
 /**
  * JSON 읽기. 없으면 fallback. 깨졌거나 모양(배열·객체)이 fallback과 다르면 <파일>.bad로 남기고
  * salvage(원문) 또는 fallback — 그대로 두면 다음 저장이 덮어써 되살릴 수 없다.
- * 잠겨서 못 읽는 것은 몇 번 다시 해 보고 strict면 던진다 (빈 것으로 알고 덮어쓰지 않게)
+ * 잠겨서 못 읽는 것은 tries번 해 보고(5번에 약 0.3초) strict면 던진다 (빈 것으로 알고 덮어쓰지 않게)
  */
-function readJson(path, fallback, { salvage, strict = false } = {}) {
+function readJson(path, fallback, { salvage, strict = false, tries = 5 } = {}) {
   let raw;
   for (let i = 0; ; i++) {
     try { raw = readFileSync(path, 'utf8').replace(/^\uFEFF/, ''); break; } catch (err) {
       if (err?.code === 'ENOENT') return fallback;
-      if (i >= 4) { if (strict) throw err; return fallback; }
+      if (i >= tries - 1) { if (strict) throw err; return fallback; }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30 * (i + 1));
     }
   }
@@ -155,23 +155,49 @@ function cleanOfficeState(raw) {
 export function createSettings(dir) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'settings.json');
-  let data = migrate({ ...DEFAULT_SETTINGS, ...readJson(file, {}) });
+  let data = migrate({ ...DEFAULT_SETTINGS });
+  // 한 번이라도 읽었는가 (파일이 없는 것도 읽은 것). 백신·동기화가 잡고 있어 못 읽었으면 우선 기본값으로 뜨되 읽을 때까지 쓰지 않는다:
+  // 기본값 위에 쓰면 최근 파일·고정·세션이 모두 사라진다
+  let loaded = false;
+  let triedAt = 0;
+  const load = (tries) => {
+    data = migrate({ ...DEFAULT_SETTINGS, ...readJson(file, {}, { strict: true, tries }) });
+    loaded = true;
+  };
+  try { load(14); } catch (err) { console.error('[settings] 설정 파일을 읽지 못했습니다:', err?.message ?? err); triedAt = Date.now(); } // 약 3초까지 기다린다
+  /** 시작 뒤에 늦게 읽었을 때 */
+  const loadLate = (tries) => {
+    load(tries);
+    // 시작할 때 못 한 promoteCrashed(tab-session.mjs): 확정 못 한 세션을 지금 세션으로 덮기 전에 지난 세션으로
+    const s = data.tabSession;
+    if (s?.finalized === false && s.explorer === false) data.lastTabSession = s;
+  };
+  const read = () => {
+    if (!loaded && Date.now() - triedAt > 1000) { try { loadLate(1); } catch { triedAt = Date.now(); } }
+    return data;
+  };
+  /** 바꾸기 전에 부른다: 아직 못 읽었으면 다시 읽고, 그래도 안 되면 던진다 */
+  const needLoaded = () => {
+    if (loaded) return;
+    try { loadLate(5); } catch (err) { throw new Error('설정 파일을 읽지 못해 바꾸지 않았습니다. 잠시 뒤 다시 하세요.', { cause: err }); }
+  };
 
   const save = () => writeJsonAtomic(file, data);
   return {
     file,
-    get: (key) => (key ? data[key] : { ...data }),
+    get: (key) => (key ? read()[key] : { ...read() }),
     /** 일부만 바꾸기 */
-    set(patch) { data = { ...data, ...patch }; save(); return { ...data }; },
+    set(patch) { needLoaded(); data = { ...data, ...patch }; save(); return { ...data }; },
 
     // ── 최근 파일 ───────────────────────────────────────
     /** 고정한 것이 먼저, 그다음 최근에 연 것 */
     recent() {
-      const list = data.recent.map((r) => ({ ...r, pinned: r.pinned === true, name: basename(r.path), exists: existsSync(r.path) }));
+      const list = read().recent.map((r) => ({ ...r, pinned: r.pinned === true, name: basename(r.path), exists: existsSync(r.path) }));
       return [...list.filter((r) => r.pinned), ...list.filter((r) => !r.pinned)];
     },
     /** 연 문서를 맨 앞에 (고정은 그대로). 고정 안 한 것은 최근 RECENT_MAX개, 고정은 PINNED_MAX개까지 */
     addRecent(path) {
+      needLoaded();
       const old = data.recent.find((r) => samePath(r.path, path));
       const all = [{ path, openedAt: Date.now(), ...(old?.pinned ? { pinned: true } : {}) }, ...data.recent.filter((r) => !samePath(r.path, path))];
       data.recent = keepWithin(all);
@@ -179,6 +205,7 @@ export function createSettings(dir) {
     },
     /** 목록에 고정 · 풀기 (목록에 없으면 넣는다) */
     pinRecent(path, on) {
+      needLoaded();
       let list = data.recent;
       if (!list.some((r) => samePath(r.path, path))) list = [{ path, openedAt: Date.now() }, ...list];
       if (on && list.filter((r) => r.pinned && !samePath(r.path, path)).length >= PINNED_MAX) throw new Error(`고정은 ${PINNED_MAX}개까지 할 수 있어요`);
@@ -190,15 +217,15 @@ export function createSettings(dir) {
       data.recent = keepWithin(list);
       save();
     },
-    removeRecent(path) { data.recent = data.recent.filter((r) => !samePath(r.path, path)); save(); },
+    removeRecent(path) { needLoaded(); data.recent = data.recent.filter((r) => !samePath(r.path, path)); save(); },
     /** 지우기: 고정한 것은 남긴다 */
-    clearRecent() { data.recent = data.recent.filter((r) => r.pinned); save(); },
+    clearRecent() { needLoaded(); data.recent = data.recent.filter((r) => r.pinned); save(); },
 
     // ── Office 편집기 설정 (편집 창의 editor:state) ─────────
     /** 값 하나 → 값(사본) | null */
     officeGet(key) {
       if (typeof key !== 'string' || !OFFICE_STATE_KEY.test(key)) return null;
-      const all = data.officeEditor.settings;
+      const all = read().officeEditor.settings;
       return Object.hasOwn(all, key) ? structuredClone(all[key]) : null;
     },
     /**
@@ -207,6 +234,7 @@ export function createSettings(dir) {
      */
     officeSet(key, value) {
       if (typeof key !== 'string' || !OFFICE_STATE_KEY.test(key)) throw new Error('잘못된 설정 이름입니다');
+      needLoaded();
       const all = data.officeEditor.settings;
       const entries = Object.entries(all).filter(([k]) => k !== key);
       if (value === null || value === undefined) {
