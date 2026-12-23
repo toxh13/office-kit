@@ -674,6 +674,7 @@
  "방향은 portrait 또는 landscape여야 합니다: {0}": "Orientation must be portrait or landscape: {0}",
  "배경·목표·추진 일정·예산": "Background · goals · schedule · budget",
  "배분": "Distributed",
+ "배열 수식 {0}의 일부만 바꿀 수 없습니다 — 배열 전체를 함께 지우거나 먼저 clear로 지우세요": "Cannot change part of the array formula {0} — delete the whole array together or clear it first",
  "배열이 올바르지 않습니다": "Invalid array",
  "배치": "Layout",
  "백업": "Backup",
