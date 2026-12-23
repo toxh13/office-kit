@@ -14,12 +14,34 @@ function tokenMaker(avoid) {
   return () => Array.from({ length: LENGTH }, () => free[randomInt(free.length)]).join('');
 }
 
-// find가 넣은 글(put)의 전부나 일부에 걸릴 수 있는지: 한쪽이 다른 쪽을 품거나 끝과 앞이 겹칠 때
-function touches(find, put) {
-  if (!put) return false;
-  if (find.includes(put) || put.includes(find)) return true;
-  for (let k = 1; k < Math.min(find.length, put.length); k++) if (put.endsWith(find.slice(0, k)) || find.endsWith(put.slice(0, k))) return true;
-  return false;
+// 쌍마다: 넣은 글(put)의 전부나 일부에 뒤 쌍의 찾을 말(find)이 걸릴 수 있는지 — 한쪽이 다른 쪽을 품거나 끝과 앞이 겹칠 때.
+// 쌍이 수천 개여도 빠르게, 뒤에서부터 찾을 말의 앞토막·끝토막을 모아 두고 견준다
+function touched(pairs) {
+  const longest = Math.max(0, ...pairs.map(([, put]) => put.length));
+  const finds = new Map(); // 길이 → 그 길이의 찾을 말들
+  const heads = new Set(); const tails = new Set();
+  const all = pairs.map(([find]) => find);
+  // 찾을 말들을 이어 붙인 글에서 put을 품은 것 찾기: 어느 말 안에 온전히 든 것만
+  const starts = []; let joined = '';
+  for (const f of all) { starts.push(joined.length); joined += `${f}\u0000`; }
+  const inside = (put, from) => {
+    if (!put.includes('\u0000')) return joined.indexOf(put, starts[from] ?? joined.length) >= 0;
+    return all.slice(from).some((f) => f.includes(put));
+  };
+  const out = pairs.map(() => false);
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const [find, put] = pairs[i];
+    if (put) {
+      let hit = inside(put, i + 1);
+      for (let k = 1; !hit && k < put.length; k++) hit = heads.has(put.slice(-k)) || tails.has(put.slice(0, k));
+      for (const [len, set] of finds) for (let k = 0; !hit && k + len <= put.length; k++) hit = set.has(put.slice(k, k + len));
+      out[i] = hit;
+    }
+    if (!finds.has(find.length)) finds.set(find.length, new Set());
+    finds.get(find.length).add(find);
+    for (let k = 1; k < Math.min(find.length, longest); k++) { heads.add(find.slice(0, k)); tails.add(find.slice(-k)); }
+  }
+  return out;
 }
 
 /**
@@ -28,7 +50,8 @@ function touches(find, put) {
  */
 export function planPairs(pairs) {
   let make;
-  const tokens = pairs.map(([, put], i) => (pairs.slice(i + 1).some(([find]) => touches(find, put)) ? (make ??= tokenMaker(pairs.flat().join('')))() : null));
+  const hot = touched(pairs);
+  const tokens = pairs.map((_, i) => (hot[i] ? (make ??= tokenMaker(pairs.flat().join('')))() : null));
   const back = pairs.flatMap(([, put], i) => (tokens[i] ? [{ i, pair: [tokens[i], put] }] : []));
   return {
     pairs: [...pairs.map(([find, put], i) => [find, tokens[i] ?? put]), ...back.map((b) => b.pair)],

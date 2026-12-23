@@ -81,3 +81,20 @@ test('엑셀: 병합돼 가려진 셀에는 쓰지 않고 보이는 셀을 알�
   await setCells(p, { A1: '새 제목', B1: '' }, FILE);
   assert.equal((await readDocument(p, FILE)).sheets[0].rows[0][0], '새 제목');
 });
+
+test('임시 표: 쌍이 수천 개여도 빠르고, 하나씩 견준 것과 같다', () => {
+  const touches = (find, put) => !!put && (find.includes(put) || put.includes(find)
+    || Array.from({ length: Math.min(find.length, put.length) }, (_, k) => k).slice(1).some((k) => put.endsWith(find.slice(0, k)) || find.endsWith(put.slice(0, k))));
+  let seed = 7;
+  const word = (min) => Array.from({ length: min + (seed = (seed * 48271) % 2147483647) % 4 }, () => '가나다라 \u0000'[(seed = (seed * 48271) % 2147483647) % 6]).join('');
+  for (let round = 0; round < 300; round++) {
+    const pairs = Array.from({ length: 6 }, () => [word(1), word(0)]);
+    const want = pairs.map(([, put], i) => pairs.slice(i + 1).some(([find]) => touches(find, put)));
+    const plan = planPairs(pairs);
+    assert.deepEqual(pairs.map(([, put], i) => plan.pairs[i][1] !== put), want, JSON.stringify(pairs));
+  }
+  const many = Array.from({ length: 3000 }, (_, i) => [`항목 ${i}번 이름과 설명이 조금 긴 말`, `바꾼 ${i}번 이름과 설명이 조금 긴 값`]);
+  const t = performance.now();
+  planPairs(many);
+  assert.ok(performance.now() - t < 1000, `${performance.now() - t}ms`);
+});
