@@ -2,10 +2,10 @@
 // 쓰기는 ZIP 안의 XML을 직접 고친다 (차트·그림·매크로 등 모르는 부분은 그대로 남긴다).
 // xlsx 읽기는 exceljs를 쓴다.
 import { readFileSync } from 'node:fs';
-import { basename, extname } from 'node:path';
+import { basename, extname, resolve } from 'node:path';
 import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
-import { writeFileAtomic } from './atomic.mjs';
+import { copyFileAtomic, writeFileAtomic } from './atomic.mjs';
 import { cleanText } from './text.mjs';
 
 const ENT = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" };
@@ -37,6 +37,12 @@ export async function saveZip(zip, output) {
     }
     throw e;
   }
+}
+
+// 바뀐 것이 없으면 원본을 다시 쓰지 않는다 (다른 이름이면 그대로 복사)
+async function saveChanged(zip, path, output, changed) {
+  if (changed) return saveZip(zip, output);
+  if (resolve(path).toLowerCase() !== resolve(output).toLowerCase()) copyFileAtomic(path, output);
 }
 
 function numbered(zip, re) {
@@ -314,12 +320,13 @@ const PPTX_TEXT = { block: 'a:p', text: 'a:t', sep: 'a:br', newline: pptxNewline
 async function replaceInZip(path, files, spec, pairs, output) {
   const zip = await loadZip(path);
   const counts = pairs.map(() => 0);
+  let changed = false;
   for (const f of await files(zip, path)) {
     const r = replaceInXml(await zip.file(f).async('string'), spec, pairs);
     r.counts.forEach((n, i) => { counts[i] += n; });
-    if (r.changed) zip.file(f, r.xml);
+    if (r.changed) { zip.file(f, r.xml); changed = true; }
   }
-  await saveZip(zip, output);
+  await saveChanged(zip, path, output, changed);
   return counts;
 }
 
@@ -390,7 +397,8 @@ async function replaceInXlsx(path, pairs, output) {
   const sheets = (await xlsxSheets(zip, path)).filter((s) => s.kind === 'worksheet' && s.part && zip.file(s.part));
   const xmls = await Promise.all(sheets.map((s) => zip.file(s.part).async('string')));
   const counts = pairs.map(() => 0);
-  const add = (r) => r.counts.forEach((n, i) => { counts[i] += n; });
+  let changed = false;
+  const add = (r) => { r.counts.forEach((n, i) => { counts[i] += n; }); changed ||= r.changed; };
   const sst = 'xl/sharedStrings.xml';
   if (zip.file(sst)) {
     const xml = await zip.file(sst).async('string');
@@ -408,7 +416,7 @@ async function replaceInXlsx(path, pairs, output) {
     if (r.changed) zip.file(s.part, r.xml);
   });
   if (counts.some(Boolean)) await forceRecalc(zip, path);
-  await saveZip(zip, output);
+  await saveChanged(zip, path, output, changed);
   return counts;
 }
 

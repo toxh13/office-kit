@@ -9,7 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import {
   readDocument, documentInfo, listFields, fillFields, replaceText, setCells, convertDocument,
-  createDocument, probe, Hwp, extOf, kindOf, isHwp, OPENABLE_EXTS, hwpPdfStatus, isFromInternet, UNTRUSTED_APP_MESSAGE, unreachedNote,
+  createDocument, probe, Hwp, TRACKED_NOTE, extOf, kindOf, isHwp, OPENABLE_EXTS, hwpPdfStatus, isFromInternet, UNTRUSTED_APP_MESSAGE, unreachedNote,
 } from '../core/index.mjs';
 import { PLACEHOLDER } from '../core/officefile.mjs';
 import { pageImage } from '../core/render.mjs';
@@ -353,6 +353,7 @@ export function createServer() {
       `글자 ${offset}~${end} / 전체 ${total}자${more ? ` — 아직 남음. 다음: offset=${end}` : doc.truncated ? '' : doc.aside?.length ? ' (본문 끝까지 읽음)' : ' (끝까지 읽음)'}`,
     ];
     if (doc.scanned) lines.push('(이 PDF는 글자가 거의 없습니다 — 스캔한 문서일 수 있습니다. office_page_image로 쪽 그림을 보고 읽으세요)');
+    if (doc.tracked) lines.push(`(${TRACKED_NOTE})`);
     // 엑셀 프로그램으로 읽은 큰 시트는 앞부분만 온다
     if (doc.truncated && doc.sheets) {
       lines.push(`(잘림: 문서가 커서 일부만 읽었습니다 — ${(doc.sheets ?? []).filter((s) => s.truncated)
@@ -419,7 +420,7 @@ export function createServer() {
   }, tool(async ({ path, replacements, output, overwrite = false, engine = 'auto' }) => {
     const full = mustExist(path);
     const r = await replaceText(full, replacements, { output: outPath(output, { source: full, allow: EDIT_EXTS, overwrite }), engine });
-    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}${r.unreached ? `\n주의: ${unreachedNote(r.unreached)}` : ''}\n저장: ${r.output}`);
+    return text(`${r.count}곳 바꿈 (엔진: ${r.engine})${r.count === 0 ? ' — 찾는 글자가 없습니다' : ''}${r.unreached ? `\n주의: ${unreachedNote(r.unreached)}` : ''}\n${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
   }));
 
   server.registerTool('office_set_cells', {

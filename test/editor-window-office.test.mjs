@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import { makeFakeElectron } from './helpers/fake-electron.mjs';
+import { deleted, makeHwpx } from './helpers/hwpx.mjs';
 import { createTabWindow } from '../src/app/tab-window.mjs';
 import { createBlankDocument } from '../src/core/create.mjs';
 import {
@@ -239,7 +240,21 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     assert.equal(doc.value.kind, 'hwp');
     assert.ok(doc.value.studioUrl);
     assert.equal(doc.value.appUrl, undefined);
+    assert.equal(doc.value.notice, undefined);
     hw.wc.close();
+    // 변경 추적이 든 HWPX: 읽기 전용 + 알림, 저장하면 거절하고 파일은 그대로
+    const tracked = await makeHwpx(join(base, '추적.hwpx'), { body: deleted('지운 글') });
+    const before = readFileSync(tracked);
+    await mgr.openEditor(tracked);
+    const tw = h.tabs().at(-1);
+    const td = await call(tw, 'editor:get-document');
+    assert.equal(td.value.readOnly, true);
+    assert.match(td.value.notice, /변경 추적/);
+    const saved = await call(tw, 'editor:save', new Uint8Array(before));
+    assert.equal(saved.ok, false);
+    assert.match(saved.error, /변경 추적/);
+    assert.deepEqual(readFileSync(tracked), before);
+    tw.wc.close();
   });
 
   await t.test('보낸 쪽 확인: host 최상위 틀 + /office-host/ 경로만', async () => {

@@ -196,6 +196,7 @@ const leftText = (n) => (n ? ` (${unreachedNote(n)})` : '');
  * ctx.resolvePath: 그림 경로를 절대 경로로 (MCP 서버는 작업 폴더 기준)
  */
 export function applyHwpOp(h, op, { resolvePath = (p) => resolve(p) } = {}) {
+  if (op.op !== 'replace' && op.op !== 'fill') h.dirty = true; // 이 둘은 실제로 바꿨을 때만
   switch (op.op) {
     case 'add_paragraph': h.addParagraph(op.text, op.style ?? {}); return `문단 추가: ${op.text.slice(0, 40)}`;
     case 'add_heading': h.addHeading(op.text, op.level ?? 1); return `제목${op.level ?? 1} 추가: ${op.text.slice(0, 40)}`;
@@ -474,9 +475,9 @@ export function register(server, ctx) {
             throw new Error(`${i + 1}번째 작업(${op.op}) 실패: ${koreanError(e)} — 저장하지 않았습니다`);
           }
         }
-        h.save(out);
+        const how = h.saveChanges(full, out);
         saved = true;
-        done.push(`저장: ${out} (${h.pageCount}쪽)`);
+        done.push(how === 'same' ? `바뀐 것이 없어 저장하지 않았습니다: ${out}` : `저장: ${out} (${h.pageCount}쪽)${how === 'copied' ? ' — 바뀐 것이 없어 원본을 그대로 복사' : ''}`);
       } finally { h.close(); }
     } finally {
       if (!saved) for (const d of created) { try { rmdirSync(d); } catch {} }

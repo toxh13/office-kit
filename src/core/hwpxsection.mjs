@@ -25,7 +25,7 @@ function zipTexts(bytes, wanted) {
   return out;
 }
 
-export const isZip = (bytes) => bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+const isZip = (bytes) => bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
 
 /** HWPX 바이트 → 구역 XML들 (구역 순서) */
 export function sectionXmls(bytes) {
@@ -33,8 +33,14 @@ export function sectionXmls(bytes) {
   return zipTexts(bytes, /^Contents\/section\d+\.xml$/i).sort((a, b) => no(a.name) - no(b.name)).map((f) => f.text);
 }
 
-/** 변경 추적(넣은 글·지운 글 표시)이 들어 있는지 */
-export const hasTrackedChanges = (xmls) => xmls.some((x) => /<(?:[\w-]+:)?(?:insert|delete)Begin\b/.test(x));
+// rhwp는 변경 추적 표시를 읽지 않아, 저장하면 표시가 사라지고 지운 글이 보통 글로 되살아난다
+export const TRACKED_MESSAGE = '변경 추적(넣은 글·지운 글 표시)이 든 HWPX 문서라 저장하지 않았습니다. 그대로 저장하면 표시가 사라지고 지운 글이 되살아납니다 — 한글에서 변경 내용을 모두 적용하거나 취소한 뒤 다시 하세요';
+/** 편집기에서 열 때 알림 띠 */
+export const TRACKED_OPEN = '변경 추적(넣은 글·지운 글 표시)이 든 문서라 읽기 전용으로 열었습니다. 지운 글도 보통 글처럼 보입니다. 고치려면 한글에서 변경 내용을 모두 적용하거나 취소한 뒤 다시 여세요';
+export const TRACKED_NOTE = '변경 추적이 든 문서라 지운 글도 보통 글처럼 섞여 있습니다';
+/** HWPX 바이트에 변경 추적이 들었는지 */
+export const isTrackedHwpx = (bytes) => isZip(bytes)
+  && sectionXmls(bytes).some((x) => /<(?:[\w-]+:)?(?:insert|delete)Begin\b/.test(x));
 
 const WHERE = { header: '머리말', footer: '꼬리말', footNote: '각주', endNote: '미주', hiddenComment: '숨은 설명' };
 const ENTITY = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };

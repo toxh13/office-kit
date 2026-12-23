@@ -6,13 +6,14 @@ import { tmpdir } from 'node:os';
 import { extname, basename, join, resolve } from 'node:path';
 import { carryZone } from './atomic.mjs';
 import { Hwp, unreachedNote } from './hwp.mjs';
+import { TRACKED_NOTE } from './hwpxsection.mjs';
 import { readDocx, readPptx, readXlsx, readCsv, replaceInFile, placeholders, setXlsxCells, PLACEHOLDER } from './officefile.mjs';
 import { comCall, comAppFor, comAvailableFor, probe } from './com.mjs';
 import { createDocument, parseMarkdown } from './create.mjs';
 import { hwpToPdf, hwpPdfStatus, HWP_PDF_NOTE } from './hwppdf.mjs';
 import { readPdf } from './pdffile.mjs';
 
-export { createDocument, parseMarkdown, probe, Hwp, unreachedNote, hwpPdfStatus, HWP_PDF_NOTE };
+export { createDocument, parseMarkdown, probe, Hwp, TRACKED_NOTE, unreachedNote, hwpPdfStatus, HWP_PDF_NOTE };
 
 // 한글 계열 (hwt는 한글 서식 파일, rhwp로 열린다)
 const HWP_EXTS = new Set(['hwp', 'hwpx', 'hwt']);
@@ -146,7 +147,7 @@ export async function readDocument(path, opts = {}) {
     const h = Hwp.open(path);
     try {
       const aside = h.asideTexts();
-      return { engine: 'rhwp', kind: '한글', text: h.text(), tables: h.tables().map((t) => h.readTable(t)), pages: h.pageCount, ...(aside.length ? { aside } : {}) };
+      return { engine: 'rhwp', kind: '한글', text: h.text(), tables: h.tables().map((t) => h.readTable(t)), pages: h.pageCount, ...(aside.length ? { aside } : {}), ...(h.tracked ? { tracked: true } : {}) };
     } finally { h.close(); }
   }
   if (ext === 'pdf') {
@@ -204,14 +205,13 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
     try {
       const counts = pairs.map(([f, r]) => h.replace(f, r, { caseSensitive: true }));
       const unreached = h.unreached(pairs.map(([f]) => f));
-      h.save(output);
-      carryZone(path, output);
-      return { engine: 'rhwp', count: sum(counts), counts, output, ...(unreached ? { unreached } : {}) };
+      const how = h.saveChanges(path, output);
+      return { engine: 'rhwp', count: sum(counts), counts, output, ...(how === 'same' ? { unchanged: true } : {}), ...(unreached ? { unreached } : {}) };
     } finally { h.close(); }
   }
   const counts = await replaceInFile(path, ext, pairs, output);
   carryZone(path, output);
-  return { engine: 'file', count: sum(counts), counts, output };
+  return { engine: 'file', count: sum(counts), counts, output, ...(!sum(counts) && samePath(path, output) ? { unchanged: true } : {}) };
 }
 
 // {{이름}} 자리표시자 → [{ name, value, kind, raw: [문서에 실제로 쓰인 표기...] }]
@@ -268,7 +268,7 @@ export async function fillFields(path, values, { output, engine } = {}) {
     if (Object.keys(mine).length) {
       const eng = await pickEngine(path, { engine, write: true });
       if (eng === 'app') await comCall({ app: 'hwp', op: 'fill', path, values: mine, save: output, saveFormat: extOf(output) });
-      else { const h = Hwp.open(path); try { h.fill(mine); h.save(output); } finally { h.close(); } }
+      else { const h = Hwp.open(path); try { h.fill(mine); h.saveChanges(path, output); } finally { h.close(); } }
       Object.keys(mine).forEach((n) => filled.add(n));
       current = output;
     }
@@ -354,7 +354,7 @@ export async function convertDocument(path, output) {
   }
   if (rhwpPdf) {
     const r = await hwpToPdf(path, output);
-    return { engine: 'rhwp', output: r.output, pages: r.pages, note: HWP_PDF_NOTE };
+    return { engine: 'rhwp', output: r.output, pages: r.pages, note: r.tracked ? `${HWP_PDF_NOTE} ${TRACKED_NOTE}.` : HWP_PDF_NOTE };
   }
   const apps = await probe();
   if (apps.error) throw new Error(`설치된 프로그램을 확인하지 못해 .${to}로 변환할 수 없습니다: ${apps.error}`);

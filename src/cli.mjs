@@ -361,8 +361,8 @@ async function editDoc(src, out, ops, opt) {
         }
       }
       mkdirSync(dirname(out), { recursive: true });
-      h.save(out);
-      return { format, engine: 'rhwp', output: out, lines, notes: [], pages: h.pageCount };
+      const how = h.saveChanges(src, out);
+      return { format, engine: 'rhwp', output: out, lines, notes: [], pages: h.pageCount, ...(how === 'same' ? { unchanged: true } : {}) };
     } finally { h.close(); }
   }
   mkdirSync(dirname(out), { recursive: true });
@@ -473,8 +473,9 @@ const COMMANDS = {
 
   async text([file], opt) {
     need([file], 1, 'text <파일> [--out 파일]');
-    const { readDocument } = await core();
+    const { readDocument, TRACKED_NOTE } = await core();
     const doc = await readDocument(fileArg(file), { engine: opt.engine });
+    if (doc.tracked) console.error(`※ ${TRACKED_NOTE}`);
     if (doc.aside?.length) console.error(`※ 본문 밖의 글은 뺐습니다: ${doc.aside.map((a) => a.where).join(', ')}`);
     if (opt.out) { writeFileSync(outOf(opt), doc.text, 'utf8'); print(`저장: ${resolve(opt.out)} (${doc.text.length}자)`); }
     else print(doc.text);
@@ -509,7 +510,7 @@ const COMMANDS = {
     const r = await replaceText(src, [[find, repl]], { output: outOf(opt, src), engine: opt.engine });
     print(`${r.count}곳 바꿈 (${r.engine})`);
     if (r.unreached) print(`※ ${unreachedNote(r.unreached)}`);
-    print(`저장: ${r.output}`);
+    print(`${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
   },
 
   async cells([file, cells], opt) {
@@ -642,7 +643,7 @@ const COMMANDS = {
     }
     for (const l of r.lines) print(l);
     for (const n of r.notes) print(`참고: ${n}`);
-    print(`저장: ${r.output} (${ENGINE_NAME[r.engine] ?? r.engine}${r.pages ? `, ${r.pages}쪽` : ''})`);
+    print(`${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output} (${ENGINE_NAME[r.engine] ?? r.engine}${r.pages ? `, ${r.pages}쪽` : ''})`);
   },
 
   async mcp() {

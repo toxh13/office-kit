@@ -6,11 +6,11 @@
 //           표 칸·머리말·꼬리말·각주 안 문단은 세지 않는다. 표가 든 문단도 문단 하나로 센다.
 //   표 n   — 본문에 놓인 표를 문서 순서대로 센 번호 (표 안의 표는 제외). 행·열도 1부터, 병합 칸은 왼쪽 위 칸 번호로.
 import { readFileSync } from 'node:fs';
-import { extname } from 'node:path';
+import { extname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { initSync, HwpDocument, version as engineVersion } from '@rhwp/core';
-import { writeFileAtomic } from './atomic.mjs';
-import { asideParts, sectionXmls } from './hwpxsection.mjs';
+import { carryZone, copyFileAtomic, writeFileAtomic } from './atomic.mjs';
+import { asideParts, isTrackedHwpx, sectionXmls, TRACKED_MESSAGE } from './hwpxsection.mjs';
 import { cleanText } from './text.mjs';
 
 const require = createRequire(import.meta.url);
@@ -121,7 +121,9 @@ export class Hwp {
   /** 파일 열기 (.hwp / .hwpx / .hml). 암호 문서는 { password } */
   static open(path, { password } = {}) {
     const bytes = readFileSync(path);
-    return new Hwp(password ? HwpDocument.openWithPassword(bytes, password) : new HwpDocument(bytes));
+    const h = new Hwp(password ? HwpDocument.openWithPassword(bytes, password) : new HwpDocument(bytes));
+    h.tracked = isTrackedHwpx(bytes);
+    return h;
   }
 
   /**
@@ -137,6 +139,7 @@ export class Hwp {
     if (empty) {
       try {
         const v = new Hwp(new HwpDocument(h.toBytes('hwp')));
+        v.tracked = h.tracked;
         h.close();
         h = v;
       } catch {}
@@ -232,7 +235,9 @@ export class Hwp {
   replace(find, replacement, { caseSensitive = true } = {}) {
     find = String(find); replacement = cleanText(replacement);
     const n = call(this.doc.replaceAll(find, replacement, caseSensitive), '바꾸기').count ?? 0;
-    return n + (find && caseSensitive ? this._replaceAside(find, replacement) : 0);
+    const all = n + (find && caseSensitive ? this._replaceAside(find, replacement) : 0);
+    if (all) this.dirty = true;
+    return all;
   }
 
   // ── 본문 밖의 글 (머리말·꼬리말·각주·미주 …) ─────────────
@@ -1240,6 +1245,7 @@ export class Hwp {
       for (const id of ids) call(this.doc.setFieldValue(id, value), `필드 '${name}' 채우기`);
       this.lastFillCounts[name] = Math.max(ids.length, 1);
       done.push(name);
+      this.dirty = true;
     }
     return done;
   }
@@ -1274,8 +1280,23 @@ export class Hwp {
     throw new Error(`지원하지 않는 형식: ${format}`);
   }
 
+  /**
+   * source를 연 뒤 고친 것(dirty)을 out에 저장한다. 바뀐 것이 없으면 원본은 다시 쓰지 않고, 같은 형식의 다른 이름이면 그대로 복사한다
+   * → 'saved' | 'copied' | 'same'
+   */
+  saveChanges(source, out) {
+    const same = resolve(source).toLowerCase() === resolve(out).toLowerCase();
+    let how = 'saved';
+    if (this.dirty || extname(source).toLowerCase() !== extname(out).toLowerCase()) this.save(out);
+    else if (same) return 'same';
+    else { copyFileAtomic(source, out); how = 'copied'; }
+    carryZone(source, out);
+    return how;
+  }
+
   /** 저장. 형식은 확장자로 결정 (.hwp / .hwpx / .hwt / .hml) */
   save(path) {
+    if (this.tracked) throw Object.assign(new Error(TRACKED_MESSAGE), { code: 'TRACKED' });
     const format = extname(path).slice(1).toLowerCase() || 'hwp';
     // 쓰는 도중 끊겨도 원본이 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 바꿔 넣는다
     writeFileAtomic(path, this.toBytes(format));
