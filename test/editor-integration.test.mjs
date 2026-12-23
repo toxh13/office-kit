@@ -520,6 +520,22 @@ test('main.mjs ↔ 편집 창 (가짜 electron): 한글 · 문서·표·슬라�
     assert.equal(sha(docPath), before);
   });
 
+  await t.test('설정 파일을 쓰지 못해도 문서는 열린다 (최근 목록만 못 남긴다)', async () => {
+    const block = join(ud, `settings.json.${process.pid}.tmp`);
+    mkdirSync(block);
+    try {
+      const r = await call('doc:open', docPath);
+      assert.equal(r.ok, true, r.error);
+      const other = join(base, '설정 잠김.hwpx');
+      await createBlankDocument(other, { title: '설정 잠김' });
+      const r2 = await call('doc:open', other);
+      assert.equal(r2.ok, true, r2.error);
+      assert.ok(await until(() => tabList().tabs.some((x) => x.path === other)));
+      for (const x of tabList().tabs.filter((y) => y.path === other)) await callAs('tabstrip', 'tabs:close', x.id);
+    } finally { rmSync(block, { recursive: true, force: true }); }
+    assert.equal((await call('doc:open', docPath)).ok, true);
+  });
+
   await t.test('원래대로: 문서가 다른 프로그램에 잠겨 버전을 남기지 못하면 "열려 있어" 안내 (BACKUP_FAILED 아님)', { skip: process.platform !== 'win32' && 'Windows 전용 (파일 잠금)' }, async () => {
     const v0 = (await call('doc:versions')).value;
     const target = v0.versions.find((e) => e.reason === 'open');

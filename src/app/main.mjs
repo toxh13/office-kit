@@ -237,7 +237,7 @@ async function start() {
     // 이미 열린 문서를 다시 열면 백업 기준과 감시는 그대로 둔다
     if (hub.current && samePath(hub.current.path, p)) {
       if (!hub.watcher) startWatch(hub, hub.current.path);
-      if (!SMOKE) settings.addRecent(hub.current.path);
+      if (!SMOKE) { try { settings.addRecent(hub.current.path); } catch {} }
       const doc = docInfo(hub);
       sendTo(hub.wc, 'doc:opened', doc);
       return doc;
@@ -259,7 +259,7 @@ async function start() {
     // 확인용 캡처(SMOKE)는 최근 파일 목록과 Windows 최근 항목을 건드리지 않는다
     // (Windows 최근 항목에 넣으면 탐색기가 그 형식의 '연결 프로그램' 목록에도 Office Kit를 적어 둔다)
     if (!SMOKE) {
-      settings.addRecent(p);
+      try { settings.addRecent(p); } catch (err) { console.error('[recent]', err?.message ?? err); } // 목록을 못 써도 문서는 연다
       try { app.addRecentDocument(p); } catch {}
     }
     startWatch(hub, p);
