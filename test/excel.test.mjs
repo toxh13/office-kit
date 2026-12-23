@@ -111,7 +111,7 @@ const near = (r, g, b, hex, tol = 10) => Math.abs(r - parseInt(hex.slice(0, 2), 
 // ── 수식 참조 옮기기 (단위) ───────────────────────────────
 
 describe('수식 참조 옮기기', () => {
-  const { shiftFormula, mover, slideFormula, renameInFormula, dropSheetInFormula, dropTablesInFormula, scanRefs } = _formula;
+  const { shiftFormula, mover, slideFormula, renameInFormula, dropSheetInFormula, dropTablesInFormula, columnsInFormula, scanRefs } = _formula;
   const S = (f, mv, home = 'S') => shiftFormula(f, home, 'S', mv);
 
   test('행 넣기·지우기: 범위는 늘고 줄며, 지운 칸은 #REF!', () => {
@@ -145,6 +145,29 @@ describe('수식 참조 옮기기', () => {
     assert.equal(renameInFormula('S!A1', 'S', '매출'), '매출!A1');
     assert.equal(dropSheetInFormula("S!A1+'s'!B2:C3+X!A1", 'S'), '#REF!+#REF!+X!A1');
     assert.equal(dropTablesInFormula('SUM(표1[수량])+표10[x]+"표1[a]"', ['표1']), 'SUM(#REF!)+표10[x]+"표1[a]"');
+  });
+
+  test('여러 시트에 걸친 참조(1월:3월!B5)와 시트 범위 이름(1월!세율)', () => {
+    const f = "SUM('1월:3월'!B5)+SUM(Jan:Mar!B5)+'1월'!세율+Jan!B5";
+    const ins = mover('row', 2, 1, false);
+    for (const s of ['Mar', 'Jan', '3월']) assert.equal(shiftFormula('SUM(Jan:Mar!B5)', 'X', s, ins), 'SUM(Jan:Mar!B5)', '한 시트에만 넣은 행은 여러 시트 참조를 옮기지 않음 (Excel과 같음)');
+    assert.equal(shiftFormula(f, 'X', 'Jan', ins), "SUM('1월:3월'!B5)+SUM(Jan:Mar!B5)+'1월'!세율+Jan!B6");
+    assert.equal(renameInFormula(f, '1월', '새 달'), "SUM('새 달:3월'!B5)+SUM(Jan:Mar!B5)+'새 달'!세율+Jan!B5");
+    assert.equal(renameInFormula(f, 'mar', '4월'), "SUM('1월:3월'!B5)+SUM('Jan:4월'!B5)+'1월'!세율+Jan!B5");
+    assert.equal(renameInFormula("'1월'!#REF!+\"'1월'!A1\"+[1]1월!A1", '1월', 'A'), "A!#REF!+\"'1월'!A1\"+[1]1월!A1");
+    const order = ['1월', '2월', '3월', 'Jan', 'Mar'];
+    assert.equal(dropSheetInFormula(f, '1월', order), "SUM('2월:3월'!B5)+SUM(Jan:Mar!B5)+#REF!+Jan!B5");
+    assert.equal(dropSheetInFormula(f, 'Jan', order), "SUM('1월:3월'!B5)+SUM(Mar!B5)+'1월'!세율+#REF!");
+    assert.equal(dropSheetInFormula("SUM('1월:3월'!B5)", '2월', order), "SUM('1월:3월'!B5)");
+  });
+
+  test('표 열 이름이 바뀌거나 열이 없어지면 구조적 참조도', () => {
+    const cols = ['지점', '수량', '금액'];
+    const ren = (f) => columnsInFormula(f, '표1', new Map([['금액', '매출액 [원]']]), cols);
+    assert.equal(ren('SUM(표1[금액])+표1[[#This Row],[금액]]+표1[[수량]:[금액]]+표2[금액]+"표1[금액]"'),
+      "SUM(표1[매출액 '[원']])+표1[[#This Row],[매출액 '[원']]]+표1[[수량]:[매출액 '[원']]]+표2[금액]+\"표1[금액]\"");
+    const del = (f) => columnsInFormula(f, '표1', new Map([['금액', null]]), cols);
+    assert.equal(del('SUM(표1[금액])+SUM(표1[[수량]:[금액]])+SUM(표1[[#All],[금액]])+SUM(표1[#Data])+SUM(표1)'), 'SUM(#REF!)+SUM(표1[[수량]:[수량]])+SUM(#REF!)+SUM(표1[#Data])+SUM(표1)');
   });
 });
 

@@ -124,7 +124,8 @@ const WORDCH = /[\w.$\u00A0-\uFFFF]/;
 const RE_AREA = /(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?::(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7}))?/y;
 const RE_COLS = /(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})/y;
 const RE_ROWS = /(\$?)(\d{1,7}):(\$?)(\d{1,7})/y;
-const RE_SHEET = /([A-Za-z_\u00A0-\uFFFF][\w.\u00A0-\uFFFF]*)!/y;
+// 시트! 또는 여러 시트에 걸친 시트1:시트3!
+const RE_SHEET = /([A-Za-z_\u00A0-\uFFFF][\w.\u00A0-\uFFFF]*(?::[A-Za-z_\u00A0-\uFFFF][\w.\u00A0-\uFFFF]*)?)!/y;
 const RE_ERROR = /#(?:REF!|N\/A|NAME\?|DIV\/0!|NULL!|NUM!|VALUE!|GETTING_DATA|SPILL!|CALC!|FIELD!|BLOCKED!|CONNECT!|BUSY!|UNKNOWN!)/y;
 
 function boundaryAfter(f, i) {
@@ -179,7 +180,7 @@ function readQuoted(f, i) {
   return { name, end: f.length };
 }
 
-/** 수식의 참조 목록: [{start, end, prefixEnd, sheet(이름|null), ref, external}] */
+/** 수식의 참조 목록: [{start, end, prefixEnd, sheet(이름|null, 여러 시트면 '시트1:시트3'), ref, external}] */
 export function scanRefs(f) {
   const out = [];
   let i = 0;
@@ -319,6 +320,10 @@ function slideFormula(f, dr, dc) {
 function dropTablesInFormula(f, names) {
   if (typeof f !== 'string' || !f || !names.length) return f;
   const set = new Set(names.map((n) => n.toLowerCase()));
+  return mapTables(f, (word) => (set.has(word.toLowerCase()) ? '#REF!' : undefined));
+}
+/** 이름(표·이름 정의 등)마다 fn(이름, 뒤의 [...] | null) → 바꿀 글 | undefined(그대로) */
+function mapTables(f, fn) {
   let out = ''; let i = 0;
   while (i < f.length) {
     const ch = f[i];
@@ -328,23 +333,129 @@ function dropTablesInFormula(f, names) {
       let j = i;
       while (j < f.length && (WORDCH.test(f[j]) || f[j] === '\\')) j++;
       const word = f.slice(i, j);
-      if (set.has(word.toLowerCase()) && f[j] !== '!' && f[j] !== '(') {
-        out += '#REF!';
-        i = f[j] === '[' ? skipBracket(f, j) : j;
-        continue;
-      }
-      out += word; i = j; continue;
+      const end = f[j] === '[' ? skipBracket(f, j) : j;
+      const rep = f[j] !== '!' && f[j] !== '(' ? fn(word, end > j ? f.slice(j, end) : null) : undefined;
+      out += rep ?? f.slice(i, end); i = end;
+      continue;
     }
     out += ch; i++;
   }
   return out;
 }
 
-function renameInFormula(f, from, to) {
-  return mapRefs(f, (t) => (t.sheet != null && sameName(t.sheet, from) ? sheetPrefix(to) + refText(t.ref) : undefined));
+/** 수식 속 시트 이름 자리: [{ start, end('!' 뒤), names: [시트] 또는 [처음, 끝] }] — 셀 참조뿐 아니라 '1월'!이름, '1월'!#REF! 앞도 */
+function sheetPrefixes(f) {
+  const out = [];
+  for (let i = 0; i < f.length;) {
+    const ch = f[i];
+    if (ch === '"') { i = skipString(f, i); continue; }
+    if (ch === '[') {
+      i = skipBracket(f, i); // [1]시트!A1(다른 파일)은 건드리지 않는다
+      if (f[i] === "'") i = readQuoted(f, i).end;
+      else { RE_SHEET.lastIndex = i; if (RE_SHEET.exec(f)) i = RE_SHEET.lastIndex; }
+      continue;
+    }
+    if (ch === "'") {
+      const q1 = readQuoted(f, i);
+      if (f[q1.end] === '!' && !q1.name.includes('[')) out.push({ start: i, end: q1.end + 1, names: q1.name.split(':') });
+      i = q1.end; continue;
+    }
+    if (WORDCH.test(ch)) {
+      RE_SHEET.lastIndex = i;
+      const m = RE_SHEET.exec(f);
+      if (m) { out.push({ start: i, end: RE_SHEET.lastIndex, names: m[1].split(':') }); i = RE_SHEET.lastIndex; continue; }
+      while (i < f.length && WORDCH.test(f[i])) i++;
+      continue;
+    }
+    i++;
+  }
+  return out;
 }
-function dropSheetInFormula(f, name) {
-  return mapRefs(f, (t) => (t.sheet != null && sameName(t.sheet, name) ? '#REF!' : undefined));
+const spanPrefix = (names) => {
+  if (names.length === 1) return sheetPrefix(names[0]);
+  return names.every((n) => !sheetPrefix(n).startsWith("'")) ? `${names.join(':')}!` : `'${names.map((n) => n.replace(/'/g, "''")).join(':')}'!`;
+};
+function mapSheets(f, fn) {
+  if (typeof f !== 'string' || !f.includes('!')) return f;
+  let out = ''; let last = 0;
+  for (const p of sheetPrefixes(f)) {
+    if (p.start < last) continue;
+    const rep = fn(p);
+    if (!rep) continue;
+    out += f.slice(last, p.start) + rep.text;
+    last = rep.end ?? p.end;
+  }
+  return out + f.slice(last);
+}
+function renameInFormula(f, from, to) {
+  return mapSheets(f, (p) => (p.names.some((n) => sameName(n, from)) ? { text: spanPrefix(p.names.map((n) => (sameName(n, from) ? to : n))) } : null));
+}
+/** 지운 시트의 참조는 #REF!. 여러 시트 참조의 끝이면 안쪽 옆 시트로 줄인다 (order: 지우기 전 시트 순서) */
+function dropSheetInFormula(f, name, order = []) {
+  return mapSheets(f, (p) => {
+    if (!p.names.some((n) => sameName(n, name))) return null;
+    if (p.names.length === 2 && !sameName(p.names[0], p.names[1])) {
+      const at = p.names.map((n) => order.findIndex((o) => sameName(o, n)));
+      if (at.every((i) => i >= 0)) {
+        const step = at[0] < at[1] ? 1 : -1;
+        const [a, b] = sameName(p.names[0], name) ? [at[0] + step, at[1]] : [at[0], at[1] - step];
+        return { text: spanPrefix(a === b ? [order[a]] : [order[a], order[b]]) };
+      }
+    }
+    const r = matchRef(f, p.end);
+    if (r) return { text: '#REF!', end: r.end };
+    if (f.startsWith('#REF!', p.end)) return { text: '#REF!', end: p.end + 5 };
+    let j = p.end;
+    while (j < f.length && (WORDCH.test(f[j]) || f[j] === '\\')) j++;
+    return { text: '#REF!', end: j };
+  });
+}
+
+// 구조적 참조의 열 이름: 특수 글자 앞에 '
+const unescCol = (s) => s.replace(/'(.)/gs, '$1');
+const escCol = (s) => s.replace(/[[\]#'@]/g, "'$&");
+// 대괄호 안의 열 이름 바꾸기 → 새 글 | null(없어진 열)
+function columnsInBracket(br, map, order) {
+  const get = (n) => { const k = n.toLowerCase(); return map.has(k) ? map.get(k) : n; };
+  const inner = br.slice(1, -1);
+  if (!inner.trimStart().startsWith('[')) {
+    const at = inner.startsWith('@') ? '@' : '';
+    const name = unescCol(inner.slice(at.length));
+    if (!name || /^#/.test(inner)) return br;
+    const n = get(name);
+    return n === null ? null : n === name ? br : `[${at}${escCol(n)}]`;
+  }
+  let out = ''; let i = 0;
+  const unit = (j) => { const end = skipBracket(inner, j); return { end, raw: inner.slice(j + 1, end - 1) }; };
+  while (i < inner.length) {
+    if (inner[i] !== '[') { out += inner[i++]; continue; }
+    const a = unit(i);
+    if (a.raw.startsWith('#')) { out += inner.slice(i, a.end); i = a.end; continue; }
+    if (inner[a.end] === ':' && inner[a.end + 1] === '[') {
+      const b = unit(a.end + 1);
+      const at = [a, b].map((x) => order.findIndex((o) => sameName(o, unescCol(x.raw))));
+      if (at.every((k) => k >= 0)) {
+        const left = order.slice(Math.min(...at), Math.max(...at) + 1).map(get).filter((n) => n !== null);
+        if (!left.length) return null;
+        out += `[${escCol(left[0])}]:[${escCol(left.at(-1))}]`;
+      } else out += inner.slice(i, b.end);
+      i = b.end; continue;
+    }
+    const n = get(unescCol(a.raw));
+    if (n === null) return null;
+    out += `[${escCol(n)}]`; i = a.end;
+  }
+  return `[${out}]`;
+}
+/** 표의 열 이름이 바뀌거나(새 이름) 없어질 때(null) 구조적 참조 고치기. order: 바뀌기 전 열 이름 순서 */
+function columnsInFormula(f, table, changes, order) {
+  if (typeof f !== 'string' || !f.includes('[')) return f;
+  const map = new Map([...changes].map(([k, v]) => [k.toLowerCase(), v]));
+  return mapTables(f, (word, br) => {
+    if (!br || !sameName(word, table)) return undefined;
+    const r = columnsInBracket(br, map, order);
+    return r === null ? '#REF!' : word + r;
+  });
 }
 
 // ── 값·색 ────────────────────────────────────────────────
@@ -1101,7 +1212,7 @@ function fixAfterLoad(wb, raw) {
       // 열 목록은 원문대로 (계산 열 수식은 저장할 때 postProcess가 다시 넣는다)
       if (info.cols.length) {
         m.columns = info.cols.map((c, k) => ({
-          name: c.name, totalsRowFunction: c.totalsRowFunction, totalsRowLabel: c.totalsRowLabel,
+          name: unescName(c.name), totalsRowFunction: c.totalsRowFunction, totalsRowLabel: c.totalsRowLabel,
           filterButton: info.autoFilter && !info.hidden.has(k),
           ...(c.calc ? { _calc: { ...c.calc } } : {}),
           ...(info.criteria.has(k) ? { _criteria: info.criteria.get(k) } : {}),
@@ -1803,6 +1914,15 @@ function spliceSheet(st, ws, axis, at, count, del) {
     for (const cf of other.conditionalFormattings ?? []) for (const rule of cf.rules ?? []) if (rule.formulae) rule.formulae = rule.formulae.map((f) => (typeof f === 'string' ? shiftFormula(f, other.name, target, mv) : f));
   }
   for (const n of st.names) n.text = shiftFormula(n.text, null, target, mv);
+  // 없어진 표와 표 열을 가리키던 구조적 참조는 #REF! (Excel과 같음)
+  const dropped = tableFix.filter((f) => f.drop).map((f) => f.m.name);
+  if (dropped.length) rewriteAllFormulas(st, (f) => dropTablesInFormula(f, dropped));
+  for (const fx of tableFix) {
+    if (!fx.delCols) continue;
+    const order = fx.m.columns.map((c) => c.name);
+    const gone = new Map(order.slice(fx.delCols[0], fx.delCols[0] + fx.delCols[1]).map((n) => [n, null]));
+    rewriteAllFormulas(st, (f) => columnsInFormula(f, fx.m.name, gone, order));
+  }
   markFormulaChange(st);
   st.touched.add(ws);
   st.logOf(ws).push({ mv });
@@ -1847,10 +1967,11 @@ function fileOp(st, op) {
       const visible = wb.worksheets.filter((w) => (w.state ?? 'visible') === 'visible');
       if ((ws.state ?? 'visible') === 'visible' && visible.length <= 1) fail(`보이는 시트가 하나뿐이라 지울 수 없습니다: ${ws.name}`);
       const name = ws.name;
+      const order = wb.worksheets.map((w) => w.name);
       const gone = tablesOf(ws).map((x) => x.m.name);
       st.names = st.names.filter((n) => n.ws !== ws);
       wb.removeWorksheet(ws.id);
-      rewriteAllFormulas(st, (f) => dropTablesInFormula(dropSheetInFormula(f, name), gone));
+      rewriteAllFormulas(st, (f) => dropTablesInFormula(dropSheetInFormula(f, name, order), gone));
       markFormulaChange(st);
       setOrder(st, wb.worksheets);
       return { sheet: name };
@@ -2194,21 +2315,29 @@ function syncTableHeaders(st) {
     for (const { m, area } of tablesOf(ws)) {
       if (!area || m.headerRow === false) continue;
       const used = new Set();
+      const order = m.columns.map((c) => c.name);
+      const changes = new Map();
       m.columns.forEach((col, k) => {
         const cell = ws.getCell(area.r1, area.c1 + k);
-        const shown = cell.type === VT.Formula ? '' : displayText(cell).trim();
+        // 빈칸·줄바꿈까지 칸과 같아야 한다
+        const shown = cell.type === VT.Formula ? '' : displayText(cell);
         let h = shown;
-        if (!h || used.has(h.toLowerCase())) {
-          const base = h || '열';
-          for (let n = h ? 2 : 1; ; n++) { const cand = `${base}${n}`; if (!used.has(cand.toLowerCase())) { h = cand; break; } }
+        if (!h.trim() || used.has(h.toLowerCase())) {
+          const base = h.trim() ? h : '열';
+          for (let n = h.trim() ? 2 : 1; ; n++) { const cand = `${base}${n}`; if (!used.has(cand.toLowerCase())) { h = cand; break; } }
         }
         used.add(h.toLowerCase());
-        if (shown !== h) cell.value = h;
-        col.name = h;
+        // 머리글 칸은 글자여야 한다 (숫자를 쓰면 Excel도 글자로 바꾼다)
+        if (shown !== h || (typeof cell.value !== 'string' && cell.type !== VT.RichText)) cell.value = h;
+        if (col.name !== h) { if (!sameName(col.name, h)) changes.set(col.name, h); col.name = h; }
       });
+      if (changes.size) rewriteAllFormulas(st, (f) => columnsInFormula(f, m.name, changes, order));
     }
   }
 }
+// 표 XML의 열 이름: 줄바꿈 등은 _x000a_로 적는다
+const unescName = (s) => s.replace(/_x([0-9a-f]{4})_/gi, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+const escName = (s) => s.replace(/_x(?=[0-9a-f]{4}_)/gi, '_x005F_x').replace(/[\x00-\x1f]/g, (c) => `_x${c.charCodeAt(0).toString(16).padStart(4, '0')}_`);
 
 // ── 파일 엔진: 저장 ──────────────────────────────────────
 
@@ -2324,8 +2453,11 @@ async function postProcess(st, buf) {
         });
       }
       let k = 0;
-      xml = xml.replace(/<tableColumn\b([^>]*?)\s*\/>/g, (whole, attrs) => {
-        const calc = m.columns?.[k++]?._calc;
+      xml = xml.replace(/<tableColumn\b([^>]*?)\s*\/>/g, (tag) => {
+        const col = m.columns?.[k++];
+        const whole = col ? setAttr(tag, 'name', escName(col.name)) : tag;
+        const attrs = whole.slice('<tableColumn'.length).replace(/\s*\/>$/, '');
+        const calc = col?._calc;
         if (!calc || /#REF!/.test(calc.formula)) return whole;
         return `<tableColumn${attrs}><calculatedColumnFormula${calc.attrs}>${encodeXml(calc.formula)}</calculatedColumnFormula></tableColumn>`;
       });
@@ -2394,6 +2526,7 @@ async function fileEdit(path, ops, output) {
   for (const [i, op] of ops.entries()) {
     try {
       const d = fileOp(st, op);
+      syncTableHeaders(st); // 작업마다: 뒤 작업의 수식은 새 열 이름을 쓴다
       if (VALUE_OPS.has(op.op) && !(op.op === 'clear' && op.what === 'formats')) st.stale = true;
       details.push(d);
     } catch (e) {
@@ -2401,7 +2534,6 @@ async function fileEdit(path, ops, output) {
       throw opError(i + 1, op.op, `처리하지 못했습니다: ${e.message}`);
     }
   }
-  syncTableHeaders(st);
   // 자동 필터 조건: 조건을 건 열이 없어졌으면 숨긴 행을 보인다
   for (const ws of wb.worksheets) {
     const f = st.filterSet.has(ws) ? null : movedFilter(st, ws);
@@ -2768,4 +2900,4 @@ export function inspectText(info) {
 }
 
 /** 시험용: 수식 참조 도우미 */
-export const _formula = { scanRefs, shiftFormula, slideFormula, renameInFormula, dropSheetInFormula, dropTablesInFormula, mover };
+export const _formula = { scanRefs, shiftFormula, slideFormula, renameInFormula, dropSheetInFormula, dropTablesInFormula, columnsInFormula, mover };

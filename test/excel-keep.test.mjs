@@ -236,3 +236,40 @@ describe('필터·표', () => {
     assert.doesNotMatch(xml, /tableStyleInfo/);
   });
 });
+
+describe('표 머리글과 구조적 참조', () => {
+  const make = (cols = ['지점', '금액', '비고']) => book([
+    { name: '자료', data: row(1, ...cols.map((c, i) => str(`${'ABC'[i]}1`, c))) + row(2, str('A2', '서울'), num('B2', 10)) + row(3, str('A3', '부산'), num('B3', 20)), tables: [table(1, '표1', 'A1:C3', cols.map((c) => c.replace(/\n/g, '_x000a_')))] },
+    { name: '합', data: row(1, fml('A1', 'SUM(표1[금액])')) },
+  ], { names: '<definedName name="총액">SUM(표1[금액])</definedName>' });
+  const tableXml = async (out) => zipPart(out, (await zipPart(out)).find((n) => /^xl\/tables\//.test(n)));
+
+  test('머리글을 바꾸거나 열·표를 지우면 그 열을 가리키던 수식·이름도 따라감', async () => {
+    const ren = await edit(await make(), [set({ B1: '매출액' })]);
+    assert.match(await sheet(ren, 2), /<f>SUM\(표1\[매출액\]\)<\/f>/);
+    assert.match(await zipPart(ren, 'xl/workbook.xml'), /name="총액">SUM\(표1\[매출액\]\)</);
+    // 같은 작업 목록 안에서 새 이름으로 쓴 수식은 그대로
+    const swap = await edit(await make(), [set({ A1: '금액', B1: '지점' }), { op: 'set_cells', sheet: 2, cells: { B1: '=COUNTA(표1[지점])' } }]);
+    assert.match(await sheet(swap, 2), /SUM\(표1\[지점\]\)[\s\S]*COUNTA\(표1\[지점\]\)/);
+    assert.match(await sheet(await edit(await make(), [{ op: 'delete_columns', sheet: 1, at: 'B' }]), 2), /<f>SUM\(#REF!\)<\/f>/);
+    assert.match(await sheet(await edit(await make(), [{ op: 'delete_rows', sheet: 1, at: 1, count: 3 }]), 2), /<f>SUM\(#REF!\)<\/f>/);
+  });
+
+  test('머리글의 앞뒤 빈칸·줄바꿈이 칸과 똑같이 저장됨 (다르면 Excel이 파일을 고친다)', async () => {
+    const src = await make(['지점', ' 금액\n(원) ', '비고']);
+    const out = await edit(src, [set({ Z9: 1, C1: 2024 })]);
+    const xml = await tableXml(out);
+    assert.match(xml, /name=" 금액_x000a_\(원\) "/);
+    assert.match(xml, /name="2024"/);
+    assert.match(await sheet(out), /<c r="C1"[^>]*t="s"/, '머리글 칸은 글자');
+  });
+});
+
+describe('여러 시트에 걸친 참조', () => {
+  test('시트를 바꾸거나 지워도 1월:3월 참조와 시트 이름이 맞음', async () => {
+    const src = await book(['1월', '2월', '3월', '합'].map((name, i) => ({ name, data: row(1, i === 3 ? fml('A1', "SUM('1월:3월'!B5)") : num('A1', i)) })));
+    const f = async (ops) => /<f>([^<]*)<\/f>/.exec(await sheet(await edit(src, ops), 4) ?? await sheet(await edit(src, ops), 3))[1].replace(/&apos;/g, "'");
+    assert.equal(await f([{ op: 'rename_sheet', sheet: '1월', name: '일월' }]), "SUM('일월:3월'!B5)");
+    assert.equal(await f([{ op: 'delete_sheet', sheet: '3월' }]), "SUM('1월:2월'!B5)");
+  });
+});
