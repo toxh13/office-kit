@@ -47,7 +47,7 @@ if (SMOKE) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinO
 // 앱은 인터넷에 Chromium 네트워크를 쓰지 않는다 (AI·MCP는 자식 프로세스, 새 버전 확인은 Node의 fetch, 주 창 CSP connect-src 'none', 링크는 기본 브라우저로).
 // 편집기 서버 주소(127.0.0.1~3)는 빼야 한다 — 빼지 않으면 편집 창이 뜨지 않는다
 // 세션 연결(Task 11)이 채울 자리: 마지막 탭 창 닫기·끝내기 전 확정, 끝내기 취소 뒤 다시 이어 적기, 탭 창 하나 빼기
-export const sessionHooks = { finalize() {}, resume() {}, removeWindow(_id) {}, asNormal() {} };
+export const sessionHooks = { finalize() {}, resume() {}, removeWindow(_id) {}, asNormal() {}, moved(_id, _from, _to) {} };
 // 새 버전 알림이 쓰는 바깥 것 (시험에서 바꿔 끼운다): 인터넷·설치 프로그램 띄우기·시계, 첫 확인까지와 그 뒤 살펴보는 간격
 export const updateDeps = {
   fetch: (...args) => globalThis.fetch(...args), spawn, now: () => Date.now(), firstCheckMs: 10_000, everyMs: 60 * 60 * 1000,
@@ -2150,6 +2150,8 @@ async function start() {
     const patch = {};
     if (!samePath(tab.path, p)) Object.assign(patch, { path: p, convertedFrom: null, title: basename(p) });
     if (change.dirty !== undefined) patch.dirty = !!change.dirty;
+    // 닫는 중에는 붙들어 둔(확정한) 세션에도 새 파일을 적는다
+    if (patch.path) sessionCall('moved', tw.shell.id, tab.path, p);
     tw.tabs.update(tab.id, patch);
     // 다른 이름으로 저장해 형식이 바뀌면 묶음 차례도 다시 (형식별 묶기를 켰을 때)
     if (patch.path && settings.get('tabGroups')) tw.tabs.sortByFormat();
@@ -3692,7 +3694,7 @@ async function start() {
   const startFile = fileFromArgv(process.argv);
   const explorerStart = !!startFile;
   const keeper = SMOKE ? null : createSessionKeeper({ settings, explorer: explorerStart });
-  if (keeper) Object.assign(sessionHooks, { finalize: () => keeper.finalize(), resume: (opts) => keeper.resume(opts), removeWindow: (id) => keeper.remove(id), asNormal: () => keeper.asNormal() });
+  if (keeper) Object.assign(sessionHooks, { finalize: () => keeper.finalize(), resume: (opts) => keeper.resume(opts), removeWindow: (id) => keeper.remove(id), asNormal: () => keeper.asNormal(), moved: (id, from, to) => keeper.moved(id, from, to) });
   // 탐색기 시작 세션의 홈 '지난 탭 다시 열기'를 이미 눌렀는가 (한 번만)
   let lastRestored = false;
   queueOpen(startFile);

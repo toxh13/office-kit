@@ -9,6 +9,7 @@ export function createSessionKeeper({ settings, explorer = false, delayMs = SESS
   const wins = new Map(); // 창 번호 → 창 값 (만든 차례 유지)
   let timer = null;
   let closing = false;
+  let finalized = false;
 
   const build = (finalized) => ({
     v: 1, at: now(), explorer, finalized,
@@ -29,6 +30,12 @@ export function createSessionKeeper({ settings, explorer = false, delayMs = SESS
     }, delayMs);
   };
 
+  // 한 번의 set으로 쓴다. 탐색기로 연 세션은 지난 세션을 덮지 않는다.
+  const writeFinal = () => {
+    const s = build(true);
+    settings.set(explorer ? { tabSession: s } : { tabSession: s, lastTabSession: s });
+  };
+
   return {
     update(winId, win) {
       if (closing) return;
@@ -42,15 +49,27 @@ export function createSessionKeeper({ settings, explorer = false, delayMs = SESS
     finalize() {
       cancel();
       closing = true;
-      const s = build(true);
-      // 한 번의 set으로 쓴다. 탐색기로 연 세션은 지난 세션을 덮지 않는다.
-      settings.set(explorer ? { tabSession: s } : { tabSession: s, lastTabSession: s });
+      finalized = true;
+      writeFinal();
+    },
+    /**
+     * 탭의 문서가 다른 파일이 됨 (닫기 확인창에서 다른 이름으로 저장 — 바꿔 연 문서의 첫 저장). 닫는 창의 탭 목록은 붙들어 두므로
+     * 그 자리만 고치고, 이미 확정했으면 확정한 것도 다시 쓴다. 안 그러면 다음 시작이 옛 형식 원본을 다시 바꿔 연다
+     */
+    moved(winId, from, to) {
+      const w = wins.get(winId);
+      const i = w?.snapshot?.tabs?.findIndex((t) => t.path === from) ?? -1;
+      if (i < 0) return;
+      const { convertedFrom: _original, ...tab } = w.snapshot.tabs[i];
+      wins.set(winId, { ...w, snapshot: { ...w.snapshot, tabs: w.snapshot.tabs.with(i, { ...tab, path: to }) } });
+      if (finalized) writeFinal(); else if (!closing) schedule();
     },
     /** 확정 뒤 다시 이어 적기. explorer: true면 그때부터 탐색기 시작 세션으로 (지난 세션을 덮지 않는다) */
     resume({ explorer: asExplorer } = {}) {
       if (!closing) return;
       if (asExplorer === true) explorer = true;
       closing = false;
+      finalized = false;
       schedule();
     },
     /**
@@ -65,6 +84,7 @@ export function createSessionKeeper({ settings, explorer = false, delayMs = SESS
     stop() {
       cancel();
       closing = true;
+      finalized = false;
     },
   };
 }

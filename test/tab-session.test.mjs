@@ -192,3 +192,31 @@ test('asNormal: 탐색기 시작 세션을 평소 세션으로 — 다음 확정
   assert.equal(settings.data.lastTabSession.windows.length, 1, '지금 탭들이 지난 세션이 된다');
   assert.deepEqual(settings.data.lastTabSession, settings.data.tabSession);
 });
+
+test('moved: 붙들어 둔 탭 목록과 확정한 세션에서 그 탭만 새 파일로 바꾼다', () => {
+  const tabs = [{ type: 'doc', path: 'a.pdf' }, { type: 'editor', path: 'tmp/표.xlsx', convertedFrom: '표.csv' }];
+  const w = () => ({ ...win(), snapshot: { active: 2, tabs } });
+  const now = [{ type: 'doc', path: 'a.pdf' }, { type: 'editor', path: '표.xlsx' }];
+  // 창을 닫는 중 (아직 확정 전)
+  const a = mk();
+  a.keeper.update(1, w());
+  a.keeper.moved(1, 'tmp/표.xlsx', '표.xlsx');
+  a.keeper.moved(1, '없는 탭', 'x');
+  a.keeper.moved(9, 'a.pdf', 'x');
+  a.keeper.finalize();
+  assert.deepEqual(a.settings.data.lastTabSession.windows[0].tabs, now);
+  // 끝내기: 확정한 뒤
+  const b = mk({ data: { lastTabSession: 'old' }, explorer: true });
+  b.keeper.update(1, w());
+  b.keeper.finalize();
+  b.keeper.moved(1, 'tmp/표.xlsx', '표.xlsx');
+  assert.deepEqual(b.settings.data.tabSession.windows[0].tabs, now);
+  assert.equal(b.settings.data.tabSession.finalized, true);
+  assert.equal(b.settings.data.lastTabSession, 'old', '탐색기 세션은 지난 세션을 덮지 않는다');
+  assert.equal(tabs[1].convertedFrom, '표.csv', '받은 목록은 건드리지 않는다');
+  // 정말 끝난 뒤에는 쓰지 않는다
+  b.keeper.stop();
+  const n = b.settings.writes;
+  b.keeper.moved(1, '표.xlsx', 'z.xlsx');
+  assert.equal(b.settings.writes, n);
+});
