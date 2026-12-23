@@ -313,3 +313,11 @@ test('강제 종료 뒤 시작: 확정 안 된 평소 세션을 복원한다', (
     assert.equal(promoteCrashed(createSettings(dir)), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('restorePlan: 경로가 글자가 아닌 탭은 버리고 활성 탭은 그대로', () => {
+  const session = { v: 1, windows: [{ active: 4, tabs: [null, { path: 5 }, { path: 'a.docx', convertedFrom: { x: 1 } }, { kind: 'doc', path: 'b.docx' }] }] };
+  const plan = restorePlan(session, { exists: () => true });
+  assert.deepEqual(plan.windows[0].tabs, [{ kind: 'doc', path: 'b.docx' }]);
+  assert.equal(plan.windows[0].active, 1);
+  assert.deepEqual(plan.missing, []);
+});

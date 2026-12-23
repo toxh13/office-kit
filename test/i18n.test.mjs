@@ -83,3 +83,17 @@ test('일본어 사전에 한국어가 남지 않는다 (지침처럼 번역하�
   assert.ok(rich.length >= 4);
   for (const k of rich) assert.ok(Object.hasOwn(ja, k) && Object.hasOwn(loadDictionary('en'), k), k.slice(0, 30));
 });
+
+test('탭 줄의 홈, 최근 문서 고정 단추, 모델 칸 안내가 끝까지 번역된다', () => {
+  const root = new URL('../src/app/', import.meta.url);
+  for (const lang of ['en', 'ja']) {
+    const tr = compile(JSON.parse(readFileSync(new URL(`i18n/${lang}.json`, root), 'utf8')), lang);
+    // 화면 코드가 만드는 글 그대로
+    for (const s of ['홈', '‘a.docx’ 고정', '‘a.docx’ 고정 풀기', '기본 모델', '기본 모델 (예: gpt-5)', '기본 모델 (예: sonnet, opus)']) {
+      const out = tr.t(s);
+      assert.ok(!HAN.test(out), `${lang}: ${s} → ${out}`);
+    }
+  }
+  const home = readFileSync(new URL('renderer/home.js', root), 'utf8');
+  for (const s of ['`‘${r.name}’ 고정 풀기`', '`‘${r.name}’ 고정`', '`기본 모델 (${MODEL_EXAMPLE[p.id]})`']) assert.ok(home.includes(s), s);
+});

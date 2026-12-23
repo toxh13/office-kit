@@ -422,6 +422,14 @@ test('{hid, request:"save"} → 앱이 file.save(user) 뒤 {hid, result} → 저
   assert.deepEqual(main.calls.map((c) => [c[0], c[2]]), [['save', { reason: 'user' }]]);
 });
 
+test('자동 저장 부탁(Windows 끝내기): 앱이 user로 넘겨도 복구 사본으로만 쓴다', async () => {
+  const { bridge, port, main } = setup();
+  fakeApp(port, { reason: 'user' });
+  const r = await bridge.requestSave({ auto: true });
+  assert.equal(r.ok, true);
+  assert.deepEqual(main.calls.map((c) => [c[0], c[2]]), [['save', { reason: 'auto' }]]);
+});
+
 test('저장 부탁 중 reason 없는 file.save는 user로 (패치 전 filex)', async () => {
   const { bridge, port, main } = setup();
   fakeApp(port, { reason: null });
@@ -703,7 +711,7 @@ test('office-preload.cjs: window.officeKitOffice만, editor:* 채널로', async 
   const api = exposed.officeKitOffice;
   assert.deepEqual(Object.keys(api).sort(), [
     'close', 'discardDraft', 'download', 'getDocument', 'i18n', 'log', 'onCommand', 'onExternalChange', 'onRequestClose',
-    'panel', 'print', 'readDraft', 'reportDirty', 'save', 'saveAs', 'state',
+    'panel', 'print', 'readDraft', 'reportDirty', 'save', 'saveAs', 'saveStart', 'state',
   ]);
   assert.deepEqual(api.i18n, { lang: 'en', dict: { 저장: 'Save' } }, '화면 번역 사전은 editor:i18n으로 처음에 받는다');
   api.panel();

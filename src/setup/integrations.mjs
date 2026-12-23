@@ -276,8 +276,29 @@ export async function claudeCodeStatus(spec = mcpLaunchSpec(), opts = {}) {
     && spec.args.every((a) => normPath(argsLine).includes(normPath(a)))
     && Object.entries(spec.env ?? {}).every(([k, v]) => out.includes(`${k}=${v}`));
   const st = withSummary({ available: true, configured: true, matches, scope, command }, `범위: ${scope ?? '알 수 없음'}`);
+  // 새로 넣기에 실패했을 때 되돌리는 데 쓴다 (결과에는 보이지 않게)
+  Object.defineProperty(st, 'old', { value: { scope, command, args: splitArgs(argsLine), env: envLines(out) }, enumerable: false });
   if (scope && scope !== 'user') st.detail = `${SCOPE_NAME[scope]} 설정이 먼저 쓰입니다. 다시 연결하면 사용자 전체(user)로 옮깁니다.`;
   return st;
+}
+
+// 'Args:' 줄은 공백으로 이어져 있다: 이 앱이 넣은 것(서버 파일 하나)은 경로에 공백이 있어도 한 인수
+const splitArgs = (line) => (!line ? [] : /^[^"]*\.mjs$/.test(line) && !/\.mjs\s/.test(line) ? [line] : line.split(/\s+/));
+const envLines = (out) => Object.fromEntries([...(out.split(/^\s*Environment:[^\S\n]*$/m)[1] ?? '').matchAll(/^[^\S\n]+([A-Za-z_]\w*)=(.*)$/gm)].map((m) => [m[1], m[2].trim()]));
+
+// -e 는 값을 여러 개 받는 옵션이라 이름을 먼저 쓰고 '--' 로 끊는다
+const addArgs = (scope, spec) => ['mcp', 'add', '--scope', scope, SERVER_NAME,
+  ...Object.entries(spec.env ?? {}).flatMap(([k, v]) => ['-e', `${k}=${v}`]), '--', spec.command, ...spec.args];
+
+/** 방금 지운 항목을 되돌린다 → 사용자에게 붙일 말 */
+async function restoreClaudeCode(opts, old) {
+  if (!old?.command) return '';
+  const args = addArgs(old.scope ?? 'user', old);
+  let ok = false;
+  try { ok = (await run(opts, 'claude', args, 30_000)).code === 0; } catch { /* 아래에서 명령을 알려 준다 */ }
+  if (ok) return '\n전에 쓰던 설정은 그대로 되돌려 놓았습니다.';
+  const line = ['claude', ...args].map((a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ');
+  return `\n전에 쓰던 설정도 되돌리지 못했습니다. 터미널에서 다시 넣으세요: ${line}`;
 }
 
 // 한 범위의 office-kit 지우기. 실패하면 멈춘다 (지우지 못한 항목이 새 등록을 가린다)
@@ -294,6 +315,7 @@ async function removeClaudeCode(opts, scope) {
 export async function connectClaudeCode(spec = mcpLaunchSpec(), opts = {}) {
   let changed = false;
   let added = false;
+  let removed = null; // 마지막으로 지운 항목
   for (let round = 0; round < 5; round++) {
     const st = await claudeCodeStatus(spec, opts);
     if (!st.available) throw new Error(NO_CLAUDE);
@@ -302,15 +324,18 @@ export async function connectClaudeCode(spec = mcpLaunchSpec(), opts = {}) {
     if (st.configured) {
       if (added && st.scope === 'user') break; // 방금 넣은 것이 다르게 보이면 되풀이하지 않는다
       await removeClaudeCode(opts, st.scope);
+      removed = st.old;
       changed = true;
       continue;
     }
     if (added) break;
-    // -e 는 값을 여러 개 받는 옵션이라 이름을 먼저 쓰고 '--' 로 끊는다
-    const envArgs = Object.entries(spec.env ?? {}).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
-    const r = await run(opts, 'claude', ['mcp', 'add', '--scope', 'user', SERVER_NAME, ...envArgs, '--', spec.command, ...spec.args], 30_000);
+    let r;
+    try { r = await run(opts, 'claude', addArgs('user', spec), 30_000); } catch (e) { r = { code: null, stdout: '', stderr: e?.message ?? String(e) }; }
     if (r.notFound) throw new Error(NO_CLAUDE);
-    if (r.code !== 0) throw new Error(`Claude Code에 등록하지 못했습니다: ${(r.stderr || r.stdout).trim()}`);
+    if (r.code !== 0) {
+      const why = (r.stderr || r.stdout).trim();
+      throw new Error(`Claude Code에 등록하지 못했습니다: ${why}${await restoreClaudeCode(opts, removed)}`);
+    }
     added = changed = true;
   }
   const last = await claudeCodeStatus(spec, opts);
@@ -354,6 +379,8 @@ export function tomlString(s) {
     ?? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))}"`;
 }
 const tomlKey = (k) => (/^[A-Za-z0-9_-]+$/.test(k) ? k : tomlString(k));
+const tomlValue = (v) => (v instanceof TomlRaw ? v.raw : Array.isArray(v) ? `[${v.map(tomlValue).join(', ')}]`
+  : isTable(v) ? `{ ${Object.entries(v).map(([k, x]) => `${tomlKey(k)} = ${tomlValue(x)}`).join(', ')} }` : tomlString(v));
 
 // ── 작은 TOML 읽개: 줄 단위 문장과 그 위치만 안다 ───────
 // 값은 문자열·배열·인라인 표만 풀고, 숫자·불·날짜는 원문(TomlRaw) 그대로 둔다.
@@ -531,35 +558,50 @@ function scanToml(text) {
 /**
  * config.toml 안의 office-kit 설정 찾기.
  * → { entry(command·args·env 값), configured, cuts(지울 범위), anchor(제자리에서 바꿀 [mcp_servers.office-kit] 표),
- *     locked(한 줄짜리 mcp_servers = {...} 안에 있음), inlineParent, addedEol }
+ *     locked(한 줄짜리 mcp_servers = {...} 안에 있음), inlineParent, addedEol,
+ *     extras(사용자가 표에 더한 줄 — 다시 연결할 때 지킨다) }
  * 표의 범위 = 표 이름 줄부터, 다음 표 이름 전의 마지막 키까지. 뒤쪽 빈 줄·주석과 다른 표는 건드리지 않는다.
  */
 function inspectCodexToml(text) {
   const stmts = scanToml(text);
   const entry = Object.create(null);
   const cuts = [];
+  const extras = [];
+  let main = false; // [mcp_servers.office-kit] 표 바로 안
+  let sub = false;  // [mcp_servers.office-kit.tools…]처럼 사용자가 더한 표 안 (통째로 둔다)
   let anchor = null, ours = false, configured = false, locked = false, inlineParent = false, addedEol = false;
   // 표 앞의 빈 줄은 그 표 몫으로 함께 지운다
   const lead = (k) => { let j = k; while (j > 0 && stmts[j - 1].kind === 'blank') j--; return stmts[j].start; };
   stmts.forEach((s, k) => {
     if (s.kind === 'comment') {
-      if (!MARK_RE.test(s.text)) return;
+      if (!MARK_RE.test(s.text)) {
+        // 표 안(뒤에 키가 더 있는 자리)의 주석만. 표 끝 뒤의 주석은 원래 자리에 남는다
+        if (main && s.end <= cuts.at(-1).end) extras.push(text.slice(s.start, s.end));
+        return;
+      }
       const flag = s.text.trimEnd().endsWith(ADDED_EOL);
       addedEol ||= flag;
       cuts.push({ start: s.start, end: s.end, lead: s.start, mark: true, addedEol: flag, legacy: !s.text.trimStart().startsWith('# office-kit:') });
     } else if (s.kind === 'header') {
       ours = startsWithPath(s.path, OK_PATH);
+      main = ours && !s.array && s.path.length === OK_PATH.length;
+      sub = ours && s.path.length > OK_PATH.length && !OWN_KEYS.has(s.path[OK_PATH.length]);
       if (!ours) return;
       configured = true;
       let end = s.end;
       for (let j = k + 1; j < stmts.length && stmts[j].kind !== 'header'; j++) if (stmts[j].kind === 'kv') end = stmts[j].end;
-      const cut = { start: s.start, end, lead: lead(k) };
+      const cut = { start: s.start, end, lead: lead(k), sub };
       cuts.push(cut);
       if (!anchor && !s.array && s.path.length === OK_PATH.length) anchor = cut;
     } else if (s.kind === 'kv') {
       if (startsWithPath(s.path, OK_PATH)) {
         configured = true;
-        putPath(entry, s.path.slice(OK_PATH.length), s.value);
+        const rel = s.path.slice(OK_PATH.length);
+        putPath(entry, rel, s.value);
+        if (main) { if (!OWN_KEYS.has(rel[0])) extras.push(text.slice(s.start, s.end)); } else if (!sub) {
+          const list = rel.length ? [[rel, s.value]] : isTable(s.value) ? Object.entries(s.value).map(([key, v]) => [[key], v]) : [];
+          for (const [p, v] of list) if (!OWN_KEYS.has(p[0])) extras.push(`${p.map(tomlKey).join('.')} = ${tomlValue(v)}`);
+        }
         if (!ours) cuts.push({ start: s.start, end: s.end, lead: lead(k) }); // [mcp_servers] 아래 office-kit = {...} 같은 줄
       } else if (startsWithPath(OK_PATH, s.path)) {
         // mcp_servers = { ... } 처럼 위쪽 표를 한 줄로 쓴 경우: 그 안은 고칠 수 없다
@@ -570,8 +612,14 @@ function inspectCodexToml(text) {
       }
     }
   });
-  return { entry, configured, cuts, anchor, locked, inlineParent, addedEol };
+  return { entry, configured, cuts, anchor, locked, inlineParent, addedEol, extras };
 }
+// 이 앱이 정하는 키. enabled는 다시 연결하면 켜는 뜻이고, url 쪽은 command와 함께 쓸 수 없다
+const OWN_KEYS = new Set(['command', 'args', 'env', 'enabled', 'url', 'bearer_token_env_var', 'http_headers', 'env_http_headers']);
+// Electron으로 실행할 때만 필요한 값 (node로 바꾸면 남기지 않는다)
+const OWN_ENV = new Set(['ELECTRON_RUN_AS_NODE']);
+/** 사용자가 env에 더한 값 */
+const extraEnv = (e, spec) => Object.entries(isTable(e.env) ? e.env : {}).filter(([k]) => !OWN_ENV.has(k) && !(k in (spec.env ?? {})));
 
 // 값으로 비교 (Codex가 표를 다시 쓰면 따옴표 종류·env 위치가 바뀐다)
 function codexEntryMatches(e, spec) {
@@ -580,17 +628,19 @@ function codexEntryMatches(e, spec) {
     || e.args.some((a, k) => typeof a !== 'string' || normPath(a) !== normPath(spec.args[k]))) return false;
   const want = Object.entries(spec.env ?? {});
   const have = e.env ?? {};
-  if (!isTable(have) || Object.keys(have).length !== want.length || want.some(([k, v]) => have[k] !== v)) return false;
+  // 사용자가 더한 env는 있어도 된다
+  if (!isTable(have) || Object.keys(have).length !== want.length + extraEnv(e, spec).length || want.some(([k, v]) => have[k] !== v)) return false;
   return !(e.enabled instanceof TomlRaw && e.enabled.raw === 'false');
 }
 
-function renderCodexTable(spec, eol) {
-  const env = Object.entries(spec.env ?? {});
+function renderCodexTable(spec, eol, t) {
+  const env = [...Object.entries(spec.env ?? {}), ...extraEnv(t.entry, spec)];
   return [
     `[mcp_servers.${SERVER_NAME}]`,
     `command = ${tomlString(spec.command)}`,
     `args = [${spec.args.map(tomlString).join(', ')}]`,
-    ...(env.length ? [`env = { ${env.map(([k, v]) => `${tomlKey(k)} = ${tomlString(v)}`).join(', ')} }`] : []),
+    ...(env.length ? [`env = { ${env.map(([k, v]) => `${tomlKey(k)} = ${tomlValue(v)}`).join(', ')} }`] : []),
+    ...t.extras.map((x) => x.replace(/\r?\n$/, '')),
   ].join(eol) + eol;
 }
 
@@ -598,6 +648,7 @@ function renderCodexTable(spec, eol) {
  * config.toml 내용에 office-kit 표를 넣거나(spec) 빼고(null) 새 내용을 돌려준다.
  * office-kit 표·키와 안내 줄 밖의 내용은 바꾸지 않는다 (지운 표 앞의 빈 줄만 함께 지운다).
  * 이미 [mcp_servers.office-kit] 표가 있으면 그 자리에서 바꾸고, 없으면 파일 끝에 붙인다.
+ * 바꿀 때 사용자가 그 표에 더한 것(시간 제한·env·도구별 표·주석)은 지키고, 뺄 때는 모두 지운다.
  */
 export function editCodexToml(text, spec) {
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
@@ -611,7 +662,8 @@ export function editCodexToml(text, spec) {
   const anchor = spec ? t.anchor : null;
   const markLine = (addedEol) => MARK + (addedEol ? ` ${ADDED_EOL}` : '') + eol;
   const keep = anchor ? t.cuts.find((c) => c.mark && c.end === anchor.start) : null; // 표 바로 위 안내 줄은 둔다
-  const pieces = t.cuts.map((c) => (c === anchor ? { start: c.start, end: c.end, text: renderCodexTable(spec, eol) }
+  const cuts = spec ? t.cuts.filter((c) => !c.sub) : t.cuts;
+  const pieces = cuts.map((c) => (c === anchor ? { start: c.start, end: c.end, text: renderCodexTable(spec, eol, t) }
     : c === keep ? { start: c.start, end: c.end, text: c.legacy ? markLine(c.addedEol) : text.slice(c.start, c.end) } // 예전 표시 줄은 새 안내 줄로
     : { start: c.lead, end: c.end, text: '' }))
     .sort((a, b) => a.start - b.start);
@@ -628,7 +680,7 @@ export function editCodexToml(text, spec) {
   }
   if (spec && !anchor) {
     const addEol = out.replace(/^﻿/, '').length > 0 && !out.endsWith('\n');
-    out += (addEol ? eol : '') + markLine(addEol) + renderCodexTable(spec, eol);
+    out += (addEol ? eol : '') + markLine(addEol) + renderCodexTable(spec, eol, t);
   }
   return out;
 }

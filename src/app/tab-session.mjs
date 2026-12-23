@@ -93,7 +93,10 @@ export function restorePlan(session, { exists = existsSync } = {}) {
   for (const w of session.windows) {
     if (!w || typeof w !== 'object') continue;
     const tabs = Array.isArray(w.tabs) ? w.tabs : [];
+    const text = (v) => typeof v === 'string' && !!v;
     const keep = tabs.map((t) => {
+      // 모양이 이상한 탭 하나 때문에 시작이 막히지 않게 버린다
+      if (!text(t?.path) || (t.convertedFrom != null && t.convertedFrom !== '' && !text(t.convertedFrom))) return false;
       const src = t?.convertedFrom || t?.path;
       const ok = !src || isUncPath(src) || exists(src);
       if (!ok) missing.push(src);

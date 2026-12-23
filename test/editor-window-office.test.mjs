@@ -510,11 +510,13 @@ test('Office 편집 창 (가짜 electron)', async (t) => {
     fixMode = 'none';
     assert.equal((await call(w, 'editor:save', new Uint8Array(readFileSync(doc)), { reason: 'user' })).ok, true);
     assert.equal(existsSync(file), true);
-    // 복구하면 닫을 때 지운다 (편집 창이 그 내용을 들고 있으므로 저장 여부는 닫기 대화상자가 묻는다)
+    // 복구한 내용은 편집 창이 '저장 안 함' 상태로 들고 있다 → 닫을 때 묻고, '저장 안 함'을 고르면 지운다
     utimesSync(doc, old, old);
     g = await call(w, 'editor:get-document');
     assert.ok(g.value.draft);
     assert.equal((await call(w, 'editor:draft', 'read')).ok, true);
+    fake.replies.set(w.wc.id, true);
+    fake.dialogAnswers.push(1);
     void mgr.close(pathOf(w));
     assert.ok(await until(() => w.wc.isDestroyed()));
     assert.equal(existsSync(file), false);
