@@ -8,6 +8,7 @@ import {
 import PptxGenJS from 'pptxgenjs';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
+import { writeFileAtomic } from './atomic.mjs';
 import { Hwp } from './hwp.mjs';
 import { csvCellValue } from './officefile.mjs';
 import { cleanText } from './text.mjs';
@@ -157,7 +158,7 @@ export async function createDocument(output, markdown) {
   if (ext === 'hwp' || ext === 'hwpx') { toHwp(blocks).save(output); return output; }
   const build = { docx: toDocx, pptx: toPptx, xlsx: toXlsx }[ext];
   if (!build) throw new Error(`새로 만들 수 없는 형식: .${ext} (hwp, hwpx, docx, pptx, xlsx 가능)`);
-  writeFileSync(output, Buffer.from(await build(blocks)));
+  writeFileAtomic(output, Buffer.from(await build(blocks)));
   return output;
 }
 
@@ -276,7 +277,7 @@ export async function createBlankDocument(output, { title, overwrite = false } =
   const ext = extname(output).slice(1).toLowerCase();
   const t = typeof title === 'string' ? cleanText(title).replace(/\n/g, ' ').trim() : '';
   const bytes = await blankBytes(ext, t);
-  if (overwrite) { writeFileSync(output, bytes); return output; }
+  if (overwrite) { writeFileAtomic(output, bytes); return output; }
   try {
     writeFileSync(output, bytes, { flag: 'wx' }); // 없을 때만 만든다
   } catch (err) {
