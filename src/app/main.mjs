@@ -174,11 +174,10 @@ async function start() {
     }
     return paths.at(-1) ?? null;
   }
+  const isOpenableFile = (p) => { try { return OPENABLE_EXTS.includes(extOf(p)) && statSync(p).isFile(); } catch { return false; } };
   /** 시작 명령줄의 열 파일 모두 (여러 개를 끌어다 놓음, 끝내는 동안 연 파일로 다시 시작). 없으면 fileFromArgv처럼 마지막 인수 */
   function filesFromArgv(argv) {
-    const files = argv.slice(1).filter((a) => a && !a.startsWith('-')).map((a) => resolve(a)).filter((p) => {
-      try { return OPENABLE_EXTS.includes(extOf(p)) && statSync(p).isFile(); } catch { return false; }
-    });
+    const files = argv.slice(1).filter((a) => a && !a.startsWith('-')).map((a) => resolve(a)).filter(isOpenableFile);
     return files.length ? files : [fileFromArgv(argv)].filter(Boolean);
   }
   /** 다시 시작할 때 넘길 인수: 열고 시작한 파일은 뺀다 */
@@ -649,10 +648,13 @@ async function start() {
     return r.canceled ? [] : r.filePaths;
   }
 
-  async function batchScan({ inputs, recursive } = {}) {
+  const batchOutDir = (outDir) => (typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined);
+  /** 바꿀 파일 세기. lost: 덮어쓸 .hwpx 가운데 버전이 남지 않을 수 (너무 많이 덮어쓸 때 시작 전에 알린다) */
+  async function batchScan({ inputs, recursive, overwrite, outDir } = {}) {
     const m = await loadBatch();
     const { items, truncated } = m.collectHwpFiles(pathList(inputs), { recursive: recursive !== false });
-    return { count: items.length, truncated, files: items.slice(0, 200).map((it) => it.src) };
+    const sizes = overwrite === true ? m.planBatchOutputs(items, batchOutDir(outDir)).map((x) => statOf(x.out)?.size).filter((n) => n != null) : [];
+    return { count: items.length, truncated, files: items.slice(0, 200).map((it) => it.src), lost: backups.batchOverflow(sizes) };
   }
 
   async function batchStart(wc, args) {
@@ -666,9 +668,8 @@ async function start() {
     // 디스크의 파일을 바꾸므로 편집 탭의 저장 안 한 내용은 빠진다 → 명단 창처럼 먼저 저장하게 한다
     const dirty = items.filter((it) => unsaved(it.src)).map((it) => basename(it.src));
     if (dirty.length) throw fail(`‘${dirty.slice(0, 5).join('’, ‘')}’에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요`, 'EDITOR_DIRTY');
-    const out = typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined;
     const r = await m.convertHwpBatch(items, {
-      outDir: out, overwrite: overwrite === true,
+      outDir: batchOutDir(outDir), overwrite: overwrite === true,
       signal: run.signal,
       onReplace: (p) => keepVersion(p, 'batch'), // 덮어쓰기 전의 .hwpx를 버전으로 남긴다
       onProgress: ({ index, total, result }) => sendTo(run.wc, 'batch:progress', { index, total, result }),
@@ -2321,6 +2322,7 @@ async function start() {
     for (const id of quitClosed.splice(0)) sessionCall('removeWindow', id);
     for (const tw of tabWindows.values()) wakeActive(tw);
     // 끝내는 동안 탐색기에서 연 문서: 닫다 만 창의 정리(닫는 중 표시 풀기)가 끝난 뒤 연다 (새 창이 아니라 그 창에)
+    for (const q of openQueue) q.late = false;
     void Promise.allSettled([...tabWindows.values()].map((tw) => tw.closing).filter(Boolean)).then(() => flushOpens());
   }
 
@@ -2846,13 +2848,14 @@ async function start() {
     setUpdate({ phase: 'ready' });
   }
 
-  /** 창이 모두 닫히고 세션을 확정한 뒤: 파일을 한 번 더 확인하고 설치 프로그램을 띄운다. 못 하면 알린다 (던지지 않는다) */
+  /** 창이 모두 닫히고 세션을 확정한 뒤: 파일을 한 번 더 확인하고 설치 프로그램을 띄운다. 못 하면 알린다 (던지지 않는다) → 띄웠으면 true */
   async function startInstaller() {
     const { release, file } = installPending;
     installPending = null;
     try {
       await updater.recheck(release, file);
       await runInstaller(file, { spawn: updateDeps.spawn });
+      return true;
     } catch (err) {
       console.error('[update] 설치 실패:', err?.detail ?? err?.message ?? err);
       const kept = err?.code !== 'BAD_FILE';
@@ -2862,6 +2865,7 @@ async function start() {
         buttons: kept ? ['폴더 열기', '닫기'] : ['닫기'], defaultId: 0, cancelId: kept ? 1 : 0, noLink: true,
       }).catch(() => ({ response: 1 }));
       if (kept && response === 0) await Promise.resolve(shell.openPath(dirname(file))).catch(() => {});
+      return false;
     }
   }
 
@@ -3684,13 +3688,15 @@ async function start() {
 
   // 탐색기에서 연 파일의 줄 (Section 1 #6): 첫 탭 창의 홈 뷰가 준비(app:init)되기 전에 온 것은 줄에 섰다가 차례로 연다.
   // 시작은 탭 창 하나. 명령줄에 파일이 있으면(D4 탐색기 시작) 홈 + 그 파일 탭 (지난 세션 복원은 하지 않는다)
-  const openQueue = [];
+  const openQueue = []; // { p, late: 끝내기가 시작된 뒤에 왔다 }
+  /** 끝내는 동안 와서 못 연 문서 (끝내기 전에 온 것은 사용자가 앱과 함께 닫은 것이라 되살리지 않는다) */
+  const lateFiles = () => openQueue.splice(0).filter((q) => q.late).map((q) => q.p);
   let opensReady = false;
   let flushing = null;
   /** 탐색기 파일 하나를 줄에 세운다 (준비됐으면 바로 연다) */
   function queueOpen(p) {
     if (!p) return;
-    openQueue.push(p);
+    openQueue.push({ p, late: appQuitting });
     flushOpens();
   }
   /** 줄에 선 파일을 차례로 연다 (하나씩 끝나기를 기다린다). 첫 파일은 부른 자리에서 바로 갈래를 정한다 */
@@ -3700,14 +3706,14 @@ async function start() {
     flushing = (async () => {
       // 끝내기가 시작되면 남은 것은 줄에 둔다 (끝내기를 취소하면 cancelQuit이 연다)
       while (openQueue.length && !appQuitting) {
-        const p = openQueue.shift();
+        const next = openQueue.shift();
         try {
-          const r = await openFromExplorer(p);
+          const r = await openFromExplorer(next.p);
           // 확인용 캡처: 문서 탭으로 연 문서를 바뀐 내용으로 바꿔 둔다
           const cur = SMOKE_DIFF && r?.mode === 'doc' ? targetOf(recentWindow()) : null;
           if (cur) copyFileSync(SMOKE_DIFF, cur);
         } catch (err) {
-          if (appQuitting && err?.code === 'OPEN_ABORTED') openQueue.unshift(p); // 여는 사이 끝내기가 시작됐다 → 줄에 되돌린다
+          if (appQuitting && err?.code === 'OPEN_ABORTED') openQueue.unshift(next); // 여는 사이 끝내기가 시작됐다 → 줄에 되돌린다
           else toastIn(recentWindow(), err?.message ?? String(err));
         }
       }
@@ -3726,10 +3732,17 @@ async function start() {
   // 탐색기 시작 세션의 홈 '지난 탭 다시 열기'를 이미 눌렀는가 (한 번만)
   let lastRestored = false;
   for (const p of startFiles) queueOpen(p);
+  // 새 버전을 설치하는 동안 연 문서: 지난 탭을 되돌린 뒤에 연다. 설치를 그만두고 한참 뒤에 켰으면 열지 않는다
+  const openNext = SMOKE ? null : settings.get('openNext');
+  if (openNext) {
+    try { settings.set({ openNext: null }); } catch (err) { console.error('[open] 열 문서 기록 지우기 실패:', err?.message ?? err); }
+    const fresh = Math.abs(Date.now() - openNext.at) < 60 * 60 * 1000 && Array.isArray(openNext.files);
+    for (const p of fresh ? openNext.files.filter((f) => typeof f === 'string' && isOpenableFile(f)) : []) queueOpen(p);
+  }
 
   // 끝내기(메뉴·window-all-closed 등): 끝내기를 막고 창마다 차례로 묻는다. 다 닫히면 다시 app.quit() (그때는 막지 않는다)
   let quitBusy = false;
-  let installing = false; // 새 버전 설치로 끝낸다 (다시 시작하지 않는다)
+  let installing = false; // 설치 프로그램을 띄웠다 (새 버전은 그쪽이 켠다 → 다시 시작하지 않는다)
   let updateTimer = null;
   const quitCanceled = () => { relaunchPending = null; cancelInstall(); cancelQuit(); };
   app.on('before-quit', (e) => {
@@ -3747,10 +3760,10 @@ async function start() {
         // 끝내기가 정해진 뒤에만: 취소할 수 있을 때 적으면 지난 탭들을 잃는다
         if (ok && (installPending || relaunchPending)) { sessionCall('asNormal'); sessionCall('finalize'); }
         // 새 버전 설치: 다 닫힌 뒤에만 설치 프로그램을 띄우고 끝낸다 (띄우는 동안 온 끝내기는 quitBusy가 막는다)
-        if (ok && installPending) { installing = true; return startInstaller().finally(() => { quitBusy = false; app.quit(); }); }
+        if (ok && installPending) return startInstaller().then((started) => { installing = started; }).finally(() => { quitBusy = false; app.quit(); });
         quitBusy = false;
         if (!ok) { quitCanceled(); return undefined; }
-        if (relaunchPending) app.relaunch({ args: [...relaunchPending.args, ...openQueue.splice(0)] });
+        if (relaunchPending) app.relaunch({ args: [...relaunchPending.args, ...lateFiles()] });
         app.quit();
         return undefined;
       },
@@ -3770,8 +3783,11 @@ async function start() {
   app.on('will-quit', () => {
     // 세션은 이미 확정했다 (끝내기 차례·마지막 창 닫기). 미뤄 둔 쓰기가 끝난 뒤에 돌지 않게 멈춘다
     keeper?.stop();
-    // 끝내는 동안 탐색기에서 연 문서가 줄에 남았으면 그 문서들로 다시 시작한다
-    if (openQueue.length && !installing && !SMOKE) app.relaunch({ args: [...argsWithoutFiles(), ...openQueue.splice(0)] });
+    // 끝내는 동안 탐색기에서 연 문서가 줄에 남았으면 그 문서들로 다시 시작한다. 새 버전을 설치하면 적어 두고 새 버전이 연다
+    const late = SMOKE ? [] : lateFiles();
+    if (late.length && installing) {
+      try { settings.set({ openNext: { at: Date.now(), files: late } }); } catch (err) { console.error('[open] 열 문서 적기 실패:', err?.message ?? err); }
+    } else if (late.length) app.relaunch({ args: [...argsWithoutFiles(), ...late] });
     clearTimeout(updateTimer);
     clearInterval(updateTimer);
     for (const hub of allHubs()) stopWatch(hub);

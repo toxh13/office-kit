@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import fsm from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -486,4 +488,74 @@ test('닫기 확인창에서 저장하는 동안 고친 내용이 있으면 다�
   assert.equal(await mgr.close(p), true);
   assert.equal(saves, 3);
   assert.equal(await hasPart(p, 'save3.txt'), true);
+});
+
+/** 복구 사본을 옮기지도 복사하지도 못하게 (백신·동기화가 잡고 있을 때처럼) */
+async function blockMoves(fn) {
+  const { renameSync, copyFileSync } = fsm;
+  const bad = (f) => (a, b, ...x) => {
+    if (/office-drafts.*\.\d+(-\d+)?\.\w+$/.test(String(b))) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    return f(a, b, ...x);
+  };
+  Object.assign(fsm, { renameSync: bad(renameSync), copyFileSync: bad(copyFileSync) });
+  syncBuiltinESMExports();
+  try { return await fn(); } finally { Object.assign(fsm, { renameSync, copyFileSync }); syncBuiltinESMExports(); }
+}
+
+test('복구 사본을 옮기지 못했을 때도 답하지 않은 사본·열지 못한 사본을 지우거나 덮어쓰지 않는다', async (t) => {
+  const { ud, docs, fake, mgr, open } = await rig(t);
+  const p = join(docs, '메모.docx');
+  const live = draftPathFor(ud, p);
+  const base = async (name) => withPart(readFileSync(p), name, '1');
+  const start = async () => { rmSync(live, { force: true }); await crashed(ud, p); const r = await open(p); assert.ok(r.doc.draft); return r.wc; };
+  const draft = (wc, op) => fake.invoke(wc, 'editor:draft', op);
+  await blockMoves(async () => {
+    // 복구한 뒤 자동 저장: 같은 자리에 쓴 새 사본을 지우지 않는다
+    let wc = await start();
+    assert.equal((await draft(wc, 'read')).ok, true);
+    assert.equal((await auto(fake, wc, await base('restored.txt'))).ok, true);
+    assert.equal(await hasPart(live, 'restored.txt'), true, '방금 쓴 사본');
+    await mgr.close(p);
+    assert.equal(existsSync(live), false, '그 뒤 정상 닫기');
+
+    // 편집기가 열지 못함(keep) → 다시 권하고, 자동 저장이 덮어쓰지 않고, 닫아도 남는다
+    wc = await start();
+    await draft(wc, 'read');
+    assert.ok((await draft(wc, 'keep')).value.next, '다시 권한다');
+    assert.equal((await auto(fake, wc, await base('new.txt'))).ok, false);
+    assert.equal(await hasPart(live, 'old.txt'), true);
+    await mgr.close(p);
+    assert.equal(await hasPart(live, 'old.txt'), true);
+
+    // 복구했지만 저장하지도 버리지도 않고 닫음
+    wc = await start();
+    await draft(wc, 'read');
+    await mgr.close(p);
+    assert.equal(await hasPart(live, 'old.txt'), true);
+
+    // 답하지 않고 저장: 문서가 더 새로워져도 다음에 다시 권한다
+    wc = await start();
+    assert.equal((await fake.invoke(wc, 'editor:save', await base('saved.txt'), { reason: 'user' })).ok, true);
+    await mgr.close(p);
+    assert.ok((await open(p)).doc.draft);
+    // '저장 안 함'·버리기는 지운다
+    wc = fake.views.at(-1).webContents;
+    assert.deepEqual((await draft(wc, 'discard')).value, { discarded: true });
+    assert.equal(existsSync(live), false);
+    assert.equal((await auto(fake, wc, await base('new.txt'))).ok, true);
+    await mgr.close(p);
+    wc = await start();
+    await draft(wc, 'read');
+    fake.replies.set(wc.id, true);
+    fake.dialogAnswers.push(1);
+    await mgr.close(p);
+    assert.equal(existsSync(live), false);
+  });
+  // 다시 옮길 수 있게 되면 자동 저장이 그때 옮긴다
+  let wc;
+  await blockMoves(async () => { wc = await start(); await draft(wc, 'read'); await draft(wc, 'keep'); });
+  assert.equal((await auto(fake, wc, await base('new.txt'))).ok, true);
+  assert.equal(await hasPart(live, 'new.txt'), true);
+  assert.equal(await hasPart(draftOffersFor(ud, p)[0].file, 'old.txt'), true);
+  assert.equal(await zipHas((await draft(wc, 'read')).value.bytes, 'old.txt'), true, '띠도 옮긴 사본을 가리킨다');
 });

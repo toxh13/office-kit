@@ -38,6 +38,15 @@ test('일괄 변환: 편집 탭에 저장하지 않은 내용이 있는 문서�
   assert.deepEqual(versions().map((v) => v.reason), ['batch']);
   assert.deepEqual(readFileSync(join(app.ud, 'backups', versions()[0].file)), before, '덮어쓰기 전 내용');
 
+  // 버전을 남길 수 있는 수보다 많이 덮어쓰면 시작 전에 알린다 (화면이 고르는 칸에 보인다)
+  const many = join(app.docs, '많이');
+  mkdirSync(many);
+  for (let i = 0; i < 503; i++) for (const ext of ['hwp', 'hwpx']) writeFileSync(join(many, `${i}.${ext}`), 'x');
+  const scan = async (args) => (await fake.invokeFrom(home, 'batch:scan', { inputs: [many], ...args })).value;
+  assert.equal((await scan({ overwrite: true })).lost, 3);
+  assert.equal((await scan({ overwrite: false })).lost, 0);
+  assert.equal((await scan({ overwrite: true, outDir: join(app.docs, '다른 곳') })).lost, 0, '덮어쓸 것이 없다');
+
   // 남기지 못하면 덮어쓰지 않는다
   writeFileSync(out, before);
   const index = join(app.ud, 'backups', 'index.json');

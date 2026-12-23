@@ -283,7 +283,8 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
 - 탭 창(`tab-window.mjs`): 맨 위 탭 줄, 그 아래 고른 탭의 본문, 오른쪽 AI 패널. 문서 상태는 두지 않는다. 지난 탭은 `tab-session.mjs`가 설정에 적어 두고 다시 켤 때 연다.
   탭마다 형식 표시(한·W·X·P·PDF)가 붙는다. 설정 `tabGroups`(기본 끔)를 켜면 한글 → Word → Excel → PowerPoint → PDF 차례로 모으고 형식이 바뀌는 곳에 구분선을 넣는다.
 - `store.mjs`: 설정(JSON, 원자적 쓰기, AI마다 모델 따로 `models: {claude, codex}`), 최근 파일, 백업
-  = 문서 버전 (`userData/backups`, 항목마다 까닭 `reason`: `open`·`editor`·`ai`·`restore`, 문서마다 최근 30개(main의 `maxPerSource`), 모두 합쳐 200개·2GB),
+  = 문서 버전 (`userData/backups`, 항목마다 까닭 `reason`: `open`·`editor`·`ai`·`restore`, 문서마다 최근 30개(main의 `maxPerSource`), 모두 합쳐 200개·2GB.
+  일괄 변환이 덮어쓴 것(`batch`)은 따로 세어 500개·1GB까지 — 다른 버전을 밀어내지 않는다),
   미리보기 PDF 기억 `createPreviewCache` (`userData/preview-cache`, 열쇠 = 경로·크기·수정 시각·방식의 해시, 40개·512MB).
 - 버전을 남기는 때: 문서를 열 때, 편집 창이 덮어쓰기 전, AI 대화(`ai:send`)마다 시작 전, 되돌리기 전. 같은 내용이면 있던 것을 다시 쓴다 (처음 까닭 그대로).
 - '원래대로'(`doc:restore`)는 그 문서의 AI 대화를 멈춘 뒤 버전으로 되돌리고, 다음 메시지부터 새 대화로 시작한다.
@@ -306,6 +307,7 @@ downloadHancomSecurityModule(destDir) → 한컴 공식 배포본만 받음 (사
   `OFFICEKIT_SMOKE_EDITOR=1`이면 그 문서를 편집 창으로도 열어, 다 뜨면(또는 실패 안내가 뜨면) `<png>-editor.png`로 찍고 주 창을 찍는다 (편집기가 못 뜨면 종료 코드 1).
 - ESM 진입 파일에서 `await app.whenReady()`를 최상위에서 기다리면 멈춘다 → `start()`를 기다리지 않고 부른다.
 - 정리(감시 끄기·AI 대화 멈춤·미리보기 PDF 지우기)는 `will-quit`에서 한다. '끝내기'가 편집 창의 저장 확인에서 **취소**될 수 있어서 `before-quit`에서는 하지 않는다.
+- 끝내기가 시작된 **뒤에** 탐색기에서 온 문서만 앱을 다시 켜서 연다(`lateFiles`). 새 버전을 설치하는 중이면 설정 `openNext`에 적고 다음 시작이 한 번 연다(1시간 안).
 
 ### 새 버전 알림 (src/app/updater.mjs)
 ```js

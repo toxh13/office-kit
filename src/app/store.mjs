@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   recent: [],              // [{ path, openedAt }]
   tabSession: null,        // 지금 세션 (모양은 tab-session.mjs)
   lastTabSession: null,    // 지난 세션 (모양은 tab-session.mjs)
+  openNext: null,          // 새 버전을 설치하는 동안 탐색기에서 연 문서 { at, files } → 다음 시작이 한 번 연다
   update: Object.freeze({ auto: true, lastCheck: 0, skip: '', found: '' }), // 새 버전 알림: 저절로 확인, 마지막으로 확인한 때, 건너뛴 버전, 찾아 둔 새 버전
   officeEditor: { settings: {} }, // 문서·표·슬라이드 편집기가 보관하는 설정 (편집기의 state.get/set, 값마다 8KB)
 });
@@ -39,6 +40,10 @@ export const OFFICE_STATE_MAX_KEYS = 128;
 // 백업(문서 버전): 모두 합쳐 이만큼까지 (개수·바이트). 문서마다 몫은 main이 maxPerSource로 (최근 30개)
 export const BACKUP_KEEP = 200;
 export const BACKUP_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+// 일괄 변환이 덮어쓴 버전(reason 'batch')의 몫은 따로: 한 번에 수백 개가 생겨도 다른 버전을 밀어내지 않고, 다른 버전도 이 몫을 줄이지 않는다.
+// 1GB = 한글 문서 하나를 2MB로 넉넉히 쳐서 500개 (디스크에는 평소 몫과 합쳐 3GB까지)
+export const BATCH_BACKUP_KEEP = 500;
+export const BATCH_BACKUP_MAX_BYTES = 1024 * 1024 * 1024;
 /** 백업을 만든 까닭 → 버전 목록에 보일 말 (화면도 같은 이름을 쓴다) */
 export const BACKUP_REASONS = ['open', 'editor', 'ai', 'restore', 'batch'];
 
@@ -264,9 +269,9 @@ export function hashFile(path) { return createHash('sha1').update(readFileSync(p
 /**
  * 원본 백업 = 문서 버전. dir = userData/backups
  * 파일 이름은 <yyyyMMdd-HHmmss>-<원래이름>, 원래 경로·까닭(reason)·내용 해시는 index.json에 적어 둔다.
- * keep: 모두 합쳐 몇 개까지, maxBytes: 모두 합쳐 몇 바이트까지 (방금 것·protect는 넘어도 남긴다)
+ * keep: 모두 합쳐 몇 개까지, maxBytes: 모두 합쳐 몇 바이트까지 (방금 것·protect는 넘어도 남긴다). batchKeep·batchMaxBytes: 일괄 변환 몫
  */
-export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_BYTES } = {}) {
+export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_BYTES, batchKeep = BATCH_BACKUP_KEEP, batchMaxBytes = BATCH_BACKUP_MAX_BYTES } = {}) {
   mkdirSync(dir, { recursive: true });
   const indexFile = join(dir, 'index.json');
   // 색인을 잃으면 '원래대로'·버전 목록이 모두 사라지므로 깨진 것은 살리고, 못 읽은 것은 덮어쓰지 않는다 (strict)
@@ -281,15 +286,16 @@ export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_B
   // 최근 것부터. 같은 시각이면 나중에 추가한 것이 앞 (정렬은 안정적이므로 뒤집은 뒤 정렬)
   const forSource = (list, source) => list.filter((e) => samePath(e.source, source)).reverse().sort((a, b) => lastUse(b) - lastUse(a));
   const nameOf = (x) => (typeof x === 'string' ? x : x?.file);
+  const isBatch = (e) => e.reason === 'batch';
 
   return {
     dir,
     /**
      * 원본 복사. 같은 내용의 백업이 이미 있으면 새로 만들지 않고 그것을 돌려준다 → { file, path, time, source, reused }
      * protect: 정리할 때 지우면 안 되는 백업(파일 이름 또는 항목) — 열린 문서의 '원래대로' 기준 등
-     * maxPerSource: 이 문서의 백업은 최근 n개만 (protect·방금 것은 남기고 개수에 센다). 0이면 따로 세지 않음
+     * maxPerSource: 이 문서의 백업은 최근 n개만 (protect·방금 것은 남기고 개수에 센다. 일괄 변환 몫은 따로 n개). 0이면 따로 세지 않음
      * reason: 왜 만드는지 ('open' 문서를 열 때 | 'editor' 편집 창 저장 전 | 'ai' AI 대화 전 | 'restore' 원래대로 전 | 'batch' HWPX 일괄 변환이 덮어쓰기 전).
-     *   같은 내용의 백업을 다시 쓰면 처음 까닭을 그대로 둔다 (그 내용이 처음 생긴 때를 말하므로)
+     *   같은 내용의 백업을 다시 쓰면 처음 까닭을 그대로 둔다 (그 내용이 처음 생긴 때를 말하므로). 단 일괄 변환 몫은 새 까닭으로 바꿔 평소 몫으로 옮긴다
      */
     backup(source, now = new Date(), { protect = [], maxPerSource = 0, reason = null } = {}) {
       source = resolve(source);
@@ -300,6 +306,7 @@ export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_B
       if (entry) {
         // 다시 쓴 백업은 가장 최근 것으로 쳐서 정리 순서에서 뒤로 보낸다
         entry.usedAt = now.getTime();
+        if (isBatch(entry) && !isBatch({ reason })) { if (BACKUP_REASONS.includes(reason)) entry.reason = reason; else delete entry.reason; }
       } else {
         const name = shortName(basename(source), 220); // 앞에 붙는 시각·번호까지 255자를 넘지 않게
         let file = `${stamp(now)}-${name}`;
@@ -308,34 +315,45 @@ export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_B
         entry = { file, source, time: now.getTime(), hash, size: statSync(source).size, ...(BACKUP_REASONS.includes(reason) ? { reason } : {}) };
         list.push(entry);
       }
-      // 오래 안 쓴 것부터 지워 keep개만 남긴다. 방금 것과 protect는 남긴다
+      // 방금 것과 protect는 정리해도 남긴다
       const keepSet = new Set([entry.file, ...[].concat(protect).map(nameOf).filter(Boolean)]);
       // 이 문서 몫: 자주 저장해도 다른 문서의 백업을 밀어내지 않게 최근 maxPerSource개만
       if (maxPerSource > 0) {
-        let kept = 0;
+        const kept = { true: 0, false: 0 };
         for (const e of forSource(list, source)) {
-          if (keepSet.has(e.file) || kept < maxPerSource) { kept++; continue; }
+          if (keepSet.has(e.file) || kept[isBatch(e)] < maxPerSource) { kept[isBatch(e)]++; continue; }
           try { rmSync(join(dir, e.file), { force: true }); } catch { continue; }
           list.splice(list.indexOf(e), 1);
         }
       }
       list.sort((a, b) => lastUse(a) - lastUse(b));
-      for (let i = 0; list.length > keep && i < list.length;) {
-        if (keepSet.has(list[i].file)) { i++; continue; }
-        // 다른 프로그램이 잡고 있어 못 지우면 목록에 남겨 두고 다음에 다시 지운다
-        try { rmSync(join(dir, list[i].file), { force: true }); } catch { i++; continue; }
-        list.splice(i, 1);
-      }
-      // 바이트 한도: 큰 문서를 자주 저장해도 디스크를 다 쓰지 않게 (오래 안 쓴 것부터)
-      let bytes = list.reduce((n, e) => n + (e.size ?? 0), 0);
-      for (let i = 0; bytes > maxBytes && i < list.length;) {
-        if (keepSet.has(list[i].file)) { i++; continue; }
-        try { rmSync(join(dir, list[i].file), { force: true }); } catch { i++; continue; }
-        bytes -= list[i].size ?? 0;
-        list.splice(i, 1);
-      }
+      // 몫마다 오래 안 쓴 것부터 지워 개수·바이트 한도를 맞춘다 (큰 문서를 자주 저장해도 디스크를 다 쓰지 않게)
+      const trim = (part, max, maxSize) => {
+        let count = part.length;
+        let bytes = part.reduce((n, e) => n + (e.size ?? 0), 0);
+        for (const e of part) {
+          if (count <= max && bytes <= maxSize) break;
+          if (keepSet.has(e.file)) continue;
+          // 다른 프로그램이 잡고 있어 못 지우면 목록에 남겨 두고 다음에 다시 지운다
+          try { rmSync(join(dir, e.file), { force: true }); } catch { continue; }
+          list.splice(list.indexOf(e), 1);
+          count -= 1;
+          bytes -= e.size ?? 0;
+        }
+      };
+      trim(list.filter((e) => isBatch(e)), batchKeep, batchMaxBytes);
+      trim(list.filter((e) => !isBatch(e)), keep, maxBytes);
       store(list);
       return { ...entry, path: join(dir, entry.file), reused };
+    },
+    /** 일괄 변환이 덮어쓸 파일들의 크기(바꾸는 차례) → 버전이 끝까지 남지 않을 수 (한도를 넘으면 먼저 바꾼 것부터 지운다) */
+    batchOverflow(sizes) {
+      let bytes = 0;
+      for (let i = sizes.length - 1, n = 1; i >= 0; i--, n++) {
+        bytes += sizes[i];
+        if (n > batchKeep || bytes > batchMaxBytes) return i + 1;
+      }
+      return 0;
     },
     /** 이 문서의 가장 최근 백업 */
     latest(source) {
