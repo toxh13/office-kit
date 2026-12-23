@@ -135,6 +135,7 @@ function boundaryAfter(f, i) {
   return ch === undefined || !(WORDCH.test(ch) || ch === '(' || ch === '[' || ch === '!' || ch === ':');
 }
 
+const RE_CELL = /(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?=:)/y;
 function matchRef(f, i) {
   RE_AREA.lastIndex = i;
   let m = RE_AREA.exec(f);
@@ -142,6 +143,13 @@ function matchRef(f, i) {
     const r = { kind: 'area', c1: colNum(m[2]), r1: Number(m[4]), a: [!!m[1], !!m[3], !!m[5], !!m[7]] };
     if (m[6]) { r.c2 = colNum(m[6]); r.r2 = Number(m[8]); } else { r.c2 = r.c1; r.r2 = r.r1; r.single = true; r.a[2] = r.a[0]; r.a[3] = r.a[1]; }
     if (r.c1 <= MAX_COL && r.c2 <= MAX_COL && r.r1 >= 1 && r.r2 >= 1 && r.r1 <= MAX_ROW && r.r2 <= MAX_ROW) return { end: RE_AREA.lastIndex, ref: r };
+  }
+  // A2:INDEX(…), A2:시트!B5처럼 뒤가 주소가 아닌 범위: 앞 주소만
+  RE_CELL.lastIndex = i;
+  m = RE_CELL.exec(f);
+  if (m) {
+    const c = colNum(m[2]); const r = Number(m[4]);
+    if (c <= MAX_COL && r >= 1 && r <= MAX_ROW) return { end: RE_CELL.lastIndex, ref: { kind: 'area', c1: c, r1: r, c2: c, r2: r, single: true, a: [!!m[1], !!m[3], !!m[1], !!m[3]] } };
   }
   RE_COLS.lastIndex = i;
   m = RE_COLS.exec(f);
@@ -231,6 +239,18 @@ export function scanRefs(f) {
       continue;
     }
     i++;
+  }
+  return joinSpans(f, out);
+}
+/** 시트1!A2:시트1!B5 → 범위 하나로 (따로 옮기면 가장자리를 지울 때 한쪽만 #REF!가 된다) */
+function joinSpans(f, toks) {
+  const out = [];
+  for (const t of toks) {
+    const p = out.at(-1);
+    if (p && t.sheet !== null && !t.external && p.end === t.start - 1 && f[p.end] === ':' && p.ref.single && t.ref.single && p.ref.kind === 'area' && sameName(p.sheet, t.sheet)
+      && p.ref.r1 <= t.ref.r1 && p.ref.c1 <= t.ref.c1) {
+      out[out.length - 1] = { ...p, end: t.end, ref: { ...p.ref, c2: t.ref.c1, r2: t.ref.r1, single: false, a: [p.ref.a[0], p.ref.a[1], t.ref.a[0], t.ref.a[1]] } };
+    } else out.push(t);
   }
   return out;
 }
@@ -931,7 +951,7 @@ function describe(op, d = {}) {
     }
     case 'clear': return `${op.range} ${CLEAR_KO[op.what]} 지움${on(d)}`;
     case 'insert_rows': return `${op.at}행 앞에 ${op.count}행 넣음 — 원래 ${op.at}행부터는 ${op.at + op.count}행부터로 밀림${on(d)}`;
-    case 'delete_rows': return `${op.at}${op.count > 1 ? `~${op.at + op.count - 1}` : ''}행 지움 — 그 아래 행은 ${op.count}행씩 당겨짐${on(d)}`;
+    case 'delete_rows': return `${op.at}${op.count > 1 ? `~${op.at + op.count - 1}` : ''}행 지움 — ${d.kept?.length ? `표 ${d.kept.map(q).join(', ')}에는 빈 데이터 행 하나(${op.at}행)를 남김${op.count > 1 ? `. 그 아래 행은 ${op.count - 1}행씩 당겨짐` : ''}` : `그 아래 행은 ${op.count}행씩 당겨짐`}${on(d)}`;
     case 'insert_columns': return `${colName(op.at)}열 앞에 ${op.count}열 넣음 — 원래 ${colName(op.at)}열부터는 ${colName(op.at + op.count)}열부터로 밀림${on(d)}`;
     case 'delete_columns': return `${op.columns.replace(/^(\w+):\1$/, '$1')}열 지움 — 그 오른쪽 열은 ${op.count}열씩 당겨짐${on(d)}`;
     case 'format': {
@@ -1133,8 +1153,8 @@ async function rawBook(zip, path) {
     s.parts = splitSheet(xml);
     if (!s.parts) throw damaged(path);
     s.dv = readValidations(s.parts);
-    if (/<x14:sparklineGroups\b/.test(xml)) lost.add('스파크라인');
-    if (/<x14:dataValidations\b/.test(xml)) lost.add('다른 시트를 참조하는 입력 제한');
+    if (/<(?:\w+:)?sparklineGroups\b/.test(xml)) lost.add('스파크라인');
+    if (/<extLst\b[\s\S]*<\w+:dataValidations\b/.test(xml)) lost.add('다른 시트를 참조하는 입력 제한');
     if (/<(?:\w+:)?legacyDrawingHF\b/.test(xml)) lost.add('머리글·바닥글 그림');
     if (/<(?:\w+:)?(oleObjects|controls)\b/.test(xml)) lost.add('양식 컨트롤·포함된 개체');
     if (/<(?:\w+:)?protectedRanges\b/.test(xml)) lost.add('편집 허용 범위');
@@ -1151,19 +1171,19 @@ async function rawBook(zip, path) {
       const dxml = await zip.file(r.part).async('string');
       const drels = await relsOf(zip, r.part);
       const chartIds = new Set(drels.filter((x) => x.type === 'chart').map((x) => x.id));
-      for (const g of dxml.matchAll(/<xdr:graphicFrame\b[\s\S]*?<\/xdr:graphicFrame>/g)) {
-        const rid = /<c:chart\b[^>]*\sr:id="([^"]*)"/.exec(g[0]);
-        if (rid && chartIds.has(rid[1])) s.charts.push({ name: attrOf(/<xdr:cNvPr\b[^>]*>/.exec(g[0])?.[0] ?? '', 'name') ?? '' });
+      for (const g of dxml.matchAll(/<((?:\w+:)?graphicFrame)\b[\s\S]*?<\/\1>/g)) {
+        const rid = /<(?:\w+:)?chart\b[^>]*\s\w+:id="([^"]*)"/.exec(g[0]);
+        if (rid && chartIds.has(rid[1])) s.charts.push({ name: attrOf(/<(?:\w+:)?cNvPr\b[^>]*>/.exec(g[0])?.[0] ?? '', 'name') ?? '' });
         else lost.add('SmartArt 등 그래픽 개체');
       }
-      if (/<xdr:(sp|cxnSp|grpSp)\b/.test(dxml)) lost.add('도형·글상자');
-      if (/<mc:AlternateContent\b/.test(dxml)) lost.add('최신 차트·도형');
+      if (/<(?:\w+:)?(sp|cxnSp|grpSp)(?=[\s>])/.test(dxml)) lost.add('도형·글상자');
+      if (/<(?:\w+:)?AlternateContent\b/.test(dxml)) lost.add('최신 차트·도형');
     }
     for (const r of await relsOf(zip, s.part)) {
       if (r.type === 'vmlDrawing' && r.part && zip.file(r.part)) {
         // 메모 상자가 아닌 것(옛 양식 컨트롤)이나 그림을 채운 메모
         const vml = await zip.file(r.part).async('string');
-        if (/ObjectType="(?!Note")/.test(vml) || (/<v:shape\b/.test(vml) && zip.file(relsPath(r.part)))) lost.add('양식 컨트롤·그림이 든 메모');
+        if (/ObjectType="(?!Note")/.test(vml) || (/<(?:\w+:)?shape(?=[\s>])/.test(vml) && zip.file(relsPath(r.part)))) lost.add('양식 컨트롤·그림이 든 메모');
       }
       if (r.type !== 'table' || !r.part || !zip.file(r.part)) continue;
       const txml = await zip.file(r.part).async('string');
@@ -1425,6 +1445,11 @@ async function loadBook(path) {
 async function forExceljs(buf) {
   const zip = await JSZip.loadAsync(buf);
   await stripForExceljs(zip);
+  // exceljs는 '../tables/table1.xml' 꼴의 표 경로만 안다 (openpyxl은 '/xl/tables/table1.xml'로 적는다)
+  for (const part of Object.keys(zip.files).filter((x) => /^xl\/worksheets\/_rels\/[^/]+\.rels$/.test(x))) {
+    const xml = await zip.file(part).async('string');
+    zip.file(part, xml.replace(/(\sTarget=")\/?(?:xl\/)?(tables\/[^/"]+")/g, '$1../$2'));
+  }
   for (const part of Object.keys(zip.files).filter((x) => /^xl\/tables\/[^/]+\.xml$/.test(x))) {
     const xml = await zip.file(part).async('string');
     const out = xml.replace(/<((?:\w+:)?tableColumn)\b([^>]*?)(?<!\/)>[\s\S]*?<\/\1>/g, (_m, tag, attrs) => `<${tag}${attrs}/>`);
@@ -1589,17 +1614,18 @@ function shiftCalcFormulas(st, target, mv) {
 
 function markFormulaChange(st) { st.recalc = true; }
 
+// (NETWORKDAYS.INTL·WORKDAY.INTL은 2010 함수지만 접두사를 붙이면 #NAME?이 된다)
 // Excel 2010 뒤에 생긴 함수는 파일 안에 '_xlfn.' 접두사를 붙여 적어야 한다 (없으면 Excel이 #NAME?으로 보임)
 const XLFN = new Set(('ACOT ACOTH AGGREGATE ARABIC ARRAYTOTEXT BASE BETA.DIST BETA.INV BINOM.DIST BINOM.DIST.RANGE BINOM.INV BITAND BITLSHIFT BITOR '
   + 'BITRSHIFT BITXOR CEILING.MATH CEILING.PRECISE CHISQ.DIST CHISQ.DIST.RT CHISQ.INV CHISQ.INV.RT CHISQ.TEST COMBINA CONCAT CONFIDENCE.NORM '
   + 'CONFIDENCE.T COT COTH COVARIANCE.P COVARIANCE.S CSC CSCH DAYS DECIMAL ERF.PRECISE ERFC.PRECISE EXPON.DIST F.DIST F.DIST.RT F.INV F.INV.RT '
   + 'F.TEST FILTERXML FLOOR.MATH FLOOR.PRECISE FORECAST.ETS FORECAST.ETS.CONFINT FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT FORECAST.LINEAR '
   + 'FORMULATEXT GAMMA GAMMA.DIST GAMMA.INV GAMMALN.PRECISE GAUSS HYPGEOM.DIST IFNA IFS IMAGE IMCOSH IMCOT IMCSC IMCSCH IMSEC IMSECH IMSINH '
-  + 'IMTAN ISFORMULA ISOMITTED ISOWEEKNUM LOGNORM.DIST LOGNORM.INV MAXIFS MINIFS MODE.SNGL NEGBINOM.DIST NETWORKDAYS.INTL NORM.DIST '
+  + 'IMTAN ISFORMULA ISOMITTED ISOWEEKNUM LOGNORM.DIST LOGNORM.INV MAXIFS MINIFS MODE.SNGL NEGBINOM.DIST NORM.DIST '
   + 'NORM.INV NORM.S.DIST NORM.S.INV NUMBERVALUE PDURATION PERCENTILE.EXC PERCENTILE.INC PERCENTRANK.EXC PERCENTRANK.INC PERMUTATIONA PHI '
   + 'POISSON.DIST QUARTILE.EXC QUARTILE.INC RANK.AVG RANK.EQ RRI SEC SECH SHEET SHEETS SKEW.P STDEV.P STDEV.S SWITCH T.DIST T.DIST.2T '
   + 'T.DIST.RT T.INV T.INV.2T T.TEST TEXTAFTER TEXTBEFORE TEXTJOIN UNICHAR UNICODE VALUETOTEXT VAR.P VAR.S WEBSERVICE WEIBULL.DIST '
-  + 'WORKDAY.INTL XLOOKUP XMATCH XOR Z.TEST').split(' '));
+  + 'XLOOKUP XMATCH XOR Z.TEST').split(' '));
 // 여러 칸으로 넘치는 동적 배열·LAMBDA 계열은 파일 안에 넘침 정보·매개변수 접두사가 따로 있어야 해서 파일 엔진으로는 쓰지 않는다
 const XLFN_EXCEL_ONLY = new Set(('FILTER SORT SORTBY UNIQUE SEQUENCE RANDARRAY TEXTSPLIT VSTACK HSTACK TOCOL TOROW WRAPCOLS WRAPROWS TAKE DROP '
   + 'CHOOSECOLS CHOOSEROWS EXPAND MUNIT MODE.MULT LET LAMBDA MAP REDUCE SCAN BYROW BYCOL MAKEARRAY GROUPBY PIVOTBY').split(' '));
@@ -1765,7 +1791,47 @@ function moveArea(a, mv) {
   return out;
 }
 
+/** 규칙(조건부 서식·입력 제한) 수식은 범위의 왼쪽 위 칸 기준이다 → 그 칸이 지워지면 남은 첫 칸 기준으로 다시 맞춘 뒤 옮긴다 */
+function ruleMover(before, after, mv, shift) {
+  const key = mv.axis === 'row' ? 'r1' : 'c1';
+  const from = Math.min(...before.map((a) => a[key])); const to = Math.min(...after.map((a) => a[key]));
+  const cell = !mv.del ? from : to < mv.at ? to : to + mv.count; // 남는 칸의 원래 자리
+  const slide = (f, n) => (mv.axis === 'row' ? slideFormula(f, n, 0) : slideFormula(f, 0, n));
+  return (f) => slide(shift(slide(f, cell - from)), to - mv.idx(cell));
+}
+
+/** 배열 수식은 한 덩어리라 일부만 지우거나 사이에 넣을 수 없다 (Excel도 거절한다) */
+function checkArrays(ws, axis, at, count, del) {
+  const last = at + count - 1;
+  for (const cell of allCells(ws)) {
+    const ref = cell.type === VT.Formula && cell.value?.shareType === 'array' ? parseArea(cell.value.ref ?? '') : null;
+    if (!ref) continue;
+    const [a, b] = axis === 'row' ? [ref.r1, ref.r2] : [ref.c1, ref.c2];
+    if (del ? at <= b && last >= a && !(at <= a && last >= b) : at > a && at <= b) fail(`배열 수식 ${areaText(ref)}의 일부만 바꿀 수 없습니다 — 배열 전체를 함께 지우거나 먼저 clear로 지우세요`);
+  }
+}
+
+/** 행·열 넣기·지우기 → 빈 데이터 행을 남긴 표 이름들 */
 function spliceSheet(st, ws, axis, at, count, del) {
+  checkArrays(ws, axis, at, count, del);
+  // 데이터 행을 모두 지운 표에는 Excel처럼 빈 행 하나를 남긴다 (머리글뿐인 표가 든 파일은 Excel이 열지 못한다)
+  const hollow = !del || axis !== 'row' ? [] : tablesOf(ws).filter(({ m, area }) => area && m.headerRow !== false && at === area.r1 + 1 && at + count - 1 >= area.r2 - (m.totalsRow ? 1 : 0) && (!m.totalsRow || at + count - 1 < area.r2));
+  const styles = new Map();
+  for (const { area } of hollow) for (let c = area.c1; c <= area.c2; c++) styles.set(c, ws.findCell(at, c)?.style ?? {});
+  spliceBand(st, ws, axis, at, count, del);
+  if (!hollow.length) return [];
+  spliceBand(st, ws, 'row', at, 1, false);
+  const names = hollow.map((x) => x.m.name);
+  for (const { m } of tablesOf(ws)) {
+    if (!names.includes(m.name) || m.totalsRow) continue;
+    for (const key of ['tableRef', 'autoFilterRef']) if (m[key]) { const a = parseArea(m[key]); m[key] = areaText({ ...a, r2: a.r2 + 1 }); }
+  }
+  ws.getRow(at).eachCell({ includeEmpty: true }, (cell, c) => { cell.style = styles.get(c) ?? {}; });
+  for (const [c, style] of styles) ws.getCell(at, c).style = style;
+  return names;
+}
+
+function spliceBand(st, ws, axis, at, count, del) {
   const mv = mover(axis, at, count, del);
   const target = ws.name;
   const lo = at; const hi = at + count - 1;
@@ -1789,6 +1855,13 @@ function spliceSheet(st, ws, axis, at, count, del) {
     }
   }
   for (const f of tableFix) if (f.drop) delete ws.tables[f.m.name];
+
+  // 병합한 칸의 첫 행·첫 열이 지워지면 값은 남은 첫 칸으로 옮긴다
+  const carried = !del ? [] : mergesOf(ws).flatMap((a) => {
+    const [b1, b2] = inBand(a); const to = moveArea(a, mv);
+    const value = lo <= b1 && hi >= b1 && hi < b2 && to ? ws.findCell(a.r1, a.c1)?.value : null;
+    return value == null ? [] : [{ to, value: value.formula ? { ...value, formula: shiftFormula(value.formula, target, target, mv) } : value }];
+  });
 
   const m = ws.model;
   const sheetFormula = (f) => shiftFormula(f, target, target, mv);
@@ -1828,10 +1901,13 @@ function spliceSheet(st, ws, axis, at, count, del) {
     m.cols = per.sort((x, y) => x.min - y.min);
   }
   m.mergeCells = (m.merges ?? []).map((s) => { const a = parseArea(s); const r = a && moveArea(a, mv); return r && cellsIn(r) > 1 ? areaText(r) : null; }).filter(Boolean);
-  m.conditionalFormattings = (m.conditionalFormattings ?? []).map((cf) => ({
-    ...cf, ref: moveSqref(cf.ref, mv),
-    rules: cf.rules.map((rule) => (rule.formulae ? { ...rule, formulae: rule.formulae.map((f) => (typeof f === 'string' ? sheetFormula(f) : f)) } : rule)),
-  })).filter((cf) => cf.ref);
+  const areasIn = (sqref) => String(sqref ?? '').split(/\s+/).map(parseArea).filter(Boolean);
+  m.conditionalFormattings = (m.conditionalFormattings ?? []).map((cf) => {
+    const ref = moveSqref(cf.ref, mv); const before = areasIn(cf.ref); const after = areasIn(ref);
+    if (!after.length) return { ...cf, ref };
+    const fix = ruleMover(before, after, mv, sheetFormula);
+    return { ...cf, ref, rules: cf.rules.map((rule) => (rule.formulae ? { ...rule, formulae: rule.formulae.map((f) => (typeof f === 'string' ? fix(f) : f)) } : rule)) };
+  }).filter((cf) => cf.ref);
   const af = filterRef(m.autoFilter);
   if (af) { const a = parseArea(af); const r = a && moveArea(a, mv); m.autoFilter = r ? areaText(r) : null; }
   m.tables = (m.tables ?? []).filter((t) => !tableFix.some((f) => f.drop && f.m.name === t.name)).map((t) => {
@@ -1860,6 +1936,7 @@ function spliceSheet(st, ws, axis, at, count, del) {
   });
   ws._merges = {};
   ws.model = m;
+  for (const { to, value } of carried) ws.getCell(to.r1, to.c1).value = value;
   for (const t of Object.values(ws.tables)) {
     const tm = t.table ?? t.model;
     if (tm?._unhide) { showRows(ws, parseArea(tm.tableRef)); delete tm._unhide; }
@@ -1903,11 +1980,16 @@ function spliceSheet(st, ws, axis, at, count, del) {
   }
   // 입력 제한: 범위와 수식
   const dv = st.dv.get(ws);
-  if (dv) for (const rule of dv.rules) rule.areas = rule.areas.map((a) => moveArea(a, mv)).filter(Boolean);
+  const here = (f) => shiftFormula(f, target, target, mv);
+  for (const rule of dv?.rules ?? []) {
+    const areas = rule.areas.map((a) => moveArea(a, mv)).filter(Boolean);
+    const fix = areas.length ? ruleMover(rule.areas, areas, mv, here) : here;
+    rule.areas = areas; rule.f = rule.f.map((f) => (f === null ? f : fix(f)));
+  }
   // 다른 시트 수식·조건부 서식·입력 제한과 이름 정의
   for (const other of st.wb.worksheets) {
-    for (const rule of st.dv.get(other)?.rules ?? []) rule.f = rule.f.map((f) => (f === null ? f : shiftFormula(f, other.name, target, mv)));
     if (other === ws) continue;
+    for (const rule of st.dv.get(other)?.rules ?? []) rule.f = rule.f.map((f) => (f === null ? f : shiftFormula(f, other.name, target, mv)));
     for (const cell of allCells(other)) {
       if (cell.type !== VT.Formula || !cell.value?.formula) continue;
       const nf = shiftFormula(cell.value.formula, other.name, target, mv);
@@ -2037,8 +2119,8 @@ function fileOp(st, op) {
         const b = usedBounds(ws);
         if (b && b.r2 >= op.at && b.r2 + op.count > MAX_ROW) fail('시트 끝에 있는 내용이 밀려나므로 행을 넣을 수 없습니다');
       }
-      spliceSheet(st, ws, 'row', op.at, op.count, op.op === 'delete_rows');
-      return { sheet: ws.name };
+      const kept = spliceSheet(st, ws, 'row', op.at, op.count, op.op === 'delete_rows');
+      return { sheet: ws.name, kept };
     }
     case 'insert_columns': case 'delete_columns': {
       const ws = sheetOf(st, op.sheet);
@@ -2171,6 +2253,7 @@ function fileOp(st, op) {
       const a = parseArea(op.range);
       const t = tableOverlap(ws, a);
       if (t) fail(`표 '${t}'와 겹칩니다`);
+      if (a.r1 === a.r2) fail(`표에는 머리글 행과 데이터 행이 하나 이상 있어야 합니다: ${op.range} — 범위에 아래 행까지 넣으세요 (빈 행도 됩니다)`);
       if (mergesOf(ws).some((mg) => intersects(a, mg))) fail(`병합된 칸이 있는 범위에는 표를 만들 수 없습니다: ${op.range}`);
       const style = op.style ?? 'TableStyleMedium2';
       if (!TABLE_STYLE.test(style)) fail(`표 스타일 이름이 올바르지 않습니다: ${style} (예: TableStyleMedium2, TableStyleLight9, TableStyleDark1)`);
@@ -2379,6 +2462,21 @@ function rulesXml(xml, ws) {
   });
 }
 
+// exceljs는 늘 xl/theme/theme1.xml을 가리킨다. 원본에 테마가 없으면(웹 시스템이 만든 파일 등) 부품이 없어 Excel이 열지 못한다
+// → 있으면 그 이름으로 원본 것을 넣고, 없으면 원본처럼 가리키는 것도 뺀다 (기본 테마를 넣으면 글꼴·색이 바뀔 수 있다)
+async function keepTheme(copier) {
+  const { from, to } = copier;
+  for (const f of Object.keys(to.files)) if (/^xl\/theme\/[^/]+\.xml$/.test(f)) to.remove(f);
+  const theme = (await relsOf(from, 'xl/workbook.xml')).find((r) => r.type === 'theme')?.part;
+  if (theme && from.file(theme)) {
+    if (theme === 'xl/theme/theme1.xml') await copier.copy(theme); else to.file('xl/theme/theme1.xml', await from.file(theme).async('nodebuffer'));
+    return;
+  }
+  for (const [part, re] of [['[Content_Types].xml', /<Override\b[^>]*PartName="\/xl\/theme\/theme1\.xml"[^>]*\/>/g], ['xl/_rels/workbook.xml.rels', /<Relationship\b[^>]*Target="theme\/theme1\.xml"[^>]*\/>/g]]) {
+    to.file(part, (await to.file(part).async('string')).replace(re, ''));
+  }
+}
+
 async function postProcess(st, buf) {
   const zip = await JSZip.loadAsync(buf);
   let wbXml = await zip.file('xl/workbook.xml').async('string');
@@ -2393,6 +2491,7 @@ async function postProcess(st, buf) {
   // 원문 내용(링크·메모·그림·입력 제한·필터 조건·시트 설정 등)을 새 위치로 되살린다
   const outSheets = await sheetParts(zip);
   const copier = new PartCopier(st.zip, zip);
+  await keepTheme(copier);
   const quoteStyles = new Map(); // 서식 번호 → 작은따옴표 표시를 붙인 사본 번호
   let styleCount = null;
   for (const ws of st.wb.worksheets) {
