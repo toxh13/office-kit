@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import {
   closeSync, copyFileSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const busy = (err) => ['EBUSY', 'EPERM', 'EACCES'].includes(err?.code);
@@ -23,6 +23,15 @@ function restoreZone(path, zone) {
   } catch { /* 표시를 다시 쓰지 못해도 저장은 끝났다 */ }
 }
 
+/** 다른 이름으로 저장한 파일에도 원본의 '웹에서 받은 파일' 표시를 잇는다 (이미 표시가 있으면 그대로) */
+export function carryZone(from, to) {
+  if (resolve(from).toLowerCase() === resolve(to).toLowerCase() || readZone(to)) return;
+  restoreZone(to, readZone(from));
+}
+
+/** 같은 폴더의 임시 파일 이름. 원래 이름을 붙이면 긴 이름이 255자를 넘을 수 있어 짧게 */
+export const tempBeside = (path) => join(dirname(path), `.ok-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+
 /** data(Buffer)를 path에 원자적으로 쓴다. 실패하면 원본은 그대로이고 첫 오류를 던진다 */
 export function writeFileAtomic(path, data, opts = {}) {
   const zone = readZone(path);
@@ -31,7 +40,7 @@ export function writeFileAtomic(path, data, opts = {}) {
 }
 
 function replaceAtomic(path, data, { retries = 8 } = {}) {
-  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+  const tmp = tempBeside(path);
   const fd = openSync(tmp, 'wx');
   try {
     for (let off = 0; off < data.length;) off += writeSync(fd, data, off, data.length - off);

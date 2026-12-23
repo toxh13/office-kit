@@ -5,10 +5,11 @@
 //   문단 n — 모든 구역의 본문 문단을 문서 순서대로 이어 센 번호 (구역 1의 문단 다음에 구역 2의 문단).
 //           표 칸·머리말·꼬리말·각주 안 문단은 세지 않는다. 표가 든 문단도 문단 하나로 센다.
 //   표 n   — 본문에 놓인 표를 문서 순서대로 센 번호 (표 안의 표는 제외). 행·열도 1부터, 병합 칸은 왼쪽 위 칸 번호로.
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { extname } from 'node:path';
 import { createRequire } from 'node:module';
 import { initSync, HwpDocument, version as engineVersion } from '@rhwp/core';
+import { writeFileAtomic } from './atomic.mjs';
 
 const require = createRequire(import.meta.url);
 initSync({ module: readFileSync(require.resolve('@rhwp/core/rhwp_bg.wasm')) });
@@ -1174,28 +1175,9 @@ export class Hwp {
   /** 저장. 형식은 확장자로 결정 (.hwp / .hwpx / .hwt / .hml) */
   save(path) {
     const format = extname(path).slice(1).toLowerCase() || 'hwp';
-    const bytes = this.toBytes(format);
-    // 쓰는 도중 끊겨도 원본이 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 이름을 바꿔 끼운다
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-    try {
-      writeFileSync(tmp, bytes);
-    } catch (e) {
-      try { unlinkSync(tmp); } catch {}
-      throw e;
-    }
-    // Windows: 백신·미리보기가 잠깐 잡고 있으면 이름 바꾸기가 실패한다 → 몇 번 다시 해 보고, 그래도 안 되면 바로 쓴다
-    for (let i = 0; ; i++) {
-      try { renameSync(tmp, path); return path; } catch (e) {
-        if (i < 4 && ['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) {
-          try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (i + 1)); } catch {}
-          continue;
-        }
-        try { unlinkSync(tmp); } catch {}
-        if (!['EPERM', 'EACCES', 'EBUSY', 'EXDEV'].includes(e.code)) throw e;
-        writeFileSync(path, bytes);
-        return path;
-      }
-    }
+    // 쓰는 도중 끊겨도 원본이 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 바꿔 넣는다
+    writeFileAtomic(path, this.toBytes(format));
+    return path;
   }
 
   close() { this.doc.free(); }

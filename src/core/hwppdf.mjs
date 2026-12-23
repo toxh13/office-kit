@@ -8,6 +8,7 @@ import { copyFileSync, existsSync, mkdtempSync, openSync, readSync, closeSync, r
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tempBeside } from './atomic.mjs';
 import { Hwp } from './hwp.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -82,7 +83,7 @@ function isPdf(file) {
 
 // 쓰는 도중 끊겨도 이미 있던 output이 반쯤 망가지지 않게: 같은 폴더 임시 파일에 다 쓴 뒤 이름을 바꿔 끼운다
 function place(from, output) {
-  const part = `${output}.${process.pid}.${Date.now()}.tmp`;
+  const part = tempBeside(output);
   try {
     copyFileSync(from, part);
     renameSync(part, output);

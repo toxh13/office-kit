@@ -4,6 +4,7 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, basename, join, resolve } from 'node:path';
+import { carryZone } from './atomic.mjs';
 import { Hwp } from './hwp.mjs';
 import { readDocx, readPptx, readXlsx, readCsv, replaceInFile, placeholders, setXlsxCells, PLACEHOLDER } from './officefile.mjs';
 import { comCall, comAppFor, comAvailableFor, probe } from './com.mjs';
@@ -201,10 +202,12 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
     try {
       const counts = pairs.map(([f, r]) => h.replace(f, r, { caseSensitive: true }));
       h.save(output);
+      carryZone(path, output);
       return { engine: 'rhwp', count: sum(counts), counts, output };
     } finally { h.close(); }
   }
   const counts = await replaceInFile(path, ext, pairs, output);
+  carryZone(path, output);
   return { engine: 'file', count: sum(counts), counts, output };
 }
 
@@ -293,6 +296,7 @@ export async function fillFields(path, values, { output, engine } = {}) {
     if (extOf(current) === extOf(output)) copyFileSync(current, output);
     else await convertDocument(current, output); // hwp ↔ hwpx
   }
+  carryZone(path, output);
   return { filled: names.filter((n) => filled.has(n)), missing: names.filter((n) => !filled.has(n)), output };
 }
 
@@ -308,7 +312,9 @@ export async function setCells(path, cells, { sheet, output, engine } = {}) {
     const res = await comCall({ app: 'excel', op: 'setCells', path, sheet, cells, save: output, saveFormat: extOf(output) });
     return { engine: 'excel', updated: res.updated, output };
   }
-  return { engine: 'file', updated: await setXlsxCells(path, cells, { sheet, output }), output };
+  const updated = await setXlsxCells(path, cells, { sheet, output });
+  carryZone(path, output);
+  return { engine: 'file', updated, output };
 }
 
 /**
@@ -338,6 +344,7 @@ export async function convertDocument(path, output) {
   }
   if (rhwpOk) {
     const h = Hwp.open(path); try { h.save(output); } finally { h.close(); }
+    carryZone(path, output);
     return { engine: 'rhwp', output };
   }
   if (rhwpPdf) {
