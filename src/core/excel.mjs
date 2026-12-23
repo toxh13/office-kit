@@ -1096,6 +1096,12 @@ function damaged(path, cause) {
   return new Error(`엑셀 파일이 손상되었거나 암호가 걸려 있어 열 수 없습니다: ${basename(path)}`, { cause });
 }
 
+const P8 = '000000 FFFFFF FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF';
+/** Excel의 기본 색 번호표. 이것을 그대로 적은 파일(openpyxl)은 색을 바꾼 것이 아니다 */
+const PALETTE = `${P8} ${P8} 800000 008000 000080 808000 800080 008080 C0C0C0 808080 9999FF 993366 FFFFCC CCFFFF 660066 FF8080 0066CC CCCCFF `
+  + '000080 FF00FF FFFF00 00FFFF 800080 800000 008080 0000FF 00CCFF CCFFFF CCFFCC FFFF99 99CCFF FF99CC CC99FF FFCC99 '
+  + '3366FF 33CCCC 99CC00 FFCC00 FF9900 FF6600 666699 969696 003366 339966 003300 333300 993300 993366 333399 333333';
+
 // 원본 ZIP에서 읽어 두는 것: 시트 부품, 이름 정의 원문, 표 머리글 여부, 차트 수, 보존할 수 없는 내용
 async function rawBook(zip, path) {
   const wbXml = await zip.file('xl/workbook.xml')?.async('string');
@@ -1132,12 +1138,14 @@ async function rawBook(zip, path) {
   flag(/^xl\/(ctrlProps|activeX)\//, '양식 컨트롤·ActiveX');
   flag(/^xl\/embeddings\//, '포함된 개체(OLE)');
   flag(/^xl\/richData\//, '셀 안 그림·데이터 형식');
-  if (/<(?:\w+:)?workbookProtection\b/.test(wbXml)) lost.add('통합 문서 보호');
+  if (/<(?:\w+:)?workbookProtection\b[^>]*\s(?:lock\w+="(?:1|true)"|\w*(?:Password|HashValue)=)/.test(wbXml)) lost.add('통합 문서 보호'); // openpyxl은 늘 빈 것을 적는다
   if (/<(?:\w+:)?fileSharing\b/.test(wbXml)) lost.add('쓰기 암호');
   if (sheets.some((s) => s.kind && s.kind !== 'worksheet')) lost.add('차트 시트·매크로 시트');
   const stylesXml = (await zip.file('xl/styles.xml')?.async('string')) ?? '';
   if (/<(?:\w+:)?tableStyles\b[^>]*\scount="[1-9]/.test(stylesXml)) lost.add('사용자 지정 표 스타일');
-  if (/<(?:\w+:)?indexedColors\b/.test(stylesXml)) lost.add('사용자 지정 색 팔레트');
+  const palette = /<(?:\w+:)?indexedColors\b[^>]*>([\s\S]*?)<\/(?:\w+:)?indexedColors>/.exec(stylesXml)?.[1];
+  const colors = [...(palette ?? '').matchAll(/\srgb="(?:[0-9A-Fa-f]{2})?([0-9A-Fa-f]{6})"/g)].map((m) => m[1].toUpperCase()).join(' ');
+  if (palette && !PALETTE.startsWith(colors)) lost.add('사용자 지정 색 팔레트');
   // 기본 글꼴(Normal 스타일): exceljs는 늘 Calibri로 쓰므로 저장할 때 원래 것으로 돌려놓는다
   const font0 = /<(?:\w+:)?fonts\b[^>]*>\s*(<(?:\w+:)?font\b[\s\S]*?<\/(?:\w+:)?font>)/.exec(stylesXml)?.[1] ?? null;
 

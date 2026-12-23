@@ -5,7 +5,7 @@ import JSZip from 'jszip';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { excelEdit, fileFormula, _formula } from '../src/core/excel.mjs';
 import { tempDir } from './helpers/fixtures.mjs';
-import { bookProblems, fml, makeXlsx, num, row, str, table, zipPart } from './helpers/xlsx-raw.mjs';
+import { styles, bookProblems, fml, makeXlsx, num, row, str, table, zipPart } from './helpers/xlsx-raw.mjs';
 
 const tmp = tempDir('officekit-xlfinal-');
 after(() => tmp.cleanup());
@@ -119,6 +119,15 @@ test('openpyxl 파일: 절대 경로 표를 읽고, 접두사가 다른 VML 메�
   assert.match(vml, /<ns2:Row>4<\/ns2:Row><ns2:Column>0<\/ns2:Column>/);
   assert.match(vml, /<ns2:Anchor>1, 15, 4, 10, 3, 15, 8, 4<\/ns2:Anchor>/);
   assert.doesNotMatch(await (await edit(src, del(3))).part('[Content_Types].xml'), /comments/, '메모가 있던 행을 지우면 상자도 없다');
+});
+
+test('openpyxl 파일: 비어 있는 통합 문서 보호와 기본 색 번호표는 잃을 것이 아니다', async () => {
+  const pal = (first) => `<colors><indexedColors>${('X FFFFFF FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF 000000 FFFFFF FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF 800000 008000 000080 808000 800080 008080 C0C0C0 808080 9999FF 993366 FFFFCC CCFFFF 660066 FF8080 0066CC CCCCFF 000080 FF00FF FFFF00 00FFFF 800080 800000 008080 0000FF 00CCFF CCFFFF CCFFCC FFFF99 99CCFF FF99CC CC99FF FFCC99 3366FF 33CCCC 99CC00 FFCC00 FF9900 FF6600 666699 969696 003366 339966 003300 333300 993300 993366 333399 333333')
+    .replace('X', first).split(' ').map((c) => `<rgbColor rgb="00${c}"/>`).join('')}</indexedColors></colors></styleSheet>`;
+  const make = (wb, first) => book([{ name: 'S', data: row(1, num('A1', 1)) }], { wb, styles: styles().replace('</styleSheet>', pal(first)) });
+  assert.match((await edit(await make('<workbookPr/><workbookProtection/>', '000000'), ins(1))).sheet, /<c r="A2">/);
+  await assert.rejects(edit(await make('<workbookProtection lockStructure="1"/>', '000000'), ins(1)), /통합 문서 보호/);
+  await assert.rejects(edit(await make('', '123456'), ins(1)), /색 팔레트/);
 });
 
 test('배열 수식의 일부만 바뀌는 행·열 작업은 Excel처럼 거절', async () => {
