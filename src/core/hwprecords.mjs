@@ -74,7 +74,7 @@ export function hwpParagraphs(bytes) {
     let top = -1;
     const paras = []; const seen = new Set(); let memo = false; // paras: 열린 문단 (바깥 → 안)
     for (const { tag, level, data } of records(packed ? inflateRawSync(e.data) : e.data)) {
-      if (tag === TAG.memo) { memo = true; continue; }
+      if (tag === TAG.memo) { memo = true; if (paras.length) paras[0].ctrl = null; paras.length = Math.min(paras.length, 1); continue; } // 메모는 구역의 끝 문단에 달린다
       if (tag === TAG.head) {
         while (paras.length && paras.at(-1).level >= level) paras.pop();
         const owner = paras.at(-1); const box = owner?.box;
