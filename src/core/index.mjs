@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { extname, basename, join, resolve } from 'node:path';
 import JSZip from 'jszip';
 import { carryZone, sameFile } from './atomic.mjs';
-import { Hwp, unreachedNote } from './hwp.mjs';
+import { Hwp, isRefusal, leftNotes } from './hwp.mjs';
 import { TRACKED_NOTE } from './hwpxsection.mjs';
 import { coveredCells, readDocx, readPptx, readXlsx, readCsv, replaceInFile, placeholders, setXlsxCells, writeDocument, PLACEHOLDER } from './officefile.mjs';
 import { leftToken, planPairs } from './pairs.mjs';
@@ -15,7 +15,7 @@ import { createDocument, parseMarkdown } from './create.mjs';
 import { hwpToPdf, hwpPdfStatus, HWP_PDF_NOTE } from './hwppdf.mjs';
 import { readPdf } from './pdffile.mjs';
 
-export { createDocument, parseMarkdown, probe, Hwp, TRACKED_NOTE, unreachedNote, hwpPdfStatus, HWP_PDF_NOTE };
+export { createDocument, parseMarkdown, probe, Hwp, TRACKED_NOTE, isRefusal, leftNotes, hwpPdfStatus, HWP_PDF_NOTE };
 
 // 한글 계열 (hwt는 한글 서식 파일, rhwp로 열린다)
 const HWP_EXTS = new Set(['hwp', 'hwpx', 'hwt']);
@@ -231,10 +231,10 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
     const h = Hwp.open(path);
     try {
       const counts = h.replaceAll(pairs);
-      const unreached = h.unreached(pairs.map(([f]) => f));
+      const finds = pairs.map(([f]) => f); const refused = h.refused(finds); const unreached = h.unreached(finds);
       const note = h.lossNote(output);
       const how = h.saveChanges(path, output);
-      return { engine: 'rhwp', count: sum(counts), counts, output, ...(how === 'same' ? { unchanged: true } : {}), ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) };
+      return { engine: 'rhwp', count: sum(counts), counts, output, ...(how === 'same' ? { unchanged: true } : {}), ...(refused.length ? { refused } : {}), ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) };
     } finally { h.close(); }
   }
   const run = async (list_, save, from = path) => {
@@ -289,7 +289,7 @@ export async function listFields(path, opts = {}) {
   let fields = [];
   if (HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
-    try { fields = h.fields().map((f) => ({ name: f.name, value: f.value, kind: '누름틀' })); } finally { h.close(); }
+    try { fields = [...h.fields(), ...h.wideFields().map((name) => ({ name, value: '' }))].map((f) => ({ name: f.name, value: f.value, kind: '누름틀' })); } finally { h.close(); }
   } else if (comAppFor(ext) === 'word' && opts.engine !== 'file' && wordAppAllowed(path, opts.engine) && (await comAvailableFor(ext))) {
     fields = list((await comCall({ app: 'word', op: 'fields', path })).fields);
   }
@@ -305,7 +305,7 @@ function wordAppAllowed(path, engine) {
   return !isFromInternet(path);
 }
 
-/** 칸 채우기: values = { 이름: 값 } → { filled, missing, output } */
+/** 칸 채우기: values = { 이름: 값 } → { filled, missing(문서에 없음), output, refused?: [{ name, label, count }] (있지만 채우지 않음), unreached? } */
 export async function fillFields(path, values, { output, engine } = {}) {
   path = mustExist(path);
   output = resolve(output ?? path);
@@ -337,12 +337,15 @@ export async function fillFields(path, values, { output, engine } = {}) {
     if (!(pairs.length || some) || (await pickEngine(path, { engine, write: true })) === 'file') {
       const h = Hwp.open(path);
       try {
-        count(h.replaceAll(pairs));
-        for (const n of h.fill(mine)) filled.add(n);
-        const unreached = h.unreached([], names);
+        const done = h.fillAll(pairs, Object.fromEntries(names.map((n) => [n, value(n)])));
+        count(done.counts);
+        for (const n of done.filled) filled.add(n);
+        const refused = h.refused([], names); const unreached = h.unreached([], names);
         const note = h.lossNote(output);
         h.saveChanges(path, output);
-        return result({ ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) });
+        const r = result({ ...(refused.length ? { refused } : {}), ...(unreached ? { unreached } : {}), ...(note ? { note } : {}) });
+        r.missing = r.missing.filter((n) => !refused.some((x) => x.name === n)); // 못 찾은 것이 아니다
+        return r;
       } finally { h.close(); }
     }
     if (some) fill = { app: 'hwp', op: 'fill', values: mine };

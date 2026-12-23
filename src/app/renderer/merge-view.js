@@ -93,7 +93,7 @@
   function unreachableNote(places, { h, icon }) {
     if (!places.length) return null;
     return h('div', { class: 'warn-note' }, icon('alert'), h('div', {},
-      h('div', { text: '이 자리의 칸은 채우지 못해서 만든 문서에 그대로 남아요. 본문이나 표 안으로 옮겨 주세요.' }),
+      h('div', { text: '이 자리의 칸은 채우지 못해서 만든 문서에 그대로 남아요. 본문이나 표 안의 다른 문단으로 옮기면 채울 수 있어요.' }),
       h('ul', { class: 'merge-places' }, ...places.map((p) => h('li', { text: p })))));
   }
 

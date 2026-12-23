@@ -25,9 +25,11 @@ function zipTexts(bytes, wanted) {
   return out;
 }
 
-/** ZIP 바이트에서 이름이 맞는 파일을 edit(글)로 고친 새 ZIP (바뀐 것이 없으면 그대로) */
+const SECTION = /^Contents\/section\d+\.xml$/i;
+const bySection = (a, b) => { const no = (f) => Number(/(\d+)\.xml$/.exec(f.name)?.[1]); return no(a) - no(b); };
+/** ZIP 바이트에서 이름이 맞는 파일을 (구역 순서로) edit(글)로 고친 새 ZIP (바뀐 것이 없으면 그대로) */
 function editZipTexts(bytes, wanted, edit) {
-  const texts = new Map(zipTexts(bytes, wanted).map((f) => [f.name, [f.text, edit(f.text)]]).filter(([, [a, b]]) => a !== b));
+  const texts = new Map(zipTexts(bytes, wanted).sort(bySection).map((f) => [f.name, [f.text, edit(f.text)]]).filter(([, [a, b]]) => a !== b));
   if (!texts.size) return bytes;
   const b = Buffer.from(bytes.buffer ?? bytes, bytes.byteOffset ?? 0, bytes.byteLength);
   let end = b.length - 22;
@@ -57,11 +59,9 @@ function editZipTexts(bytes, wanted, edit) {
 
 const isZip = (bytes) => bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
 
-const SECTION = /^Contents\/section\d+\.xml$/i;
 /** HWPX 바이트 → 구역 XML들 (구역 순서) */
 export function sectionXmls(bytes) {
-  const no = (n) => Number(/(\d+)\.xml$/.exec(n)[1]);
-  return zipTexts(bytes, SECTION).sort((a, b) => no(a.name) - no(b.name)).map((f) => f.text);
+  return zipTexts(bytes, SECTION).sort(bySection).map((f) => f.text);
 }
 
 // rhwp는 변경 추적 표시를 읽지 않아, 저장하면 표시가 사라지고 지운 글이 보통 글로 되살아난다
@@ -85,19 +85,13 @@ const attr = (s, name) => { const m = new RegExp(`\\s${name}="([^"]*)"`).exec(s)
 export const NUMBER = '\ufffc';
 export const OBJECT = '\ufffb';
 
-const seenLength = (para) => [...para.text.replaceAll(OBJECT, '')].length;
-const object = (para) => para?.flow.objects.push(seenLength(para));
-const begin = (para, attrs) => para.flow.marks.push([attr(attrs, 'id'), 'Begin']) && para.open.push({ no: attr(attrs, 'id'), start: seenLength(para), outer: para.open.map((f) => f.no) });
-
 /**
- * { parts: 본문 밖의 글, flow }. parts: [{ where, paras: [{ text, ok }], fields: [누름틀 이름] }]
+ * 본문 밖의 글 [{ where, paras: [{ text, ok }], fields: [누름틀 이름] }]
  * ok = 엔진이 고칠 수 있는 자리. 머리말·각주 안의 표·글상자, 표 칸 안의 각주, 같은 종류의 두 번째 머리말, 캡션, 숨은 설명·메모는 고칠 수 없다.
  * 자동 번호(쪽 번호 등) 자리는 NUMBER, 그 밖의 개체 자리는 OBJECT로 둔다.
- * flow: 문서 순서대로 모든 문단 [{ text, aside, fields }]. text = 엔진에서 보이는 글(자동 번호 자리만 NUMBER), aside = 본문 밖,
- * marks = 누름틀 시작·끝 표시의 차례 [[no, 'Begin' | 'End']], objects = 글자처럼 놓인 개체(표·그림·각주)의 자리들, fields = 누름틀·하이퍼링크 등의 자리 [{ no, start, end, outer: 품은 것들의 no }] (글자 단위)
  */
 export function scanSections(xmls) {
-  const out = []; const flow = [];
+  const out = [];
   for (const xml of xmls) {
     const seen = new Set(); // 이 구역에서 이미 나온 머리말 종류
     const boxes = []; // 지금 들어와 있는 머리말·각주 … { part, depth, ok, tag }
@@ -110,7 +104,6 @@ export function scanSections(xmls) {
       const memo = tag === 'fieldBegin' && attr(attrs, 'type') === 'MEMO';
       if (WHERE[tag] || memo || (close && box?.tag === tag)) {
         if (close) { if (box?.tag === tag) boxes.pop(); continue; }
-        if (memo && para) begin(para, attrs); else if (/Note$/.test(tag)) object(para);
         if (empty) continue;
         const kind = `${tag}/${attr(attrs, 'applyPageType')}`;
         const first = !seen.has(kind);
@@ -120,10 +113,9 @@ export function scanSections(xmls) {
         out.push(part); boxes.push({ part, depth, ok, tag });
       } else if (tag === 'subList') { if (!empty) depth += close ? -1 : 1; }
       else if (tag === 'p') {
-        if (close) { if (para) { paras.pop(); para.flow.text = para.text.replaceAll(OBJECT, ''); } }
+        if (close) paras.pop();
         else if (!empty) {
-          const np = { text: '', ok: !!box && box.ok && depth === box.depth + 1, flow: { text: '', aside: !!box, fields: [], marks: [], objects: [] }, open: [] };
-          flow.push(np.flow);
+          const np = { text: '', ok: !!box && box.ok && depth === box.depth + 1 };
           box?.part.paras.push(np); paras.push(np);
         }
       } else if (tag === 't') { if (!empty) inText += close ? -1 : 1; }
@@ -135,77 +127,145 @@ export function scanSections(xmls) {
         else if (tag === 'hyphen') para.text += '-';
       } else if (tag === 'autoNum') para.text += NUMBER;
       else if (tag === 'ctrl' || tag === 'tbl' || tag === 'pic' || tag === 'equation') para.text += OBJECT;
-      if (tag === 'fieldBegin') begin(para, attrs);
-      if (tag === 'pos' && attr(attrs, 'treatAsChar') === '1') object(para);
-      if (tag === 'fieldEnd') {
-        para.flow.marks.push([attr(attrs, 'beginIDRef'), 'End']);
-        const i = para.open.findLastIndex((f) => f.no === attr(attrs, 'beginIDRef'));
-        if (i >= 0) para.flow.fields.push({ ...para.open.splice(i, 1)[0], end: seenLength(para) });
-      }
       if (tag === 'fieldBegin' && box && attr(attrs, 'type') === 'CLICK_HERE') box.part.fields.push(attr(attrs, 'name'));
     }
   }
-  return { parts: out, flow };
+  return out;
 }
 
-/** 누름틀의 끝 표시가 시작 표시보다 앞에 있는지 (그런 파일을 열면 누름틀이 사라진다). ids: 볼 누름틀 번호들 */
-export function brokenField(xmls, ids) {
-  for (const xml of xmls) {
-    const ended = new Set();
-    for (const m of xml.matchAll(/<(?:[\w-]+:)?field(Begin|End)\b((?:"[^"]*"|[^>"])*)>/g)) {
-      const no = attr(m[2], m[1] === 'End' ? 'beginIDRef' : 'id');
-      if (m[1] === 'End') ended.add(no); else if (ended.has(no) && ids.has(no)) return true;
+// ── 문단을 조각으로 ──────────────────────────────────────
+
+/**
+ * 구역 XML들 → 문서 순서대로 모든 문단 [{ aside, far, toks }] (표 칸·글상자·각주 안 문단은 품은 문단 바로 뒤). aside = 본문 밖, far = 엔진이 닿지 않는 자리 (scanSections의 !ok)
+ * toks: 글자 { c, s, x? } · 자동 번호 { c: NUMBER, sig, s } · 누름틀 표시 { mark: 'Begin' | 'End', no, name, type, sig, s } · 그 밖의 개체 { sig, tag, s }
+ *   s = 글자 모양 번호, x = 글이 아니라 태그로 적힌 글자(탭·줄바꿈·묶음 빈칸), sig = 개체를 알아보는 값
+ * (at·to·text·run은 arrange가 쓰는 XML 안의 자리)
+ */
+export const readParagraphs = (xmls) => xmls.flatMap((xml) => walk(xml));
+
+const X_CHAR = { tab: '\t', lineBreak: '\n', nbSpace: ' ', fwSpace: ' ', hyphen: '-' };
+function walk(xml) {
+  const out = []; const stack = []; const paras = []; const boxes = []; const seen = new Set(); let depth = 0; let text = null;
+  const TAG = /<(\/?)((?:[\w-]+:)?)([\w-]+)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>|([^<]+)/g;
+  for (let m = TAG.exec(xml); m; m = TAG.exec(xml)) {
+    const [all, close, ns, tag, attrs, empty, chars] = m; const para = paras.at(-1);
+    if (chars !== undefined) {
+      if (text) for (const c of chars.matchAll(/&[^;]+;|[\s\S]/gu)) para.toks.push({ c: c[0].length > 2 ? unescape(c[0]) : c[0], s: text.run.style, at: m.index + c.index, to: m.index + c.index + c[0].length, text, first: !text.used++ });
+      continue;
     }
+    const to = m.index + all.length;
+    if (close) {
+      const el = stack.pop();
+      if (el?.box) boxes.pop();
+      if (tag === 'subList') depth--;
+      if (tag === 'p') { paras.pop(); if (el?.p) el.p.to = to; }
+      else if (tag === 't' && text) { text.end = to; text = null; }
+      else if (tag === 'run' && para?.run) para.run.end = m.index;
+      if (el?.item) el.item.to = to;
+      continue;
+    }
+    const parent = stack.at(-1);
+    const el = { tag, box: false, item: null };
+    if (tag === 'p') { const box = boxes.at(-1); const p = { aside: !!box, far: !!box && !(box.ok && depth === box.depth + 1), toks: [], run: null, from: m.index, to }; el.p = p; out.push(p); if (!empty) paras.push(p); }
+    else if (tag === 'run' && para) para.run = { from: m.index, open: all, close: `</${ns}run>`, style: attr(attrs, 'charPrIDRef'), end: to };
+    else if (text) { if (X_CHAR[tag]) para.toks.push({ c: X_CHAR[tag], s: text.run.style, x: true, at: m.index, to, text, first: !text.used++ }); }
+    else if (tag === 't') { if (!empty && para?.run) text = { from: m.index, open: all, close: `</${ns}t>`, end: 0, used: 0, run: para.run }; }
+    else if (parent?.tag === 'run' && tag !== 'secPr' && para) {
+      el.item = { sig: tag + attrs, tag, s: para.run.style, from: m.index, to, run: para.run };
+      if (tag !== 'ctrl') para.toks.push(el.item);
+    } else if (parent?.tag === 'ctrl' && parent.item && !parent.used) {
+      parent.used = true;
+      Object.assign(parent.item, { sig: tag + attrs, tag });
+      if (tag === 'autoNum') parent.item.c = NUMBER;
+      if (tag === 'fieldBegin') Object.assign(parent.item, { mark: 'Begin', no: attr(attrs, 'id'), name: attr(attrs, 'name'), type: attr(attrs, 'type') });
+      if (tag === 'fieldEnd') Object.assign(parent.item, { mark: 'End', no: attr(attrs, 'beginIDRef') });
+      para.toks.push(parent.item);
+    }
+    if (empty) continue;
+    if (tag === 'subList') depth++;
+    const memo = tag === 'fieldBegin' && attr(attrs, 'type') === 'MEMO';
+    if (WHERE[tag] || memo) {
+      const kind = `${tag}/${attr(attrs, 'applyPageType')}`;
+      el.box = true; boxes.push({ depth, ok: depth === 0 && !memo && tag !== 'hiddenComment' && tag !== 'caption' && (tag.endsWith('Note') || !seen.has(kind)) }); seen.add(kind);
+    }
+    stack.push(el);
   }
-  return false;
+  return out;
+}
+
+const keyOf = (t, loose) => (t.mark ? (loose ? `${t.mark}${t.type ?? ''}${t.name ?? ''}` : `${t.mark}${t.no}`) : loose ? t.tag : t.sig);
+/** 두 문단의 조각이 같은지: 글자, 그리고 개체·표시의 종류와 차례와 자리 (번호·식별자는 다시 열면 바뀔 수 있어 둘 다 그대로일 때만 견준다) */
+export function sameParagraph(a, b) {
+  if (a.length !== b.length) return false;
+  const ids = (toks) => toks.filter((t) => t.sig && !t.mark).map((t) => t.sig).sort().join('\n');
+  const loose = ids(a) !== ids(b);
+  const plain = (c) => (/\s/.test(c) ? ' ' : c);
+  return a.every((t, i) => (t.sig ? !!b[i].sig && keyOf(t, loose || !!t.mark) === keyOf(b[i], loose || !!t.mark) : !b[i].sig && plain(t.c) === plain(b[i].c)));
 }
 
 /**
- * 엔진이 HWPX로 쓸 때 어긋난 누름틀 표시를 제자리로 옮긴다 (빈 누름틀로 시작하는 문단에 글을 넣으면 뒤 표시들이 앞으로 몰린다).
- * places: 문단마다 [{ no, kind, at }] — 표시의 원래 차례와 있어야 할 자리(글자 단위)
+ * 엔진이 쓴 HWPX에서 개체·누름틀 표시가 어긋난 문단을 바로잡는다. want: 문단 차례(readParagraphs) → 있어야 할 toks
+ * → { bytes, failed: [바로잡지 못한 문단] }. 글을 넣으면 엔진은 그 문단의 표시와 개체를 앞이나 뒤로 몰아 쓴다 (글은 맞다)
  */
-export function placeFields(bytes, places) {
-  const of = new Map(places.flatMap((list) => list.map((m) => [`${m.no}${m.kind}`, { ...m, list }])));
-  return editZipTexts(bytes, SECTION, (xml) => {
-    const paras = []; const edits = []; let ctrl = 0; let field = null; let inText = null;
-    const TAG = /<(\/?)((?:[\w-]+:)?)([\w-]+)((?:"[^"]*"|[^>"])*?)(\/?)>|([^<]+)/g;
-    for (let m = TAG.exec(xml); m; m = TAG.exec(xml)) {
-      const [all, close, , tag, attrs, empty, chars] = m; const q = paras.at(-1);
-      if (chars !== undefined) {
-        // 글자마다 XML 안의 자리 (엔티티 하나 = 한 글자)
-        if (inText && q) for (const c of chars.matchAll(/&[^;]+;|[\s\S]/gu)) q.chars.push({ at: m.index + c.index, text: inText, first: !inText.used++ });
-      } else if (tag === 'p' && !empty) {
-        if (!close) paras.push({ chars: [], marks: [], end: 0 }); else { const done = paras.pop(); if (done.marks.length) edits.push(...moved(xml, done, of)); }
-      } else if (tag === 'ctrl' && !close) ctrl = m.index;
-      else if (tag === 'autoNum' && !close) q?.chars.push({ at: ctrl, text: { from: ctrl }, first: true });
-      else if (/^field(?:Begin|End)$/.test(tag) && !close && q) {
-        const kind = tag.slice(5); const mark = { key: `${attr(attrs, kind === 'Begin' ? 'id' : 'beginIDRef')}${kind}`, from: ctrl, to: 0, at: q.chars.length };
-        q.marks.push(mark); (field ??= []).push({ mark, q });
-      } else if (tag === 'ctrl' && close) {
-        const i = field?.findLastIndex((f) => f.q === q && !f.mark.to) ?? -1;
-        if (i >= 0 && field[i].mark.from < m.index) field.splice(i, 1)[0].mark.to = m.index + all.length;
-      } else if (tag === 't') { if (close) { if (q) q.end = m.index + all.length; inText = null; } else if (!empty) inText = { from: m.index, open: all, close: all.replace(/^<([^\s>]+)[^]*$/, '</$1>'), used: 0 }; }
-      else if (inText && !close && /^(?:tab|lineBreak|nbSpace|fwSpace|hyphen)$/.test(tag)) q?.chars.push({ at: m.index, text: inText, first: !inText.used++ });
+export function arrange(bytes, want) {
+  const failed = []; let base = 0;
+  const out = editZipTexts(bytes, SECTION, (xml) => {
+    let count = 0;
+    for (let pass = 0; ; pass++) {
+      const paras = walk(xml); count = paras.length;
+      const wrong = paras.map((p, i) => ({ p, i: base + i, toks: want.get(base + i) })).filter((x) => x.toks && !sameParagraph(x.toks, x.p.toks));
+      // 안쪽 문단부터: 표를 옮기며 그 칸의 고침을 덮지 않게, 서로 품은 것은 다음 번에
+      const edits = []; const done = [];
+      for (const { p, toks } of wrong.reverse()) {
+        if (done.some((q) => q.from >= p.from && q.to <= p.to)) continue;
+        const e = rearranged(xml, p, toks);
+        if (e) { edits.push(...e); done.push(p); }
+      }
+      if (!edits.length || pass > 9) { failed.push(...wrong.map((x) => x.i)); break; }
+      xml = splice(xml, edits);
     }
-    let out = xml;
-    for (const e of edits.map((x, i) => ({ ...x, i })).sort((a, b) => b.from - a.from || b.i - a.i)) out = out.slice(0, e.from) + e.put + out.slice(e.to);
-    return out;
+    base += count;
+    return xml;
   });
+  return { bytes: out, failed };
 }
 
-// 문단 하나에서 어긋난 표시를 옮기는 고침들 [{ from, to, put }]
-function moved(xml, q, of) {
-  const list = of.get(q.marks[0].key)?.list;
-  const span = new Map(q.marks.map((m) => [m.key, m]));
-  if (!list || list.length !== q.marks.length || span.size !== list.length || list.some((m) => !span.get(`${m.no}${m.kind}`)?.to)) return [];
-  if (list.every((m, i) => q.marks[i].key === `${m.no}${m.kind}` && q.marks[i].at === m.at)) return [];
-  const edits = q.marks.map((m) => ({ from: m.from, to: m.to, put: '' }));
-  for (const at of new Set(list.map((m) => m.at))) {
-    const put = list.filter((m) => m.at === at).map((m) => { const s = span.get(`${m.no}${m.kind}`); return xml.slice(s.from, s.to); }).join('');
-    const c = q.chars[at];
-    if (!c) edits.push({ from: q.end, to: q.end, put });
-    else if (c.first) edits.push({ from: c.text.from, to: c.text.from, put });
-    else edits.push({ from: c.at, to: c.at, put: `${c.text.close}${put}${c.text.open}` });
+// 앞에서부터 한 번에 이어 붙인다. 같은 자리면 넣기가 먼저, 지우기가 나중
+function splice(xml, edits) {
+  edits.sort((a, b) => a.from - b.from || a.to - b.to);
+  let s = ''; let at = 0;
+  for (const e of edits) { s += xml.slice(at, e.from) + e.put; at = Math.max(at, e.to); }
+  return s + xml.slice(at);
+}
+
+// 문단 하나의 고침들 [{ from, to, put }]: 개체·표시를 모두 들어낸 뒤 제자리에 다시 넣는다. 글이 다르거나 없는 개체가 있으면 null
+function rearranged(xml, p, toks) {
+  let chars = p.toks.filter((t) => !t.sig); const wanted = toks.filter((t) => t.c !== undefined);
+  const items = p.toks.filter((t) => t.sig); const cuts = items.map((t) => ({ from: t.from, to: t.to, put: '' }));
+  if (chars.length === wanted.length) { // 번호가 자리를 옮기면 제자리에는 빈칸이 남는다
+    chars = chars.filter((t, i) => { if (!wanted[i].sig) return true; cuts.push({ from: t.at, to: t.to, put: '' }); return false; });
   }
-  return edits;
+  const letters = wanted.filter((t) => !t.sig);
+  if (chars.length !== letters.length || chars.some((t, i) => t.c !== letters[i].c)) return null;
+  const pool = new Map();
+  for (const t of items) { const k = keyOf(t); if (pool.has(k)) pool.get(k).push(t); else pool.set(k, [t]); }
+  const gaps = new Map(); let g = 0; let used = 0;
+  for (const t of toks) {
+    if (!t.sig) { g++; continue; }
+    const item = pool.get(keyOf(t))?.shift();
+    if (!item) return null;
+    used++;
+    if (gaps.has(g)) gaps.get(g).push([item, t.s]); else gaps.set(g, [[item, t.s]]);
+  }
+  if (used !== items.length) return null;
+  const puts = [...gaps].map(([k, list]) => {
+    const next = chars[k]; const last = chars.at(-1);
+    const run = next ? next.text.run : last ? last.text.run : items[0].run;
+    const inside = !!next && !next.first;
+    const at = next ? (inside ? next.at : next.text.from) : last ? last.text.end : run.end;
+    // 개체는 제 글자 모양을 지킨다
+    const put = list.map(([item, s]) => { const part = xml.slice(item.from, item.to); return s === run.style ? part : `${run.close}${run.open.replace(/(\scharPrIDRef=")[^"]*/, (_, a) => a + s)}${part}${run.close}${run.open}`; }).join('');
+    return { from: at, to: at, put: inside ? `${next.text.close}${put}${next.text.open}` : put };
+  });
+  return [...puts, ...cuts];
 }
