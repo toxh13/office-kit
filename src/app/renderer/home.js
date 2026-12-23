@@ -895,13 +895,15 @@
     const outDir = $('input[name="batch-out"][value="dir"]').checked;
     $('#batch-outdir-desc').textContent = batch.outDir ? batch.outDir : '폴더 구조는 그대로 두고 한곳에 모아요.';
     const start = $('#batch-start');
-    if (!batch.sources.length) { start.disabled = true; start.lastChild.textContent = '변환 시작'; $('#batch-note').textContent = ''; return; }
     const seq = ++batch.scanSeq;
+    if (!batch.sources.length) { start.disabled = true; start.lastChild.textContent = '변환 시작'; $('#batch-note').textContent = ''; $('#batch-lost').textContent = ''; return; }
+    start.disabled = true; // 덮어쓰기 알림이 나오기 전에 시작하지 않게
     $('#batch-note').textContent = '파일 세는 중…';
     let r;
-    try { r = await call(K.batch.scan({ inputs: batch.sources, recursive: $('#batch-recursive').checked })); } catch (err) { $('#batch-note').textContent = err.message; return; }
+    try { r = await call(K.batch.scan({ inputs: batch.sources, recursive: $('#batch-recursive').checked, overwrite: $('#batch-overwrite').checked, outDir: outDir ? batch.outDir : '' })); } catch (err) { if (seq === batch.scanSeq) $('#batch-note').textContent = err.message; return; }
     if (seq !== batch.scanSeq) return;
     batch.count = r.count;
+    $('#batch-lost').textContent = r.lost ? `덮어쓰기 전 버전은 500개(모두 합쳐 1GB)까지만 남아요. 먼저 바꾸는 ${r.lost.toLocaleString()}개는 예전 내용으로 되돌릴 수 없어요.` : '';
     $('#batch-note').textContent = r.count ? `HWP 파일 ${r.count.toLocaleString()}개${r.truncated ? ' (너무 많아 앞부분만)' : ''}` : 'HWP 파일이 없어요';
     start.disabled = !r.count || (outDir && !batch.outDir);
     start.lastChild.textContent = r.count ? `변환 시작 (${r.count.toLocaleString()}개)` : '변환 시작';
@@ -2180,6 +2182,7 @@
     $('#batch-add-files').addEventListener('click', async () => { try { batchAdd(await call(K.batch.pick({ kind: 'files' }))); } catch (err) { showError(err); } });
     $('#batch-add-folder').addEventListener('click', async () => { try { batchAdd(await call(K.batch.pick({ kind: 'folder' }))); } catch (err) { showError(err); } });
     $('#batch-recursive').addEventListener('change', () => renderBatchSetup());
+    $('#batch-overwrite').addEventListener('change', () => renderBatchSetup());
     $$('input[name="batch-out"]').forEach((r) => r.addEventListener('change', async () => {
       if (r.value === 'dir' && r.checked && !batch.outDir) {
         try { batch.outDir = (await call(K.batch.pickOut())) ?? ''; } catch (err) { showError(err); }

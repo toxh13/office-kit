@@ -353,7 +353,10 @@
           </div>
         </div>
         <label class="check-row"><input type="checkbox" id="batch-recursive" checked><span class="check-text"><span class="check-title">하위 폴더도 찾기</span></span></label>
-        <label class="check-row"><input type="checkbox" id="batch-overwrite"><span class="check-text"><span class="check-title">같은 이름의 HWPX가 있으면 덮어쓰기</span><span class="check-desc">끄면 이미 있는 HWPX는 건너뛰어요.</span></span></label>
+        <div>
+          <label class="check-row"><input type="checkbox" id="batch-overwrite"><span class="check-text"><span class="check-title">같은 이름의 HWPX가 있으면 덮어쓰기</span><span class="check-desc">끄면 이미 있는 HWPX는 건너뛰어요.</span></span></label>
+          <div role="status"><div class="nd-msg warn" id="batch-lost"></div></div>
+        </div>
         <div class="choice-list compact">
           <label class="choice"><input type="radio" name="batch-out" value="same" checked><span class="choice-body"><span class="choice-title">원본 옆에 저장</span><span class="choice-desc">같은 폴더에 같은 이름 .hwpx로 만들어요.</span></span></label>
           <label class="choice"><input type="radio" name="batch-out" value="dir"><span class="choice-body"><span class="choice-title">다른 폴더에 모으기</span><span class="choice-desc" id="batch-outdir-desc">폴더 구조는 그대로 두고 한곳에 모아요.</span></span></label>

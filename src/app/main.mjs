@@ -649,10 +649,13 @@ async function start() {
     return r.canceled ? [] : r.filePaths;
   }
 
-  async function batchScan({ inputs, recursive } = {}) {
+  const batchOutDir = (outDir) => (typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined);
+  /** 바꿀 파일 세기. lost: 덮어쓸 .hwpx 가운데 버전이 남지 않을 수 (너무 많이 덮어쓸 때 시작 전에 알린다) */
+  async function batchScan({ inputs, recursive, overwrite, outDir } = {}) {
     const m = await loadBatch();
     const { items, truncated } = m.collectHwpFiles(pathList(inputs), { recursive: recursive !== false });
-    return { count: items.length, truncated, files: items.slice(0, 200).map((it) => it.src) };
+    const sizes = overwrite === true ? m.planBatchOutputs(items, batchOutDir(outDir)).map((x) => statOf(x.out)?.size).filter((n) => n != null) : [];
+    return { count: items.length, truncated, files: items.slice(0, 200).map((it) => it.src), lost: backups.batchOverflow(sizes) };
   }
 
   async function batchStart(wc, args) {
@@ -666,9 +669,8 @@ async function start() {
     // 디스크의 파일을 바꾸므로 편집 탭의 저장 안 한 내용은 빠진다 → 명단 창처럼 먼저 저장하게 한다
     const dirty = items.filter((it) => unsaved(it.src)).map((it) => basename(it.src));
     if (dirty.length) throw fail(`‘${dirty.slice(0, 5).join('’, ‘')}’에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요`, 'EDITOR_DIRTY');
-    const out = typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined;
     const r = await m.convertHwpBatch(items, {
-      outDir: out, overwrite: overwrite === true,
+      outDir: batchOutDir(outDir), overwrite: overwrite === true,
       signal: run.signal,
       onReplace: (p) => keepVersion(p, 'batch'), // 덮어쓰기 전의 .hwpx를 버전으로 남긴다
       onProgress: ({ index, total, result }) => sendTo(run.wc, 'batch:progress', { index, total, result }),

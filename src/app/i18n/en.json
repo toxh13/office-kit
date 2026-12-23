@@ -415,6 +415,7 @@
  "대화 대상을 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요": "Couldn’t confirm the chat target. Please try again in a moment",
  "대화 대상이 바뀌었어요. 다시 보내 주세요.": "The chat target changed. Please send it again.",
  "더함": "Added",
+ "덮어쓰기 전 버전은 500개(모두 합쳐 1GB)까지만 남아요. 먼저 바꾸는 {0}개는 예전 내용으로 되돌릴 수 없어요.": "Only the latest 500 overwritten versions (1 GB in total) are kept. The first {0} files converted cannot be restored to their old content.",
  "도구": "Tools",
  "도구 (개인정보 가리기 · HWPX 일괄 변환)": "Tools (mask personal info · batch convert to HWPX)",
  "도형 지우기": "Delete shape",

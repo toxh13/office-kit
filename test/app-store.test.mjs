@@ -536,3 +536,56 @@ test('설정: tabGroups는 불러올 때 true/false가 아니면 꺼짐', () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('백업: 일괄 변환이 덮어쓴 버전은 따로 센다 — 다른 버전을 밀어내지 않고, 먼저 지워진다', () => {
+  const dir = tmp();
+  const b = createBackups(join(dir, 'backups'));
+  const put = (name, data) => { const p = join(dir, name); writeFileSync(p, data); return p; };
+  let at = 1_700_000_000_000;
+  const keep = (p, reason, opts) => b.backup(p, new Date(at += 1000), { reason, maxPerSource: 30, ...opts });
+  const others = ['open', 'editor', 'ai', 'restore'].map((reason) => { const p = put(`${reason}.docx`, reason); keep(p, reason); return p; });
+  // 같은 문서가 여러 번 덮어써져도 그 문서의 다른 버전은 남는다
+  const mine = put('자주.hwpx', '편집 전');
+  keep(mine, 'editor');
+  for (let i = 0; i < 35; i++) { writeFileSync(mine, `일괄 ${i}`); keep(mine, 'batch'); }
+  const files = Array.from({ length: 250 }, (_, i) => put(`${i}.hwpx`, `옛 내용 ${i}`));
+  for (const p of files) keep(p, 'batch');
+  assert.deepEqual(others.map((p) => b.list(p)[0]?.reason), ['open', 'editor', 'ai', 'restore']);
+  assert.equal(b.list(mine).filter((v) => v.reason === 'editor').length, 1);
+  assert.equal(b.list(mine).filter((v) => v.reason === 'batch').length, 30, '문서마다 30개');
+  assert.equal(files.filter((p) => b.list(p).length === 1).length, 250, '이번에 덮어쓴 것은 모두 남는다');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('백업: 일괄 변환 몫의 개수·바이트 한도, 다른 몫과 서로 줄이지 않는다', () => {
+  const dir = tmp();
+  const root = join(dir, 'backups');
+  const b = createBackups(root, { keep: 3, maxBytes: 1000, batchKeep: 4, batchMaxBytes: 50 });
+  const put = (name, data) => { const p = join(dir, name); writeFileSync(p, data); return p; };
+  let at = 1_700_000_000_000;
+  const keep = (p, reason) => b.backup(p, new Date(at += 1000), { reason });
+  const left = (list) => list.filter((p) => b.list(p).length).map((p) => p.slice(dir.length + 1));
+  const batch = Array.from({ length: 6 }, (_, i) => put(`b${i}`, `batch ${i}`));
+  for (const p of batch) keep(p, 'batch');
+  assert.deepEqual(left(batch), ['b2', 'b3', 'b4', 'b5'], '오래된 것부터');
+  const docs = Array.from({ length: 4 }, (_, i) => put(`d${i}`, `doc ${i}`));
+  for (const p of docs) keep(p, 'editor');
+  assert.deepEqual(left(docs), ['d1', 'd2', 'd3'], '평소 몫은 그대로 3개');
+  assert.deepEqual(left(batch), ['b2', 'b3', 'b4', 'b5']);
+  const big = put('big', 'x'.repeat(40));
+  keep(big, 'batch');
+  assert.deepEqual(left([...batch, big]), ['b5', 'big'], '바이트 한도');
+  assert.deepEqual(left(docs), ['d1', 'd2', 'd3']);
+  // 덮어쓰기 전에 알릴 수: 먼저 바꾸는 것부터 버전이 남지 않는다
+  assert.equal(b.batchOverflow([1, 1, 1, 1]), 0);
+  assert.equal(b.batchOverflow([1, 1, 1, 1, 1, 1]), 2);
+  assert.equal(b.batchOverflow([1, 30, 30]), 2);
+  assert.equal(b.batchOverflow([]), 0);
+  // 일괄 변환이 남긴 내용을 편집 창이 다시 남기면 평소 버전이 된다 (일괄 변환에 밀려나지 않게)
+  keep(big, 'editor');
+  assert.equal(b.list(big)[0].reason, 'editor');
+  for (const p of batch) { writeFileSync(p, `new ${p}`); keep(p, 'batch'); }
+  assert.equal(b.list(big).length, 1);
+  assert.equal(readdirSync(root).filter((f) => f !== 'index.json').length, JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')).length, '지운 버전의 파일도 지운다');
+  rmSync(dir, { recursive: true, force: true });
+});
