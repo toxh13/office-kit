@@ -224,6 +224,7 @@ function fakeClaude(state = {}) {
       return { code: 0, stderr: '', stdout: `${SERVER_NAME}:\n  Scope: ${SCOPE_LABEL[scope]}\n  Status: ✔ Connected\n  Type: stdio\n  Command: ${command.replace(/\\/g, '/')}\n  Args: ${a.join(' ').replace(/\\/g, '/')}\n  Environment:\n${Object.entries(env).map(([k, v]) => `    ${k}=${v}\n`).join('')}` };
     }
     if (sub === 'add') {
+      if (state.addFails > 0) { state.addFails--; return { code: 1, stdout: '', stderr: 'add 실패' }; }
       if (state.entries[scopeArg]) return { code: 1, stdout: '', stderr: `MCP server ${SERVER_NAME} already exists in ${scopeArg} config` };
       const dash = args.indexOf('--');
       const env = {};
@@ -302,6 +303,20 @@ describe('Claude Code 등록 (claude CLI)', () => {
     const f = fakeClaude({ entries: { local: OLD }, ghost: 'local' });
     await assert.rejects(connectClaudeCode(spec(), { runner: f.runner }), /가리키게 하지 못했습니다 \(지금 쓰이는 설정: 이 폴더 전용\(local\), node\)/);
     await assert.rejects(disconnectClaudeCode({ runner: f.runner }), /모두 지우지 못했습니다/);
+  });
+
+  test('새로 넣기에 실패하면 지운 설정을 되돌려 놓는다', async () => {
+    const old = { command: 'C:/Program Files/Office Kit/Office Kit.exe', args: ['C:/Program Files/Office Kit/src/mcp/server.mjs'], env: { ELECTRON_RUN_AS_NODE: '1' } };
+    const f = fakeClaude({ entries: { user: { ...old } }, addFails: 1 });
+    await assert.rejects(connectClaudeCode(spec(), { runner: f.runner }), /등록하지 못했습니다: add 실패[\s\S]*전에 쓰던 설정은 그대로 되돌려/);
+    assert.deepEqual(f.state.entries.user, old);
+    // 되돌리기도 실패하면 다시 넣을 명령을 알려 준다
+    const g = fakeClaude({ entries: { user: { ...old } }, addFails: 2 });
+    await assert.rejects(connectClaudeCode(spec(), { runner: g.runner }), (e) => {
+      assert.match(e.message, /add 실패/);
+      assert.ok(e.message.includes('claude mcp add --scope user office-kit -e ELECTRON_RUN_AS_NODE=1 -- "C:/Program Files/Office Kit/Office Kit.exe"'), e.message);
+      return true;
+    });
   });
 
   test('node로 실행할 때는 -e 없이 등록', async () => {
@@ -424,6 +439,24 @@ describe('Codex 설정 (config.toml)', () => {
     assert.equal(readFileSync(p, 'utf8'), `model = "gpt-5"\n\n[mcp_servers.office-kit]\ncommand = "D:\\\\x\\\\electron.exe"\nargs = ["D:\\\\x\\\\src\\\\mcp\\\\server.mjs"]\nenv = { ELECTRON_RUN_AS_NODE = "1" }\n\n[mcp_servers.mytool]\ncommand = "node"\nargs = ["m.js"]\n`);
     await disconnectCodex({ codexConfig: p });
     assert.equal(readFileSync(p, 'utf8'), 'model = "gpt-5"\n\n[mcp_servers.mytool]\ncommand = "node"\nargs = ["m.js"]\n');
+  });
+
+  test('다시 연결해도 사용자가 표에 더한 설정(시간 제한·env·도구 표·주석)은 지키고, 해제하면 모두 지운다', () => {
+    const t = 'model = "gpt-5"\n\n[mcp_servers.office-kit]\n# 큰 문서용\nstartup_timeout_sec = 90 # 느린 PC\ncommand = "old.exe"\nargs = ["old.mjs"]\n'
+      + 'env = { ELECTRON_RUN_AS_NODE = "1", HTTPS_PROXY = "http://p:1" }\nenabled = false\nurl = "http://x"\n\n'
+      + '[mcp_servers.office-kit.tools.office_read]\napproval_mode = "approve"\n\n[features]\nx = true\n';
+    const on = editCodexToml(t, spec());
+    assert.equal(statusOf(on).matches, true, on);
+    for (const keep of ['# 큰 문서용\n', 'startup_timeout_sec = 90 # 느린 PC\n', 'HTTPS_PROXY = "http://p:1"', '[mcp_servers.office-kit.tools.office_read]\napproval_mode = "approve"\n', '\n[features]\nx = true\n']) {
+      assert.ok(on.includes(keep), `${keep}\n→\n${on}`);
+    }
+    for (const gone of ['old.exe', 'old.mjs', 'enabled', 'url =']) assert.ok(!on.includes(gone), `${gone}\n→\n${on}`);
+    assert.equal(editCodexToml(on, spec()), on, '두 번 해도 같다');
+    assert.equal(editCodexToml(on, null), 'model = "gpt-5"\n\n[features]\nx = true\n');
+    // 표를 다른 모양으로 쓴 경우에도
+    const inline = editCodexToml('[mcp_servers]\noffice-kit = { command = "x", tool_timeout_sec = 700 }\n', spec());
+    assert.match(inline, /tool_timeout_sec = 700/);
+    assert.equal(statusOf(inline).matches, true, inline);
   });
 
   test('예전 표시 줄이 한쪽만 남아 있어도 멈추지 않고 정리한다', () => {
