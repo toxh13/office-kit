@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 // 허용 채널 표 (src/app/ipc-channels.mjs). 표에 없는 채널은 불러올 때 바로 던진다
 // <ipc-channels> 자동 생성: node scripts/gen-ipc-preload.mjs (손으로 고치지 않는다)
-const CHANNELS = { invoke: new Set(['ai:cancel', 'ai:materials', 'ai:providers', 'ai:reset', 'ai:send', 'ai:showEditor', 'app:init', 'app:relaunch', 'assoc:openSettings', 'assoc:status', 'batch:cancel', 'batch:pick', 'batch:pickOut', 'batch:saveReport', 'batch:scan', 'batch:start', 'doc:close', 'doc:diff', 'doc:edit', 'doc:new', 'doc:newCheck', 'doc:newInfo', 'doc:open', 'doc:openInApp', 'doc:openInWord', 'doc:pick', 'doc:pickFolder', 'doc:preview', 'doc:print', 'doc:restore', 'doc:savePdf', 'doc:showInFolder', 'doc:versions', 'hancom:remove', 'hancom:setup', 'hancom:status', 'integrations:set', 'integrations:status', 'pdftools:pick', 'pdftools:run', 'pii:mask', 'pii:scan', 'recent:clear', 'recent:list', 'recent:pin', 'recent:remove', 'session:info', 'session:restoreLast', 'settings:get', 'settings:set', 'shell:openBackups', 'shell:openExternal', 'shell:showItem', 'tabs:panelWidth', 'update:cancel', 'update:check', 'update:download', 'update:install', 'update:skip']), on: new Set(['i18n:get', 'smoke:ready', 'view:call']), send: new Set(['ai:event', 'ai:target', 'batch:progress', 'doc:changed', 'doc:editor', 'doc:opened', 'menu', 'toast', 'update:state', 'view:called']) };
+const CHANNELS = { invoke: new Set(['ai:cancel', 'ai:materials', 'ai:providers', 'ai:reset', 'ai:send', 'ai:showEditor', 'app:init', 'app:relaunch', 'assoc:openSettings', 'assoc:status', 'batch:cancel', 'batch:pick', 'batch:pickOut', 'batch:saveReport', 'batch:scan', 'batch:start', 'doc:close', 'doc:diff', 'doc:edit', 'doc:new', 'doc:newCheck', 'doc:newInfo', 'doc:open', 'doc:openInApp', 'doc:openInWord', 'doc:pick', 'doc:pickFolder', 'doc:preview', 'doc:print', 'doc:restore', 'doc:savePdf', 'doc:showInFolder', 'doc:versions', 'hancom:remove', 'hancom:setup', 'hancom:status', 'integrations:set', 'integrations:status', 'merge:cancel', 'merge:info', 'merge:pickForm', 'merge:pickList', 'merge:pickOut', 'merge:preview', 'merge:report', 'merge:start', 'pdftools:pick', 'pdftools:run', 'pii:mask', 'pii:scan', 'recent:clear', 'recent:list', 'recent:pin', 'recent:remove', 'session:info', 'session:restoreLast', 'settings:get', 'settings:set', 'shell:openBackups', 'shell:openExternal', 'shell:showItem', 'tabs:panelWidth', 'update:cancel', 'update:check', 'update:download', 'update:install', 'update:skip']), on: new Set(['i18n:get', 'smoke:ready', 'view:call']), send: new Set(['ai:event', 'ai:target', 'batch:progress', 'doc:changed', 'doc:editor', 'doc:opened', 'menu', 'merge:progress', 'toast', 'update:state', 'view:called']) };
 // </ipc-channels>
 const need = (call, channel) => {
   if (!CHANNELS[call].has(channel)) throw new Error('IPC 표에 없는 채널: ' + channel);
@@ -144,6 +144,18 @@ contextBridge.exposeInMainWorld('officeKit', {
     saveReport: invoke('batch:saveReport'),
   },
 
+  // 명단으로 여러 장 만들기: 양식·명단·폴더 고르기 → 고른 것 읽기(info) → 첫 장 미리보기·시작(진행은 on.mergeProgress)·멈추기·보고서 저장
+  merge: {
+    pickForm: invoke('merge:pickForm'),
+    pickList: invoke('merge:pickList'),
+    pickOut: invoke('merge:pickOut'),
+    info: invoke('merge:info'),
+    preview: invoke('merge:preview'),
+    start: invoke('merge:start'),
+    cancel: invoke('merge:cancel'),
+    report: invoke('merge:report'),
+  },
+
   // PDF 도구: 고르기 → [{ path, name, pages, error }] · 실행 { action: merge|extract|delete|rotate, inputs, pages, degrees } → { output, pages }
   pdftools: {
     pick: invoke('pdftools:pick'),
@@ -176,6 +188,7 @@ contextBridge.exposeInMainWorld('officeKit', {
     menu: subscribe('menu'),
     toast: subscribe('toast'),
     batchProgress: subscribe('batch:progress'),
+    mergeProgress: subscribe('merge:progress'),
     /** 새 버전 상태 { phase, version, current, notes, percent } | null */
     updateState: subscribe('update:state'),
     /** 다른 뷰가 보낸 다리 호출 { name, args } */

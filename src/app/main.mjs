@@ -383,13 +383,18 @@ async function start() {
       if (!pdf) return { ...base, kind: 'stale' };
       return { ...base, kind: 'pdf', engine: res.engine, cached: !!res.cached, url: `${pathToFileURL(pdf.file).href}#view=FitH&navpanes=0`, pages: res.pages };
     }
+    return { ...base, ...drawnView(res) };
+  }
+
+  /** 엔진이 그린 쪽(svg)이나 읽은 글(readDocument 결과) → 화면에 보낼 모양 */
+  function drawnView(res) {
     if (res.kind === 'svg') {
-      return { ...base, kind: 'svg', engine: res.engine, total: res.total,
+      return { kind: 'svg', engine: res.engine, total: res.total,
         pages: res.pages.map((svg) => Buffer.from(String(svg), 'utf8').toString('base64')) };
     }
     // 그 외는 글자 미리보기 (readDocument 결과)
     return {
-      ...base, kind: 'text', engine: res.engine,
+      kind: 'text', engine: res.engine,
       text: String(res.text ?? '').slice(0, 300_000),
       tables: (res.tables ?? []).slice(0, 50).map((t) => clip(t, 200, 30)),
       slides: (res.slides ?? []).slice(0, 200).map((s) => String(s ?? '')),
@@ -631,6 +636,185 @@ async function start() {
     const file = r.filePath.toLowerCase().endsWith('.csv') ? r.filePath : `${r.filePath}.csv`;
     m.writeBatchReport(file, batchLast);
     return { output: file };
+  }
+
+  // ── 명단으로 여러 장 만들기 (core/merge.mjs) ──────────
+  // 고른 양식·명단·폴더는 화면(뷰)마다 여기에 둔다. 화면이 보낸 경로는 쓰지 않는다 (시트·짝·이름 틀·PDF만 받는다)
+  let loadedMerge = null;
+  const loadMerge = async () => (loadedMerge ??= await import('../core/merge.mjs'));
+  const mergeDesks = new WeakMap(); // wc → { form: { path, stamp, value }, list: { path, sheet, stamp, value }, out, results, madeIn }
+  let mergeRun = null; // { wc, cancelled } — 앱에서 한 번에 하나만
+
+  function mergeDesk(wc) {
+    if (!mergeDesks.has(wc)) mergeDesks.set(wc, { form: null, list: null, out: '', results: null, madeIn: '' });
+    return mergeDesks.get(wc);
+  }
+  const mergeChoices = (args) => {
+    const a = args && typeof args === 'object' ? args : {};
+    return {
+      sheet: typeof a.sheet === 'string' && a.sheet ? a.sheet : undefined,
+      map: Object.fromEntries(Object.entries(a.map && typeof a.map === 'object' ? a.map : {}).filter(([, v]) => typeof v === 'string')),
+      name: typeof a.name === 'string' ? a.name.slice(0, 1000) : '',
+      pdf: a.pdf === true,
+    };
+  };
+  const stampOf = (p) => { const st = statOf(p); return st ? `${st.mtimeMs}:${st.size}` : ''; };
+  /** 고른 파일의 전체 경로 → 파일 이름 (예상한 오류라 로그는 남기지 않는다) */
+  function mergeError(desk, err) {
+    let message = String(err?.message ?? err);
+    for (const p of [desk.form?.path, desk.list?.path]) if (p) message = message.split(p).join(basename(p));
+    return fail(message, err?.code);
+  }
+
+  // 파일이 그대로면 다시 읽지 않는다. 양식은 빈 명단 한 줄로 계획해 보면 칸·못 채우는 자리나 까닭이 나온다 (명단을 고르기 전에도)
+  async function mergeForm(desk) {
+    const f = desk.form;
+    const stamp = stampOf(f.path);
+    if (!f.value || f.stamp !== stamp) {
+      const { fields, unreachable } = await (await loadMerge()).planMerge({ template: f.path, roster: { columns: [], rows: [{ line: 1, values: [] }] }, outDir: previewDir });
+      Object.assign(f, { stamp, value: { fields, unreachable } });
+    }
+    return f.value;
+  }
+  async function mergeList(desk, sheet) {
+    const l = desk.list;
+    const stamp = stampOf(l.path);
+    if (l.value && l.stamp === stamp && (l.sheet === sheet || l.value.sheet === sheet)) return l.value;
+    // 읽는 사이 다른 시트를 고를 수 있으므로 값과 시트는 다 읽은 뒤 함께 바꾼다
+    const value = await (await loadMerge()).readRoster(l.path, { sheet });
+    Object.assign(l, { stamp, sheet, value });
+    return value;
+  }
+
+  async function mergePick(hub, wc, kind) {
+    const m = await loadMerge();
+    const desk = mergeDesk(wc);
+    const near = desk[kind]?.path ?? desk.form?.path ?? desk.list?.path ?? hub?.current?.path;
+    const defaultPath = kind === 'out' && desk.out ? desk.out : near ? dirname(near) : app.getPath('documents');
+    const opts = {
+      form: { title: '양식 고르기', properties: ['openFile'], filters: [{ name: '양식 (한글·Word·PowerPoint·Excel)', extensions: m.MERGE_TEMPLATE_EXTS }] },
+      list: { title: '명단 고르기', properties: ['openFile'], filters: [{ name: '명단 (Excel·CSV)', extensions: m.MERGE_ROSTER_EXTS }] },
+      out: { title: '만든 문서를 저장할 폴더', properties: ['openDirectory', 'createDirectory'] },
+    }[kind];
+    const r = await dialog.showOpenDialog(winOf(hub), { ...opts, defaultPath });
+    if (r.canceled || !r.filePaths[0]) return { canceled: true };
+    if (kind === 'out') desk.out = r.filePaths[0];
+    else desk[kind] = { path: r.filePaths[0] };
+    return { canceled: false };
+  }
+
+  /** 열린 문서(문서 탭이면 그 문서, 홈이면 그 탭 창에서 마지막에 본 문서)에 채울 칸이 있으면 양식으로 */
+  async function mergeSeed(desk, hub, tw) {
+    const p = hub?.current?.path ?? tw?.tabs.get(tw.lastDocTab)?.path;
+    if (!p || !(await loadMerge()).MERGE_TEMPLATE_EXTS.includes(extOf(p))) return;
+    const form = { path: p };
+    try { await mergeForm({ form }); if (!desk.form) desk.form = form; } catch {} // 채울 칸이 없으면 고르게 둔다
+  }
+
+  /** 지금 고른 것의 상태. 오류는 단계(양식·명단·이름 틀·폴더)마다 따로 담아, 한 단계가 틀려도 나머지는 그대로 보인다 */
+  async function mergeInfo({ hub, tw, wc }, args) {
+    const m = await loadMerge();
+    const desk = mergeDesk(wc);
+    const { sheet, name } = mergeChoices(args);
+    if (args?.open === true && !desk.form) await mergeSeed(desk, hub, tw);
+    const why = (err) => mergeError(desk, err).message;
+    const r = { form: null, list: null, out: desk.out ? { path: desk.out, error: null } : null, map: {}, example: '', nameError: null };
+    const file = (p) => ({ path: p, name: basename(p), dir: dirname(p), error: null });
+    let form = null; let list = null;
+    if (desk.form) {
+      const p = desk.form.path;
+      r.form = { ...file(p), ext: extOf(p), fields: [], unreachable: [], dirty: unsaved(p), pdf: core.isHwp(extOf(p)) || !core.isFromInternet(p) };
+      try { form = await mergeForm(desk); Object.assign(r.form, form); } catch (err) { r.form.error = why(err); }
+    }
+    if (desk.list) {
+      r.list = { ...file(desk.list.path), sheet: null, sheets: [], columns: [], count: 0, hidden: 0, dirty: unsaved(desk.list.path) };
+      try {
+        // 고른 시트가 그 사이 없어졌으면 첫 시트로 (화면이 돌려받은 시트를 보인다)
+        const got = await mergeList(desk, sheet).catch((err) => { if (err?.code === 'NO_SHEET' && sheet) return mergeList(desk); throw err; });
+        Object.assign(r.list, { sheet: got.sheet, sheets: got.sheets, columns: got.columns, count: got.rows.length, hidden: got.hidden });
+        list = got;
+      } catch (err) { r.list.error = why(err); }
+    }
+    if (form && list) {
+      r.map = m.matchFields(form.fields, list.columns);
+      try {
+        const plan = await m.planMerge({ template: desk.form.path, roster: list, name, outDir: desk.out || dirname(desk.form.path), exists: () => false });
+        r.example = basename(plan.items[0].out);
+      } catch (err) {
+        // 까닭을 그 단계에 보인다
+        if (['NO_ROWS', 'TOO_MANY'].includes(err?.code)) r.list.error = why(err);
+        else if (err?.code === 'PATH_TOO_LONG' && r.out) r.out.error = why(err);
+        else if (['BAD_NAME', 'PATH_TOO_LONG'].includes(err?.code)) r.nameError = why(err);
+        else r.form.error = why(err);
+      }
+    }
+    return r;
+  }
+
+  /** 미리보기·만들기 앞의 확인과 계획. 화면이 본 뒤에 파일이 바뀌었으면 만들지 않고 다시 확인하게 한다 */
+  async function mergePlanOf(desk, args, { fallbackOut = '' } = {}) {
+    const { sheet, map, name } = mergeChoices(args);
+    if (!desk.form) throw fail('양식을 골라 주세요', 'NO_TEMPLATE');
+    if (!desk.list) throw fail('명단을 골라 주세요', 'NO_ROSTER');
+    if (unsaved(desk.form.path)) throw fail('양식에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요', 'EDITOR_DIRTY');
+    if (unsaved(desk.list.path)) throw fail('명단에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요', 'EDITOR_DIRTY');
+    const changed = (x) => { const now = stampOf(x.path); return !!now && !!x.value && x.stamp !== now; };
+    if (changed(desk.form)) throw fail('확인한 뒤에 양식이 바뀌었어요. 칸을 다시 확인해 주세요', 'TEMPLATE_CHANGED');
+    if (changed(desk.list)) throw fail('확인한 뒤에 명단이 바뀌었어요. 줄 수와 칸을 다시 확인해 주세요', 'LIST_CHANGED');
+    await mergeForm(desk);
+    const roster = await mergeList(desk, sheet);
+    return (await loadMerge()).planMerge({ template: desk.form.path, roster, map, name, outDir: desk.out || fallbackOut });
+  }
+
+  /** 한 번에 하나만: 다른 화면·창에서 만드는 중이면 거절 */
+  async function mergeAlone(wc, fn) {
+    if (mergeRun) throw fail('이미 만드는 중이에요. 끝난 뒤에 다시 해 주세요', 'BUSY');
+    const run = { wc, cancelled: false };
+    const desk = mergeDesk(wc);
+    mergeRun = run;
+    try { return await fn(desk, run); } catch (err) { throw mergeError(desk, err); } finally { mergeRun = null; }
+  }
+
+  /** 첫 장: 앱의 미리보기 폴더에 만들어 읽고 바로 지운다. 프로그램(COM)은 띄우지 않는다 */
+  const mergePreview = (wc, args) => mergeAlone(wc, async (desk) => {
+    // 저장 폴더를 고르기 전에도 볼 수 있다 (이름을 지을 때만 쓰고 여기에 만들지 않는다)
+    const plan = await mergePlanOf(desk, args, { fallbackOut: desk.form ? dirname(desk.form.path) : '' });
+    const [item] = plan.items;
+    const ext = extOf(plan.template);
+    const work = join(previewDir, `merge-${randomUUID().slice(0, 12)}`);
+    mkdirSync(work, { recursive: true });
+    try {
+      const m = await loadMerge();
+      const [made] = (await m.runMerge({ ...plan, outDir: work, items: [{ ...item, out: join(work, `preview.${ext}`) }] })).results;
+      if (made.status !== 'ok') throw fail(made.notes.join(', '));
+      const res = core.isHwp(ext) ? await core.renderPreview(made.out, work) : { ...(await core.readDocument(made.out, { engine: 'file' })), kind: 'text' };
+      return { ...drawnView(res), name: basename(item.out), line: item.line, notes: made.notes };
+    } finally { try { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); } catch {} } // 남으면 앱이 끝날 때·켜질 때 지운다
+  });
+
+  const mergeStart = (wc, args) => mergeAlone(wc, async (desk, run) => {
+    const plan = await mergePlanOf(desk, args);
+    const m = await loadMerge();
+    const r = await m.runMerge(plan, {
+      pdf: mergeChoices(args).pdf,
+      // 탭·창을 닫아 결과를 볼 화면이 없어지면 거기서 멈춘다 (만든 파일은 남는다)
+      isCancelled: () => run.cancelled || wc.isDestroyed(),
+      onProgress: ({ index, total, result }) => sendTo(wc, 'merge:progress', { index, total, result }),
+    });
+    desk.results = r.results;
+    desk.madeIn = plan.outDir;
+    // 내장 엔진 PDF 안내는 모든 줄에 똑같이 붙는다 → 한 번만 보인다 (줄마다 '확인하세요'가 되지 않게. 보고서에는 그대로)
+    const same = (n) => n.startsWith(core.HWP_PDF_NOTE);
+    return { summary: r.summary, common: [...new Set(r.results.flatMap((x) => x.notes.filter(same)))], results: r.results.map((x) => ({ ...x, notes: x.notes.filter((n) => !same(n)) })) };
+  });
+
+  async function mergeReport(hub, wc) {
+    const desk = mergeDesk(wc);
+    if (!desk.results?.length) throw fail('저장할 결과가 없어요');
+    const r = await dialog.showSaveDialog(winOf(hub), { title: '만든 결과 보고서 저장', defaultPath: join(desk.madeIn, '만든 결과.csv'), filters: [{ name: 'CSV (엑셀에서 열기)', extensions: ['csv'] }] });
+    if (r.canceled || !r.filePath) return { canceled: true };
+    const file = r.filePath.toLowerCase().endsWith('.csv') ? r.filePath : `${r.filePath}.csv`;
+    return { output: (await loadMerge()).writeMergeReport(file, desk.results) };
   }
 
   // ── PDF 도구 (core/pdftools.mjs) ──────────────────────
@@ -1584,6 +1768,7 @@ async function start() {
 
   /** 탭 목록을 탭 줄에 보낸다 */
   function sendTabs(tw) {
+    if (tw.tabs.active && tw.tabs.active.type !== 'home') tw.lastDocTab = tw.tabs.active.id; // 홈에서 여는 도구가 '열린 문서'로 본다 (mergeSeed)
     const panel = tw.shell.setPanel();
     tw.shell.sendTabs({
       tabs: tw.tabs.tabs.map((t) => ({ id: t.id, type: t.type, title: t.title, path: t.path, kind: formatOfTab(t).kind, dirty: !!t.dirty, loaded: t.loaded !== false, loading: lazyLoads.has(t.id), zone3: !!t.zone3, busy: !!t.path && aiBusyFor(t.path) })),
@@ -2816,6 +3001,14 @@ async function start() {
   handle('batch:start', ({ wc }, args) => batchStart(wc, args && typeof args === 'object' ? args : {}));
   handle('batch:cancel', () => { if (batchRun) batchRun.cancelled = true; return null; });
   handle('batch:saveReport', () => batchSaveReport());
+  handle('merge:pickForm', ({ hub, wc }) => mergePick(hub, wc, 'form'));
+  handle('merge:pickList', ({ hub, wc }) => mergePick(hub, wc, 'list'));
+  handle('merge:pickOut', ({ hub, wc }) => mergePick(hub, wc, 'out'));
+  handle('merge:info', (ctx, args) => mergeInfo(ctx, args));
+  handle('merge:preview', ({ wc }, args) => mergePreview(wc, args));
+  handle('merge:start', ({ wc }, args) => mergeStart(wc, args));
+  handle('merge:cancel', ({ wc }) => { if (mergeRun?.wc === wc) mergeRun.cancelled = true; return null; });
+  handle('merge:report', ({ hub, wc }) => mergeReport(hub, wc));
   handle('pdftools:pick', ({ hub }) => pdfPick(hub));
   handle('doc:print', ({ hub }) => printCurrent(hub));
   handle('pdftools:run', ({ hub }, args) => pdfRun(hub, args && typeof args === 'object' ? args : {}));
@@ -3374,6 +3567,7 @@ async function start() {
         { label: '인쇄…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('print') },
         { type: 'separator' },
         { label: '개인정보 찾아 가리기…', click: () => sendMenu('pii') },
+        { label: '명단으로 여러 장 만들기…', click: () => sendMenu('merge') },
         { label: '한글 → HWPX 일괄 변환…', click: () => sendMenu('batch') },
         { label: 'PDF 합치기 · 나누기 · 돌리기…', click: () => sendMenu('pdftools') },
         { type: 'separator' },

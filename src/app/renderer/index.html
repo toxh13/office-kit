@@ -10,6 +10,7 @@
   <script src="md.js" defer></script>
   <script src="dialog-queue.js" defer></script>
   <script src="target-chips.js" defer></script>
+  <script src="merge-view.js" defer></script>
   <script src="bridge.js" defer></script>
   <script src="core.js" defer></script>
   <script src="doc-actions.js" defer></script>
@@ -105,6 +106,7 @@
     <div class="popover tools-pop" id="tools-pop" role="menu" aria-label="도구" hidden>
       <button class="tool-item" role="menuitem" id="tool-pii"><svg class="i"><use href="#i-eye-off"/></svg><span class="tool-text"><span class="tool-name">개인정보 찾아 가리기</span><span class="tool-desc">주민번호·전화·계좌 등을 찾아 가린 사본을 만들어요</span></span></button>
       <button class="tool-item" role="menuitem" id="tool-pdf"><svg class="i"><use href="#i-pdf"/></svg><span class="tool-text"><span class="tool-name">PDF 합치기 · 나누기 · 돌리기</span><span class="tool-desc">여러 PDF를 하나로, 필요한 쪽만 뽑기·지우기·돌리기</span></span></button>
+      <button class="tool-item" role="menuitem" id="tool-merge"><svg class="i"><use href="#i-pages"/></svg><span class="tool-text"><span class="tool-name">명단으로 여러 장 만들기</span><span class="tool-desc">Excel·CSV 명단의 한 줄마다 양식 한 장을 채워요</span></span></button>
       <button class="tool-item" role="menuitem" id="tool-batch"><svg class="i"><use href="#i-swap"/></svg><span class="tool-text"><span class="tool-name">한글 → HWPX 일괄 변환</span><span class="tool-desc">여러 HWP 파일을 HWPX로 바꾸고 결과를 확인해요</span></span></button>
     </div>
 
@@ -255,6 +257,80 @@
       <span class="diff-foot-note" id="pdf-note"></span>
       <button class="btn" id="pdf-cancel">닫기</button>
       <button class="btn primary" id="pdf-run" disabled>저장…</button>
+    </div>
+  </dialog>
+
+  <!-- 명단으로 여러 장 만들기 (home.js, 조각은 merge-view.js). 읽어 주는 글은 merge-live 한 곳에서만 -->
+  <dialog class="dialog diff merge" id="dlg-merge" aria-labelledby="merge-title" aria-describedby="merge-sub">
+    <div class="diff-head">
+      <h2 id="merge-title">명단으로 여러 장 만들기</h2>
+      <p class="diff-sub" id="merge-sub">명단의 한 줄마다 양식 한 장을 채워요. 양식과 명단은 바꾸지 않아요.</p>
+      <div class="diff-stats" id="merge-stats"></div>
+      <button class="icon-btn close-x" id="merge-close" title="닫기 (Esc)" aria-label="닫기"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="sr-only" id="merge-live" role="status"></div>
+    <div class="diff-body" id="merge-body">
+      <div class="merge-setup" id="merge-setup">
+        <div class="merge-step">
+          <div class="nd-label" id="merge-form-label">양식</div>
+          <div class="folder-row">
+            <div class="folder-box"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span class="folder-text" id="merge-form-name"></span></div>
+            <button class="btn" id="merge-form-pick" aria-label="양식 고르기…" aria-describedby="merge-form-name merge-form-msg">고르기…</button>
+          </div>
+          <div class="merge-msg" id="merge-form-msg"></div>
+        </div>
+        <div class="merge-step">
+          <div class="nd-label" id="merge-list-label">명단</div>
+          <div class="folder-row">
+            <div class="folder-box"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span class="folder-text" id="merge-list-name"></span></div>
+            <button class="btn" id="merge-list-pick" aria-label="명단 고르기…" aria-describedby="merge-list-name merge-list-msg">고르기…</button>
+          </div>
+          <div class="merge-sheet" id="merge-sheet-row" hidden><label for="merge-sheet">시트</label><select class="select" id="merge-sheet"></select></div>
+          <div class="merge-msg" id="merge-list-msg"></div>
+        </div>
+        <div class="merge-step" id="merge-map-step" role="group" aria-labelledby="merge-map-label" hidden>
+          <div class="nd-label" id="merge-map-label">양식의 칸에 넣을 명단의 열</div>
+          <div class="merge-map" id="merge-map"></div>
+        </div>
+        <div class="merge-step">
+          <label class="nd-label" for="merge-name">파일 이름</label>
+          <div class="name-box" id="merge-name-box">
+            <input id="merge-name" type="text" maxlength="500" spellcheck="false" autocomplete="off" aria-describedby="merge-name-msg merge-name-help" data-no-i18n>
+            <span class="name-ext" id="merge-ext" aria-hidden="true"></span>
+          </div>
+          <div class="merge-msg" id="merge-name-msg"></div>
+          <p class="help small" id="merge-name-help"></p>
+        </div>
+        <div class="merge-step">
+          <div class="nd-label" id="merge-out-label">저장 폴더</div>
+          <div class="folder-row">
+            <div class="folder-box"><svg class="i" aria-hidden="true"><use href="#i-folder"/></svg><span class="folder-text" id="merge-out-name"></span></div>
+            <button class="btn" id="merge-out-pick" aria-label="저장 폴더 고르기…" aria-describedby="merge-out-name merge-out-msg">고르기…</button>
+          </div>
+          <div class="merge-msg" id="merge-out-msg"></div>
+          <p class="help small">같은 이름의 파일이 있으면 덮어쓰지 않고 번호를 붙여요.</p>
+        </div>
+        <label class="check-row" id="merge-pdf-row"><input type="checkbox" id="merge-pdf"><span class="check-text"><span class="check-title">PDF도 만들기</span><span class="check-desc" id="merge-pdf-desc"></span></span></label>
+      </div>
+      <div class="merge-preview" id="merge-preview" hidden>
+        <div class="merge-preview-head" id="merge-preview-head"></div>
+        <div class="merge-stage" id="merge-stage"></div>
+      </div>
+      <div class="batch-run" id="merge-run" hidden>
+        <div class="batch-progress" id="merge-progress" role="progressbar" aria-label="만드는 중" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="batch-bar" id="merge-bar"></div></div>
+        <div class="merge-msg" id="merge-common"></div>
+        <table class="diff-table batch-table merge-table" id="merge-table" hidden><thead><tr><th scope="col">결과</th><th scope="col">명단 줄</th><th scope="col">파일</th><th scope="col">메모</th></tr></thead><tbody id="merge-rows"></tbody></table>
+      </div>
+    </div>
+    <div class="dialog-actions">
+      <span class="diff-foot-note" id="merge-note"></span>
+      <button class="btn" id="merge-back" hidden>돌아가기</button>
+      <button class="btn" id="merge-report" hidden>보고서 저장 (CSV)…</button>
+      <button class="btn" id="merge-folder" hidden><svg class="i"><use href="#i-folder"/></svg>폴더 열기</button>
+      <button class="btn" id="merge-stop" hidden><svg class="i"><use href="#i-stop"/></svg>멈추기</button>
+      <button class="btn" id="merge-first" aria-describedby="merge-note" disabled><svg class="i"><use href="#i-eye"/></svg>첫 장 미리보기</button>
+      <button class="btn primary" id="merge-start" aria-describedby="merge-note" disabled><svg class="i"><use href="#i-pages"/></svg><span id="merge-start-text">만들기</span></button>
+      <button class="btn primary" id="merge-done" hidden>닫기</button>
     </div>
   </dialog>
 
