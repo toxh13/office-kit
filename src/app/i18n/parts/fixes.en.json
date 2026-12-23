@@ -337,8 +337,16 @@
  "저장된 결과가 없는 수식 {0}칸은 확인하지 못했습니다. Excel에서 열어 저장한 뒤 다시 찾아보세요": "Could not check {0} formula cells that have no saved result. Open the file in Excel, save it, then search again",
  "글자 인코딩을 알 수 없는 csv 파일이라 가린 사본을 만들지 않았어요. Excel이나 메모장에서 UTF-8로 저장한 뒤 다시 하세요": "No masked copy was made because the text encoding of this CSV file is unknown. Save it as UTF-8 in Excel or Notepad, then try again",
  "덮어쓰기 전 버전은 500개(모두 합쳐 1GB)까지만 남아요. 먼저 바꾸는 {0}개는 예전 내용으로 되돌릴 수 없어요.": "Only the latest 500 overwritten versions (1 GB in total) are kept. The first {0} files converted cannot be restored to their old content.",
- "누름틀 자리를 지키며 바꿀 수 없어 저장하지 않았습니다. 찾을 글이 누름틀 하나 안에 들어가게 나누어 바꾸거나, 누름틀 채우기를 쓰세요": "Not saved, because the text could not be replaced without moving a form field. Split the search text so that it stays inside one field, or fill the fields instead",
  "누름틀 채우기": "Filling form fields",
  "열어 보지 못한 개체 {0}개는 확인하지 못했습니다: {1}{2}": "Could not open {0} embedded objects, so they were not checked: {1}{2}",
- "명단의 수식 {0}칸은 아직 계산되지 않아 값을 알 수 없어요 ({1}). Excel에서 열어 저장한 뒤 다시 하세요": "{0} formula cells in the list have not been calculated yet, so their values are unknown ({1}). Open and save the list in Excel, then try again"
+ "명단의 수식 {0}칸은 아직 계산되지 않아 값을 알 수 없어요 ({1}). Excel에서 열어 저장한 뒤 다시 하세요": "{0} formula cells in the list have not been calculated yet, so their values are unknown ({1}). Open and save the list in Excel, then try again",
+ "채울 수 있는 칸이 없어요. 이 칸은 채우지 못해요: {0}. 한글에서 누름틀을 다른 문단으로 옮기거나 양식을 .hwpx로 저장해 보세요": "No fields can be filled. This field cannot be filled: {0}. In Hangul, move the field to another paragraph, or save the template as .hwpx",
+ "{0} (채우면 같은 문단의 자동 번호가 밀려남)": "{0} (filling it would move the automatic number in the same paragraph)",
+ "{0} (채우면 같은 문단의 그림·표·각주가 밀려남)": "{0} (filling it would move a picture, table or footnote in the same paragraph)",
+ "{0} (다른 빈 누름틀과 맞붙어 있음)": "{0} (directly next to another empty field)",
+ "{0} (여러 문단에 걸친 누름틀)": "{0} (a field that spans several paragraphs)",
+ "{0} (자동 번호 자리와 빈칸을 가를 수 없음)": "{0} (an automatic number cannot be told apart from a space)",
+ "{0} (누름틀 자리를 지킬 수 없음)": "{0} (the position of the field cannot be kept)",
+ "저장하면 누름틀이나 자동 번호의 자리가 어긋나게 되어 저장하지 않았습니다. 한글에서 직접 고치거나, 다른 형식(.hwpx ↔ .hwp)으로 저장해 보세요": "Not saved, because saving would move a form field or an automatic number. Edit the document in Hangul, or save it in the other format (.hwpx ↔ .hwp)",
+ "고치지 않고 그대로 둔 것: {0} — 한글에서 직접 고치세요": "Left unchanged: {0} — edit these in Hangul"
 }

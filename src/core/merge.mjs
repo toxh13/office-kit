@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
-import { convertDocument, convertHwpBuiltIn, extOf, fillFields, Hwp, isHwp, listFields, unreachedNote } from './index.mjs';
+import { convertDocument, convertHwpBuiltIn, extOf, fillFields, Hwp, isHwp, isRefusal, leftNotes, listFields } from './index.mjs';
 import { decodeText, parseCsv, PLACEHOLDER } from './officefile.mjs';
 import { evenQuotes, staleZeros } from './excel-keep.mjs';
 import { cleanDocName, fileNameProblem } from './create.mjs';
@@ -290,20 +290,21 @@ function hwpLeftovers(path, add) {
 }
 
 /**
- * 빈 값으로 한 번 채워 보고 → { fields: 채울 수 있는 칸, unreachable: ['이름 (자리)'] }
- * 채운 뒤에도 남은 {{이름}}이 엔진이 닿지 않는 자리다.
+ * 한 번 채워 보고 → { fields: 채울 수 있는 칸, unreachable: ['이름 (자리)'나 '이름 (까닭)'] }
+ * 채운 뒤에도 남은 {{이름}}이 엔진이 닿지 않는 자리다. 한글은 글을 넣어 봐야 누름틀 자리를 지킬 수 있는지 안다.
  */
 async function inspectTemplate(template) {
   const listed = await templateFields(template);
   const work = mkdtempSync(join(tmpdir(), 'officekit-merge-'));
   try {
     const trial = join(work, `trial.${extOf(template)}`);
-    const { missing } = await fillFields(template, Object.fromEntries(listed.map((f) => [f, ''])), { output: trial, engine: 'file' });
-    const found = new Set();
+    const probe = isHwp(extOf(template)) ? 'ab' : '';
+    const { filled, refused = [] } = await fillFields(template, Object.fromEntries(listed.map((f) => [f, probe])), { output: trial, engine: 'file' });
+    const found = new Set(refused.map((r) => r.label));
     const add = (texts, place) => { for (const t of texts) for (const m of t.matchAll(PLACEHOLDER)) found.add(LABEL[place]?.(m[1]) ?? `${m[1]} (${place})`); };
     if (isHwp(extOf(template))) hwpLeftovers(trial, add);
     else await zipLeftovers(trial, add);
-    return { fields: listed.filter((f) => !missing.includes(f)), unreachable: [...found] };
+    return { fields: listed.filter((f) => filled.includes(f)), unreachable: [...found] };
   } finally { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); }
 }
 
@@ -339,6 +340,7 @@ export async function planMerge({ template, roster, map = {}, name, outDir, exis
   if (!fields.length && unreachable.length) {
     // 번역 사전은 목록을 옮기지 못하므로 하나만 적고 수를 알린다 (전체는 error.unreachable)
     const [one] = unreachable;
+    if (unreachable.every(isRefusal)) throw Object.assign(fail('NO_FIELDS', `채울 수 있는 칸이 없어요. 이 칸은 채우지 못해요: ${one}. 한글에서 누름틀을 다른 문단으로 옮기거나 양식을 .hwpx로 저장해 보세요`), { unreachable });
     throw Object.assign(fail('NO_FIELDS', unreachable.length === 1
       ? `채울 수 있는 칸이 없어요. 이 자리의 칸은 채우지 못해요: ${one}. 본문이나 표 안에 적어 주세요`
       : `채울 수 있는 칸이 없어요. ${one} 같은 자리(모두 ${unreachable.length}곳)의 칸은 채우지 못해요. 본문이나 표 안에 적어 주세요`), { unreachable });
@@ -431,13 +433,16 @@ async function makeOne(plan, item) {
   const tmp = tempIn(folder, extOf(plan.template));
   try {
     const r = await fillFields(plan.template, item.values, { output: tmp, engine: 'file' });
+    // 계획에서 이미 알린 칸이 아닌데 이 줄의 값으로는 채우지 못했으면 만들지 않는다
+    const stuck = (r.refused ?? []).filter((x) => !plan.unreachable.includes(x.label)).map((x) => x.label);
+    if (stuck.length) throw new Error(`채우지 못한 칸이 있어 만들지 않았어요: ${stuck.join(', ')}`);
     if (r.missing.length) throw new Error(`채우지 못한 칸이 있어 만들지 않았어요: ${r.missing.join(', ')}`);
     const out = placeNew(tmp, item.out);
     const notes = [];
     if (out !== item.out) notes.push(`같은 이름의 파일이 이미 있어 ‘${basename(out)}’로 저장`);
     if (item.empty.length) notes.push(emptyNote(item.empty));
     for (const where of plan.unreachable) notes.push(leftNote(where));
-    if (!plan.unreachable.length && r.unreached) notes.push(unreachedNote(r.unreached));
+    if (!plan.unreachable.length) notes.push(...leftNotes({ unreached: r.unreached }));
     return { out, notes };
   } finally { drop(tmp); }
 }
