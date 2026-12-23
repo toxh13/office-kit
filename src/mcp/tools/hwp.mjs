@@ -2,7 +2,7 @@
 import { existsSync, rmdirSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { Hwp, extOf, isHwp } from '../../core/index.mjs';
+import { Hwp, extOf, isHwp, unreachedNote } from '../../core/index.mjs';
 import { PLACEHOLDER } from '../../core/officefile.mjs';
 
 // ── 입력 검사 (zod) — 오류는 한국어, 작업 객체는 엄격(모르는 인수 이름은 거절) ───
@@ -189,6 +189,8 @@ function paraSummary(f) {
   return out.join(', ');
 }
 
+const leftText = (n) => (n ? ` (${unreachedNote(n)})` : '');
+
 /**
  * 작업 하나 적용 → 결과 한 줄 (한국어). 실패하면 예외.
  * ctx.resolvePath: 그림 경로를 절대 경로로 (MCP 서버는 작업 폴더 기준)
@@ -204,25 +206,29 @@ export function applyHwpOp(h, op, { resolvePath = (p) => resolve(p) } = {}) {
     }
     case 'add_page_break': h.addPageBreak(); return '쪽 나누기';
     case 'add_field': h.addField(op.name, { label: op.label }); return `누름틀 추가: ${op.name}`;
-    case 'replace': return `바꾸기 '${op.find}' → '${op.replace}': ${h.replace(op.find, op.replace, { caseSensitive: true })}곳`;
+    case 'replace': {
+      const n = h.replace(op.find, op.replace, { caseSensitive: true });
+      return `바꾸기 '${op.find}' → '${op.replace}': ${n}곳${leftText(h.unreached([op.find]))}`;
+    }
     case 'fill': {
       const own = new Set(h.fields().map((f) => f.name));
       // {{ 이름 }}처럼 띄어 쓴 자리표시자도 문서에 쓰인 표기 그대로 바꾼다
       const spell = new Map();
-      for (const m of h.text().matchAll(PLACEHOLDER)) { if (!spell.has(m[1])) spell.set(m[1], new Set()); spell.get(m[1]).add(m[0]); }
+      for (const m of h.searchText().matchAll(PLACEHOLDER)) { if (!spell.has(m[1])) spell.set(m[1], new Set()); spell.get(m[1]).add(m[0]); }
       const filled = []; const missing = [];
       for (const [name, value] of Object.entries(op.values)) {
         if (own.has(name)) {
-          h.fill({ [name]: String(value) });
+          h.fill({ [name]: value });
           const k = h.lastFillCounts?.[name] ?? 1;
           filled.push(k > 1 ? `${name}(${k}곳)` : name);
           continue;
         }
         let n = 0;
-        for (const raw of spell.get(name) ?? []) n += h.replace(raw, String(value), { caseSensitive: true });
+        for (const raw of spell.get(name) ?? []) n += h.replace(raw, value, { caseSensitive: true });
         (n > 0 ? filled : missing).push(name);
       }
-      return `채우기: ${filled.join(', ') || '없음'}${missing.length ? ` / 못 찾음: ${missing.join(', ')}` : ''}`;
+      const left = h.unreached([], Object.keys(op.values));
+      return `채우기: ${filled.join(', ') || '없음'}${missing.length ? ` / 못 찾음: ${missing.join(', ')}` : ''}${leftText(left)}`;
     }
 
     case 'insert_paragraph': {

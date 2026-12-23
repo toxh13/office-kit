@@ -5,14 +5,14 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameS
 import { tmpdir } from 'node:os';
 import { extname, basename, join, resolve } from 'node:path';
 import { carryZone } from './atomic.mjs';
-import { Hwp } from './hwp.mjs';
+import { Hwp, unreachedNote } from './hwp.mjs';
 import { readDocx, readPptx, readXlsx, readCsv, replaceInFile, placeholders, setXlsxCells, PLACEHOLDER } from './officefile.mjs';
 import { comCall, comAppFor, comAvailableFor, probe } from './com.mjs';
 import { createDocument, parseMarkdown } from './create.mjs';
 import { hwpToPdf, hwpPdfStatus, HWP_PDF_NOTE } from './hwppdf.mjs';
 import { readPdf } from './pdffile.mjs';
 
-export { createDocument, parseMarkdown, probe, Hwp, hwpPdfStatus, HWP_PDF_NOTE };
+export { createDocument, parseMarkdown, probe, Hwp, unreachedNote, hwpPdfStatus, HWP_PDF_NOTE };
 
 // 한글 계열 (hwt는 한글 서식 파일, rhwp로 열린다)
 const HWP_EXTS = new Set(['hwp', 'hwpx', 'hwt']);
@@ -144,8 +144,10 @@ export async function readDocument(path, opts = {}) {
   }
   if (HWP_EXTS.has(ext)) {
     const h = Hwp.open(path);
-    try { return { engine: 'rhwp', kind: '한글', text: h.text(), tables: h.tables().map((t) => h.readTable(t)), pages: h.pageCount }; }
-    finally { h.close(); }
+    try {
+      const aside = h.asideTexts();
+      return { engine: 'rhwp', kind: '한글', text: h.text(), tables: h.tables().map((t) => h.readTable(t)), pages: h.pageCount, ...(aside.length ? { aside } : {}) };
+    } finally { h.close(); }
   }
   if (ext === 'pdf') {
     const r = await readPdf(path);
@@ -201,9 +203,10 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
     const h = Hwp.open(path);
     try {
       const counts = pairs.map(([f, r]) => h.replace(f, r, { caseSensitive: true }));
+      const unreached = h.unreached(pairs.map(([f]) => f));
       h.save(output);
       carryZone(path, output);
-      return { engine: 'rhwp', count: sum(counts), counts, output };
+      return { engine: 'rhwp', count: sum(counts), counts, output, ...(unreached ? { unreached } : {}) };
     } finally { h.close(); }
   }
   const counts = await replaceInFile(path, ext, pairs, output);
@@ -215,7 +218,7 @@ export async function replaceText(path, pairs, { output, engine } = {}) {
 async function placeholderList(path, ext, opts = {}) {
   if (['docx', 'pptx', 'xlsx', 'csv'].includes(ext)) return placeholders(path, ext);
   let text = '';
-  if (HWP_EXTS.has(ext)) { const h = Hwp.open(path); try { text = h.text(); } finally { h.close(); } }
+  if (HWP_EXTS.has(ext)) { const h = Hwp.open(path); try { text = h.searchText(); } finally { h.close(); } }
   else text = (await readDocument(path, opts).catch(() => null))?.text ?? '';
   const found = new Map();
   for (const m of text.matchAll(PLACEHOLDER)) {
@@ -261,7 +264,7 @@ export async function fillFields(path, values, { output, engine } = {}) {
 
   if (HWP_EXTS.has(ext)) {
     const own = new Set((await listFields(path)).filter((f) => f.kind === '누름틀').map((f) => f.name));
-    const mine = Object.fromEntries(names.filter((n) => own.has(n)).map((n) => [n, String(values[n])]));
+    const mine = Object.fromEntries(names.filter((n) => own.has(n)).map((n) => [n, String(values[n] ?? '')]));
     if (Object.keys(mine).length) {
       const eng = await pickEngine(path, { engine, write: true });
       if (eng === 'app') await comCall({ app: 'hwp', op: 'fill', path, values: mine, save: output, saveFormat: extOf(output) });
@@ -283,7 +286,7 @@ export async function fillFields(path, values, { output, engine } = {}) {
     if (READ_EXTS.has(ext)) spell = new Map((await placeholderList(current, ext)).map((f) => [f.name, f.raw]));
     else spell = new Map(rest.map((n) => [n, [`{{${n}}}`, `{{ ${n} }}`]])); // 프로그램으로만 열리는 형식: 흔한 두 표기
     const pairs = []; const owner = [];
-    for (const n of rest) for (const raw of spell.get(n) ?? []) { pairs.push([raw, String(values[n])]); owner.push(n); }
+    for (const n of rest) for (const raw of spell.get(n) ?? []) { pairs.push([raw, String(values[n] ?? '')]); owner.push(n); }
     if (pairs.length) {
       const r = await replaceText(current, pairs, { output, engine });
       current = output;
@@ -297,7 +300,9 @@ export async function fillFields(path, values, { output, engine } = {}) {
     else await convertDocument(current, output); // hwp ↔ hwpx
   }
   carryZone(path, output);
-  return { filled: names.filter((n) => filled.has(n)), missing: names.filter((n) => !filled.has(n)), output };
+  let unreached = 0;
+  if (HWP_EXTS.has(ext)) { const h = Hwp.open(output); try { unreached = h.unreached([], names); } finally { h.close(); } }
+  return { filled: names.filter((n) => filled.has(n)), missing: names.filter((n) => !filled.has(n)), output, ...(unreached ? { unreached } : {}) };
 }
 
 /** 엑셀 셀 쓰기: cells = { A1: 값, B2: '=SUM(A1:A3)' } */

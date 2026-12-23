@@ -475,6 +475,7 @@ const COMMANDS = {
     need([file], 1, 'text <파일> [--out 파일]');
     const { readDocument } = await core();
     const doc = await readDocument(fileArg(file), { engine: opt.engine });
+    if (doc.aside?.length) console.error(`※ 본문 밖의 글은 뺐습니다: ${doc.aside.map((a) => a.where).join(', ')}`);
     if (opt.out) { writeFileSync(outOf(opt), doc.text, 'utf8'); print(`저장: ${resolve(opt.out)} (${doc.text.length}자)`); }
     else print(doc.text);
   },
@@ -490,22 +491,24 @@ const COMMANDS = {
 
   async fill([file, values], opt) {
     need([file, values].filter(Boolean), 2, 'fill <파일> <값.json> [-o 출력]');
-    const { fillFields } = await core();
+    const { fillFields, unreachedNote } = await core();
     const src = fileArg(file);
-    const vals = Object.fromEntries(Object.entries(await jsonArg(values, '값')).map(([k, v]) => [k, String(v)]));
+    const vals = Object.fromEntries(Object.entries(await jsonArg(values, '값')).map(([k, v]) => [k, String(v ?? '')]));
     const r = await fillFields(src, vals, { output: outOf(opt, src), engine: opt.engine });
     print(`채움: ${r.filled.join(', ') || '없음'}`);
     if (r.missing.length) print(`못 찾음: ${r.missing.join(', ')}`);
+    if (r.unreached) print(`※ ${unreachedNote(r.unreached)}`);
     print(`저장: ${r.output}`);
   },
 
   async replace([file, find, repl], opt) {
     need([file, find, repl].filter((v) => v !== undefined), 3, 'replace <파일> <찾을말> <바꿀말> [-o 출력]');
     if (!find) throw new Error('찾을 말이 비어 있습니다');
-    const { replaceText } = await core();
+    const { replaceText, unreachedNote } = await core();
     const src = fileArg(file);
     const r = await replaceText(src, [[find, repl]], { output: outOf(opt, src), engine: opt.engine });
     print(`${r.count}곳 바꿈 (${r.engine})`);
+    if (r.unreached) print(`※ ${unreachedNote(r.unreached)}`);
     print(`저장: ${r.output}`);
   },
 
