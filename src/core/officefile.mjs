@@ -6,6 +6,7 @@ import { basename, extname } from 'node:path';
 import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
 import { writeFileAtomic } from './atomic.mjs';
+import { cleanText } from './text.mjs';
 
 const ENT = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" };
 const decode = (s) => s.replace(/&(amp|lt|gt|quot|apos);|&#(\d+);|&#x([0-9a-f]+);/gi,
@@ -60,7 +61,7 @@ const inner = (el) => (el.endsWith('/>') ? '' : el.slice(el.indexOf('>') + 1, el
 // 문단 하나의 글자 (w:t / a:t, 탭·줄바꿈 포함)
 function paragraphText(xml, ns) {
   let out = '';
-  const re = new RegExp(`<${ns}:t(?:\\s[^>]*)?>([\\s\\S]*?)</${ns}:t>|<${ns}:tab/>|<${ns}:(?:br|cr)(?=[\\s>/])[^>]*>`, 'g');
+  const re = new RegExp(`<${ns}:t(?:\\s[^>]*)?(?<!/)>([\\s\\S]*?)</${ns}:t>|<${ns}:tab/>|<${ns}:(?:br|cr)(?=[\\s>/])[^>]*>`, 'g');
   for (const m of xml.matchAll(re)) out += m[1] !== undefined ? decode(m[1]) : m[0].includes('tab') ? '\t' : '\n';
   return out;
 }
@@ -77,27 +78,74 @@ function tableRows(tbl) {
   });
 }
 
-// 문단과 표를 문서 순서대로 글자로
+// 문단과 표를 문서 순서대로 글자로 (글상자 안 표는 그 문단 안에서 다룬다 — 표에서 자르면 앞뒤 글이 사라진다)
 function blockText(xml) {
-  const out = [];
-  let pos = 0;
-  for (const [s, e] of outer(xml, 'w:tbl')) {
-    out.push(...paragraphs(xml.slice(pos, s), 'w'));
-    out.push(tableRows(xml.slice(s, e)).map((r) => r.join(' | ')).join('\n'));
-    pos = e;
-  }
-  out.push(...paragraphs(xml.slice(pos), 'w'));
-  return out.join('\n');
+  return outer(xml, 'w:(?:p|tbl)').map(([s, e]) => {
+    const el = xml.slice(s, e);
+    return el.startsWith('<w:tbl') ? tableRows(el).map((r) => r.join(' | ')).join('\n') : wordParagraph(el);
+  }).join('\n');
+}
+// 문단 글. 글상자 글은 놓인 자리에서 줄을 바꿔 넣는다
+function wordParagraph(el) {
+  const boxes = outer(el, 'w:txbxContent');
+  if (!boxes.length) return paragraphText(el, 'w');
+  const out = []; let pos = 0;
+  for (const [s, e] of boxes) { out.push(paragraphText(el.slice(pos, s), 'w'), blockText(inner(el.slice(s, e)))); pos = e; }
+  out.push(paragraphText(el.slice(pos), 'w'));
+  return out.filter(Boolean).join('\n');
 }
 
 // 글상자는 새 형식(mc:Choice)과 옛 형식(mc:Fallback)이 같은 글을 두 번 담고 있어 읽을 때 하나는 뺀다
 const dropFallback = (xml) => xml.replace(/<mc:Fallback\b[\s\S]*?<\/mc:Fallback>/g, '');
 
+// 꾸러미 안 관계(_rels) → [{ type(마지막 낱말), target(꾸러미 안 경로) }]
+async function relsOf(zip, part) {
+  const at = part.lastIndexOf('/') + 1;
+  const f = zip.file(`${part.slice(0, at)}_rels/${part.slice(at)}.rels`);
+  if (!f) return [];
+  return [...(await f.async('string')).matchAll(/<Relationship\b[^>]*>/g)].filter((m) => attr(m[0], 'TargetMode') !== 'External').map((m) => ({
+    type: (attr(m[0], 'Type') ?? '').split('/').pop(),
+    target: resolvePart(part.slice(0, at), attr(m[0], 'Target') ?? ''),
+  }));
+}
+function resolvePart(dir, target) {
+  try { return decodeURI(new URL(target, `zip:///${dir}`).pathname).replace(/^\/+/, ''); } catch { return ''; }
+}
+
+const DOCX_ASIDE = { header: '머리글', footer: '바닥글', footnotes: '각주', endnotes: '미주', comments: '메모' };
+
+/** 글이 든 docx 부품: 본문(이름이 document2.xml 같은 문서도 있다)과 머리글·바닥글·각주·미주·메모 → [{ name, where(본문은 null) }] */
+async function docxParts(zip, path) {
+  const main = (await relsOf(zip, '')).find((r) => r.type === 'officeDocument')?.target ?? 'word/document.xml';
+  if (!zip.file(main)) throw damaged(path);
+  const parts = new Map([[main, null]]);
+  for (const r of await relsOf(zip, main)) if (DOCX_ASIDE[r.type] && zip.file(r.target)) parts.set(r.target, DOCX_ASIDE[r.type]);
+  // 관계가 빠진 문서도 흔한 이름은 찾는다
+  for (const f of Object.keys(zip.files)) {
+    const kind = f.match(/^word\/(header|footer|footnotes|endnotes|comments)\d*\.xml$/)?.[1];
+    if (kind && !parts.has(f)) parts.set(f, DOCX_ASIDE[kind]);
+  }
+  return [...parts].map(([name, where]) => ({ name, where }));
+}
+
+/** → { text(본문), tables, aside?: 본문 밖 글 [{ where, text }] (머리글·바닥글·각주·미주·메모·지운 글) } */
 export async function readDocx(path) {
   const zip = await loadZip(path);
-  const xml = dropFallback(await partText(zip, 'word/document.xml', path));
+  const [main, ...rest] = await docxParts(zip, path);
+  const xml = dropFallback(await zip.file(main.name).async('string'));
   const tables = outer(xml, 'w:tbl').map(([s, e]) => tableRows(xml.slice(s, e)));
-  return { text: blockText(xml), tables };
+  const aside = [];
+  const deleted = [];
+  const collectDeleted = (x) => { for (const m of x.matchAll(/<w:delText(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/w:delText>/g)) deleted.push(decode(m[1])); };
+  collectDeleted(xml);
+  for (const p of rest) {
+    const x = dropFallback(await zip.file(p.name).async('string'));
+    collectDeleted(x);
+    const text = blockText(x).trim();
+    if (text) aside.push({ where: p.where, text });
+  }
+  if (deleted.length) aside.push({ where: '변경 추적으로 지운 글', text: deleted.join('') });
+  return { text: blockText(xml), tables, ...(aside.length ? { aside } : {}) };
 }
 
 export async function readPptx(path) {
@@ -188,23 +236,38 @@ export async function readCsv(path) {
 // 고치는 것은 일치한 부분이 걸친 조각뿐이다: 바꿀 말은 일치가 시작된 조각에 넣고,
 // 뒤 조각에서는 일치한 부분만 지운다. 탭·줄바꿈·다른 조각과 그 서식은 그대로 둔다.
 //   block: 'w:p' | 'a:p' | 'si' | 'is'   text: 'w:t' | 'a:t' | 't'   skip: 무시할 요소 (rPh 읽는 법 등)
+//   sep: 글 사이에 보이는 탭·줄바꿈 요소 — 그 너머로 이어 찾지 않는다
+//   newline(xml, at): 넣을 글의 줄바꿈을 나타낼 XML (없으면 \n 그대로)
 //   weight(n): n번째 block의 일치 수에 곱할 값 (공유 문자열을 쓰는 셀 수)
-function replaceInXml(xml, { block, text, skip, preserve = false }, pairs, weight = () => 1) {
-  const parts = [`<(/?)${block}(?=[\\s>/])[^>]*>`, `(<${text}(?:\\s[^>]*)?>)([\\s\\S]*?)(</${text}>)`];
+const SEP = '\uffff'; // 탭·줄바꿈 요소 자리 (문서 글·찾을 말에는 나올 수 없는 문자)
+const BREAK = '\ufffe'; // 새로 넣는 줄바꿈 자리
+
+// 글 조각(run)과 그것이 든 block 번호. 빈 요소(<w:t/>, <w:t xml:space="preserve"/>)는 조각이 아니다
+function scanRuns(xml, { block, text, skip, sep }) {
+  const parts = [`<(/?)${block}(?=[\\s>/])[^>]*>`, `(<${text}(?:\\s[^>]*)?(?<!/)>)([\\s\\S]*?)(</${text}>)`, '<(/?)mc:Fallback(?=[\\s>/])[^>]*>'];
+  if (sep) parts.push(`(<(?:${sep})(?=[\\s>/])[^>]*>)`);
   if (skip) parts.push(`<${skip}(?=[\\s>])[\\s\\S]*?</${skip}>`);
-  const re = new RegExp(parts.join('|'), 'g');
-  const runs = []; const stack = []; let blocks = 0;
-  for (const m of xml.matchAll(re)) {
+  const runs = []; const stack = []; let blocks = 0; let fallback = 0;
+  const copies = new Set(); // mc:Fallback 안 block: 글상자의 옛 형식 사본이라 바꾸되 세지 않는다
+  for (const m of xml.matchAll(new RegExp(parts.join('|'), 'g'))) {
     if (m[2] !== undefined) {
       if (stack.length) runs.push({ at: m.index, end: m.index + m[0].length, open: m[2], text: decode(m[3]), close: m[4], block: stack.at(-1) });
+    } else if (m[5] !== undefined) { if (!m[0].endsWith('/>')) fallback += m[5] ? -1 : 1; } else if (sep && m[6] !== undefined) {
+      if (stack.length) runs.push({ text: SEP, block: stack.at(-1) });
     } else if (m[1] === '/') stack.pop();
-    else if (m[1] === '' && !m[0].endsWith('/>')) stack.push(blocks++);
+    else if (m[1] === '' && !m[0].endsWith('/>')) { if (fallback > 0) copies.add(blocks); stack.push(blocks++); }
   }
-  const counts = pairs.map(() => 0);
   const byBlock = new Map();
   for (const r of runs) { if (!byBlock.has(r.block)) byBlock.set(r.block, []); byBlock.get(r.block).push(r); }
+  return { runs, byBlock, copies };
+}
+
+function replaceInXml(xml, spec, pairs, weight = () => 1) {
+  const { runs, byBlock, copies } = scanRuns(xml, spec);
+  const counts = pairs.map(() => 0);
+  const repls = pairs.map(([, r]) => (spec.newline ? cleanText(r).replace(/\n/g, BREAK) : cleanText(r)));
   for (const [b, list] of byBlock) {
-    pairs.forEach(([find, repl], k) => {
+    pairs.forEach(([find], k) => {
       const joined = list.map((r) => r.text).join('');
       if (!find || !joined.includes(find)) return;
       // 글자마다 어느 조각에 속하는지
@@ -214,10 +277,10 @@ function replaceInXml(xml, { block, text, skip, preserve = false }, pairs, weigh
       const next = list.map(() => '');
       let hits = 0;
       for (let i = 0; i < joined.length;) {
-        if (joined.startsWith(find, i)) { next[owner[i]] += repl; i += find.length; hits++; } else { next[owner[i]] += joined[i]; i++; }
+        if (joined.startsWith(find, i)) { next[owner[i]] += repls[k]; i += find.length; hits++; } else { next[owner[i]] += joined[i]; i++; }
       }
       list.forEach((r, i) => { if (r.text !== next[i]) { r.text = next[i]; r.changed = true; } });
-      counts[k] += hits * weight(b);
+      counts[k] += copies.has(b) ? 0 : hits * weight(b);
     });
   }
   // 바뀐 조각만 다시 쓴다
@@ -225,22 +288,33 @@ function replaceInXml(xml, { block, text, skip, preserve = false }, pairs, weigh
   for (const r of runs) {
     if (!r.changed) continue;
     let open = r.open;
-    if (preserve && !/xml:space=/.test(open) && /^\s|\s$/.test(r.text)) open = open.replace(/>$/, ' xml:space="preserve">');
-    out += xml.slice(pos, r.at) + open + encode(r.text) + r.close;
+    if (spec.preserve && !/xml:space=/.test(open) && (/^\s|\s$/.test(r.text) || r.text.includes(BREAK))) open = open.replace(/>$/, ' xml:space="preserve">');
+    const body = r.text.includes(BREAK) ? r.text.split(BREAK).map(encode).join(spec.newline(xml, r.at)) : encode(r.text);
+    out += xml.slice(pos, r.at) + open + body + r.close;
     pos = r.end;
   }
   return { xml: out + xml.slice(pos), counts, changed: pos > 0 };
 }
 
-const DOCX_PARTS = (zip) => Object.keys(zip.files).filter((f) => /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(f));
+// PowerPoint 줄바꿈은 글 조각(a:r) 밖에 둔다: 조각을 닫고 <a:br> 뒤에 같은 서식으로 다시 연다. 날짜·쪽 번호 필드 안이면 빈칸으로
+function pptxNewline(xml, at) {
+  const start = xml.lastIndexOf('<a:r>', at);
+  const head = start < 0 ? '' : xml.slice(start + 5, at);
+  if (start < 0 || head.includes('</a:r>')) return ' ';
+  const rPr = head.match(/<a:rPr\b[^>]*\/>|<a:rPr\b[\s\S]*?<\/a:rPr>/)?.[0] ?? '';
+  return `</a:t></a:r><a:br>${rPr}</a:br><a:r>${rPr}<a:t>`;
+}
+
+const docxNames = async (zip, path) => (await docxParts(zip, path)).map((p) => p.name);
 const PPTX_PARTS = (zip) => Object.keys(zip.files).filter((f) => /^ppt\/(slides\/slide|notesSlides\/notesSlide)\d+\.xml$/.test(f));
-const DOCX_TEXT = { block: 'w:p', text: 'w:t', preserve: true };
-const PPTX_TEXT = { block: 'a:p', text: 'a:t' };
+const DOCX_TEXT = { block: 'w:p', text: 'w:t', sep: 'w:(?:tab|ptab|br|cr|noBreakHyphen)', preserve: true,
+  newline: () => '</w:t><w:br/><w:t xml:space="preserve">' };
+const PPTX_TEXT = { block: 'a:p', text: 'a:t', sep: 'a:br', newline: pptxNewline };
 
 async function replaceInZip(path, files, spec, pairs, output) {
   const zip = await loadZip(path);
   const counts = pairs.map(() => 0);
-  for (const f of files(zip)) {
+  for (const f of await files(zip, path)) {
     const r = replaceInXml(await zip.file(f).async('string'), spec, pairs);
     r.counts.forEach((n, i) => { counts[i] += n; });
     if (r.changed) zip.file(f, r.xml);
@@ -340,7 +414,7 @@ async function replaceInXlsx(path, pairs, output) {
 
 /** 찾아 바꾸기 → 쌍마다 바꾼 수 [n, ...] */
 export async function replaceInFile(path, ext, pairs, output = path) {
-  if (ext === 'docx') return replaceInZip(path, DOCX_PARTS, DOCX_TEXT, pairs, output);
+  if (ext === 'docx') return replaceInZip(path, docxNames, DOCX_TEXT, pairs, output);
   if (ext === 'pptx') return replaceInZip(path, PPTX_PARTS, PPTX_TEXT, pairs, output);
   if (ext === 'xlsx') return replaceInXlsx(path, pairs, output);
   throw new Error(`파일 엔진이 지원하지 않는 형식: .${ext}`);
@@ -350,25 +424,14 @@ export async function replaceInFile(path, ext, pairs, output = path) {
 export const PLACEHOLDER = /\{\{\s*([^{}]+?)\s*\}\}/g;
 
 // 바꾸기와 같은 단위(문단마다 이어 붙인 글자)에서 찾아야 그대로 바꿀 수 있다
-function blockTexts(xml, { block, text, skip }) {
-  const out = [];
-  const parts = [`<(/?)${block}(?=[\\s>/])[^>]*>`, `<${text}(?:\\s[^>]*)?>([\\s\\S]*?)</${text}>`];
-  if (skip) parts.push(`<${skip}(?=[\\s>])[\\s\\S]*?</${skip}>`);
-  const stack = [];
-  for (const m of xml.matchAll(new RegExp(parts.join('|'), 'g'))) {
-    if (m[2] !== undefined) { if (stack.length) out[stack.at(-1)] += decode(m[2]); }
-    else if (m[1] === '/') stack.pop();
-    else if (m[1] === '' && !m[0].endsWith('/>')) { stack.push(out.length); out.push(''); }
-  }
-  return out;
-}
+const blockTexts = (xml, spec) => [...scanRuns(xml, spec).byBlock.values()].flatMap((list) => list.map((r) => r.text).join('').split(SEP));
 
 async function searchableTexts(path, ext) {
   if (ext === 'csv') return [(await readCsv(path)).text];
   const zip = await loadZip(path);
   const texts = [];
   const scan = async (files, spec) => { for (const f of files) texts.push(...blockTexts(await zip.file(f).async('string'), spec)); };
-  if (ext === 'docx') await scan(DOCX_PARTS(zip), DOCX_TEXT);
+  if (ext === 'docx') await scan(await docxNames(zip, path), DOCX_TEXT);
   else if (ext === 'pptx') await scan(PPTX_PARTS(zip), PPTX_TEXT);
   else if (ext === 'xlsx') {
     if (zip.file('xl/sharedStrings.xml')) {
@@ -414,7 +477,7 @@ function cellXml(p, ref, style, value) {
   if (value === null || value === undefined || value === '') return `<${p}c r="${ref}"${s}/>`;
   if (typeof value === 'number' && Number.isFinite(value)) return `<${p}c r="${ref}"${s}><${p}v>${value}</${p}v></${p}c>`;
   if (typeof value === 'boolean') return `<${p}c r="${ref}"${s} t="b"><${p}v>${value ? 1 : 0}</${p}v></${p}c>`;
-  const str = String(value);
+  const str = cleanText(value);
   if (str.startsWith('=') && str.length > 1) return `<${p}c r="${ref}"${s}><${p}f>${encode(str.slice(1))}</${p}f></${p}c>`;
   const keep = /^\s|\s$/.test(str) ? ' xml:space="preserve"' : '';
   return `<${p}c r="${ref}"${s} t="inlineStr"><${p}is><${p}t${keep}>${encode(str)}</${p}t></${p}is></${p}c>`;
