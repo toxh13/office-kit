@@ -1,5 +1,5 @@
 // main.mjs를 가짜 electron으로 띄운다 (한 프로세스에 한 번). 사용자 폴더·AI·글꼴·powershell·인터넷은 모두 시험용이다.
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -43,6 +43,7 @@ function makeVendors(dir) {
  */
 export async function bootApp(prepare = async () => ({})) {
   const base = mkdtempSync(join(tmpdir(), 'ok-boot-'));
+  process.on('exit', () => { try { rmSync(base, { recursive: true, force: true }); } catch {} });
   const ud = join(base, 'ud');
   const docs = join(base, '문서');
   const vendor = join(base, 'vendor');
