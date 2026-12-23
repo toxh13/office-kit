@@ -42,14 +42,53 @@ test('findPii: 종류별로 찾고 가린다', () => {
   assert.deepEqual(findPii(last), [], `오탐: ${JSON.stringify(findPii(last))}`);
   // 가린 글은 다시 찾히지 않는다
   assert.deepEqual(findPii(f.map((x) => x.masked).join('\n')), []);
-  // 하이픈 없는 13자리는 검증 숫자가 맞을 때만
-  assert.equal(findPii('8001011234561').length, 0);
-  assert.equal(findPii('8001011234560')[0]?.type, 'rrn');
   // 종류 고르기
   assert.deepEqual([...new Set(findPii(SAMPLE, { types: ['email'] }).map((x) => x.type))], ['email']);
   const g = groupPii(findPii('010-1234-5678 그리고 다시 010-1234-5678'), '010-1234-5678 그리고 다시 010-1234-5678');
   assert.equal(g.length, 1);
   assert.equal(g[0].count, 2);
+});
+
+test('findPii: 여러 표기 (띄어 쓰기·점·괄호·국가 번호·전각 글자)', () => {
+  const hit = (text, type) => assert.deepEqual(findPii(text).map((x) => [x.type, x.value]), [[type, text.replace(/^.*?: /, '')]], text);
+  for (const v of ['900101 1234567', '900101.1234567', '9001011234567', '8001011234560', '900101‑1234567', '900101 – 1234567', '９００１０１－１２３４５６７', '240229-3234567', '2402293234567', '주민번호: 1711153234567']) hit(v, 'rrn');
+  hit('900101 5234567', 'frn');
+  for (const v of ['(010)1234-5678', '010)1234-5678', '+82-10-1234-5678', '+82 10 1234 5678', '+82 (0)10-1234-5678', '+821012345678', '010 - 1234 - 5678', '010.1234.5678', '010–1234–5678', '010 1234 5678', '０１０－１２３４－５６７８', '연락처: 010-1234-5678']) hit(v, 'mobile');
+  for (const v of ['02)123-4567', '031) 123-4567', '(02)123-4567', '0505-123-4567', '0507-1234-5678', '+82-2-123-4567', '070-1234-5678', '02-1234-5678']) hit(v, 'phone');
+  for (const v of ['hong＠example.com', 'hong@회사.한국', 'a.b+c@mail.example.co.kr']) hit(v, 'email');
+  assert.equal(findPii('hong@example.com-홍길동, kim@example.com으로')[0].value, 'hong@example.com');
+  assert.equal(findPii('hong@example.com-홍길동, kim@example.com으로')[1].value, 'kim@example.com');
+  hit('3782-822463-10005', 'card');
+  hit('여권번호: m12345678', 'passport'); hit('Passport: M 1234 5678', 'passport'); hit('여권: m123a4567', 'passport');
+  hit('서울 12-123456-12', 'license'); hit('경기남부 12-123456-12', 'license');
+  hit('계좌: 11012345678901', 'account'); hit('국민은행: 12345601234567', 'account');
+  assert.equal(findPii('1.010-1234-5678 2.900101-1234567').length, 2, '번호 매긴 줄');
+  const mask = (v) => findPii(v)[0].masked;
+  assert.equal(mask('+82 (0)10-1234-5678'), '+82 (0)10-****-5678');
+  assert.equal(mask('+821012345678'), '+8210****5678');
+  assert.equal(mask('９００１０１－１２３４５６７'), '９００１０１－１******');
+  assert.equal(mask('010 - 1234 - 5678'), '010 - **** - 5678');
+  assert.equal(mask('여권번호: m 1234 5678'), 'm **** **78');
+  assert.equal(mask('서울 12-123456-12'), '서울 12-******-12');
+});
+
+test('findPii: 개인정보가 아닌 숫자는 찾지 않는다', () => {
+  for (const v of [
+    '8801043015158', '1711151234567', '1712013234567', '9013011234567', '9002301234567', '900230 1234567', '9901013234567', '1901011234567', // 바코드·시각·없는 날짜·앞날·나이
+    '0.01012345678', '3.8001011234560', '101012345678', '2026-010-1234-5678', '01012345678901',
+    '2021 2022 2023 2024', '2020\t2021\t2022\t2027', '1234 5678 9012 3456', '010\t1234\t5678', '900101\t1234567',
+    '입금 20261223123456', '은행 수수료 1234567890원', '코드 12345678901234', 'm12345678', '제품 s 1234 5678', '팀@채널', '12-123456-12',
+  ]) assert.deepEqual(findPii(v).map((x) => [x.type, x.value]), [], v);
+});
+
+test('findPii: 표의 계좌번호 열은 이름줄을 보고 찾는다 (큰 표도 빠르게)', () => {
+  const found = (t) => findPii(t).map((x) => x.value);
+  assert.deepEqual(found('이름\t계좌번호\t주문번호\n김\t11012345678901\t20261223000001\n이\t110-123-456789\t30261223000002'), ['11012345678901', '110-123-456789']);
+  assert.deepEqual(found('이름 | 입금 계좌\n김 | 11012345678901\n\n번호 | 코드\n1 | 11012345678902'), ['11012345678901']);
+  const big = ['이름\t계좌번호\t전화', ...Array.from({ length: 30000 }, (_, i) => `홍${i}\t${11012300000000 + i}\t010-${String(1000 + (i % 9000))}-5678`)].join('\n');
+  const t = Date.now();
+  assert.equal(findPii(big).length, 60000);
+  assert.ok(Date.now() - t < 5000, `${Date.now() - t}ms`);
 });
 
 test('piiTargetCheck: 찾을 때의 문서와 지금 문서가 다르면 PII_DOC_CHANGED', () => {

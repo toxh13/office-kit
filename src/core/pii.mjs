@@ -1,7 +1,7 @@
 // pii.mjs — 문서에서 개인정보(주민등록번호·전화번호·이메일·카드·계좌·여권·운전면허)를 찾아 가린 사본을 만든다.
 //   인터넷·AI 없이 글자 규칙으로 찾는다. 원본은 바꾸지 않고 '<이름>_가림.<확장자>'에 쓴 뒤,
 //   가린 사본을 다시 읽어 남은 것이 없는지 확인한다 (글자가 여러 조각으로 나뉘어 저장돼 못 바꾼 것 등).
-//   찾기는 완벽하지 않다 (사진·그림 속 글자, 띄어 쓴 번호 등) — 화면·보고서에 그렇게 적는다.
+//   찾기는 완벽하지 않다 (사진·그림 속 글자, 낯선 꼴로 적은 번호 등) — 화면·보고서에 그렇게 적는다.
 import { existsSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { readDocument, replaceText, extOf } from './index.mjs';
@@ -45,53 +45,131 @@ function rrnChecksum(d) {
   const sum = w.reduce((n, x, i) => n + x * Number(d[i]), 0);
   return (11 - (sum % 11)) % 10 === Number(d[12]);
 }
+/** 생년월일과 성별 자리가 말이 되는가: 실제로 있는 날짜, 1920년부터 오늘까지 */
+function rrnBirth(d) {
+  const year = (/[1256]/.test(d[6]) ? 1900 : 2000) + Number(d.slice(0, 2));
+  const month = Number(d.slice(2, 4)); const day = Number(d.slice(4, 6));
+  const date = new Date(year, month - 1, day);
+  return year >= 1920 && date.getMonth() === month - 1 && date.getDate() === day && date <= new Date();
+}
+const RRN_WORDS = /주민|외국인|등록\s?번호/;
+/** 하이픈 없이 적은 번호: 날짜가 맞아야 하고, 붙여 쓴 것은 바코드(88…)·시각(15~18로 시작하는 밀리초)과 헷갈리지 않아야 한다 */
+function looseRrn(d, separated, text, index) {
+  if (!rrnBirth(d)) return false;
+  return separated || rrnChecksum(d) || !/^(?:1[5-8]|88)/.test(d) || near(text, index, RRN_WORDS);
+}
 
 const near = (text, index, re, span = 24) => re.test(text.slice(Math.max(0, index - span), index));
 const ACCOUNT_WORDS = /(계좌|통장|은행|예금주|입금|송금|account)/i;
+const ACCOUNT_JUST_BEFORE = /(계좌|통장|은행|뱅크|예금주|account)[^\d\n]{0,14}$/i;
+
+/**
+ * 표에서 계좌번호 열의 칸들 → 자리(글자 위치) → 계좌 칸인가.
+ * 칸은 탭이나 ' | '로 나뉘고, 이름줄(숫자 없는 칸에 '계좌'·'통장')이 위에 있는 열만 본다
+ */
+function accountCells(text) {
+  const ranges = [];
+  let cols = new Set(); let at = 0;
+  for (const line of text.split('\n')) {
+    const cells = line.split(/(\t| \| )/);
+    if (cells.length < 3) cols = new Set();
+    let pos = at;
+    cells.forEach((cell, i) => {
+      if (i % 2 === 0 && cell.trim()) {
+        if (/\d/.test(cell)) { if (cols.has(i)) ranges.push([pos, pos + cell.length]); }
+        else if (/계좌|통장|account/i.test(cell)) cols.add(i);
+      }
+      pos += cell.length;
+    });
+    at += line.length + 1;
+  }
+  return (index) => {
+    let lo = 0; let hi = ranges.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (index < ranges[mid][0]) hi = mid - 1; else if (index >= ranges[mid][1]) lo = mid + 1; else return true;
+    }
+    return false;
+  };
+}
+
+// 규칙은 plain()으로 고른 글에 건다: 전각 글자·여러 가지 하이픈·빈칸은 이미 보통 글자다.
+// 앞뒤에 숫자가 이어지면(더 긴 번호의 일부) 찾지 않는다. 탭은 칸 사이라 번호 안의 빈칸으로 보지 않는다.
+const W = '[^\\S\\t]';
+const SEP = `(?:${W}?[-.]${W}?|${W})`;
+const HEAD = '(?<!\\d|\\d-)';
+/** 소수점 아래 숫자인가 (0.01012345678) */
+const inDecimal = (m, text) => /^\d+$/.test(m[0]) && /\d\.$/.test(text.slice(Math.max(0, m.index - 2), m.index));
+const TAIL = '(?!\\d|-\\d)';
+const rx = (body, flags = 'g') => new RegExp(body, flags);
+const AREA = '(?:2|[3-6][1-5]|70|50\\d)';
+const REGIONS = '(?:서울|부산|대구|인천|광주|대전|울산|세종|경기(?:남부|북부)?|강원|충북|충남|전북|전남|경북|경남|제주)';
 
 // 각 규칙: re(전역), type(값 → 종류|null), mask(값 → 가린 글)
 const RULES = [
-  { // 주민·외국인 등록번호: 생년월일 6자리 - 성별 1자리 + 6자리. 하이픈 없이 13자리면 검증 숫자가 맞을 때만
-    re: /(?<![\d-])(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(\s?[-–]\s?)?([1-8])\d{6}(?![\d-])/g,
-    type: (m) => (!m[4] && !rrnChecksum(digits(m[0])) ? null : Number(m[5]) >= 5 ? 'frn' : 'rrn'),
+  { // 주민·외국인 등록번호: 생년월일 6자리 - 성별 1자리 + 6자리. 하이픈이 없으면(빈칸·점·붙여 쓰기) 날짜까지 따진다
+    re: rx(`${HEAD}(\\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])(${W}?-${W}?|[ .]|)([1-8])\\d{6}${TAIL}`),
+    type: (m, text) => (m[4].includes('-') || (!inDecimal(m, text) && looseRrn(digits(m[0]), !!m[4], text, m.index)) ? (Number(m[5]) >= 5 ? 'frn' : 'rrn') : null),
     mask: (v) => maskDigits(v, 7),
   },
-  { // 휴대전화 010-1234-5678 / 01012345678 / 010 1234 5678
-    re: /(?<![\d-])01[016789][-.\s]?\d{3,4}[-.\s]?\d{4}(?![\d-])/g,
-    type: () => 'mobile',
+  { // 휴대전화 010-1234-5678 / 01012345678 / 010 1234 5678 / (010)1234-5678 / +82-10-1234-5678 / +82 (0)10…
+    re: rx(`${HEAD}(?:\\(01[016789]\\)|01[016789]\\)?|(?:\\(?\\+82\\)?|82(?=[- ]))${SEP}?(?:\\(0\\)|0)?1[016789])${SEP}?\\d{3,4}${SEP}?\\d{4}${TAIL}`),
+    type: (m, text) => (inDecimal(m, text) ? null : 'mobile'),
     mask: (v) => maskMiddleGroup(v),
   },
-  { // 유선 전화 02-123-4567, 031-123-4567, 070-1234-5678 (구분 기호가 있을 때만)
-    re: /(?<![\d-])(?:\(0(?:2|[3-6][1-5]|70)\)\s?|0(?:2|[3-6][1-5]|70)[-.\s])\d{3,4}[-.\s]\d{4}(?![\d-])/g,
+  { // 유선·인터넷·안심 번호 02-123-4567, 031)123-4567, 070-1234-5678, 0507-1234-5678 (구분 기호가 있을 때만)
+    re: rx(`${HEAD}(?:\\(0${AREA}\\)${W}?|0${AREA}(?:\\)${W}?|${SEP})|(?:\\(?\\+82\\)?|82(?=-))${SEP}?(?:\\(0\\)|0)?${AREA}${SEP})\\d{3,4}${SEP}\\d{4}${TAIL}`),
     type: () => 'phone',
     mask: (v) => maskMiddleGroup(v),
   },
   { // 이메일
-    re: /(?<![\w.+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w-])/g,
+    re: /(?<![\w.+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9가-힣.-]+\.(?:[A-Za-z]{2,}|한국|닷컴|닷넷)(?!\w)/g,
     type: () => 'email',
     mask: (v) => { const [id, host] = v.split('@'); return `${id.slice(0, Math.min(2, id.length - 1 || 1))}${'*'.repeat(Math.max(3, id.length - 2))}@${host}`; },
   },
-  { // 카드번호 1234-5678-9012-3456 (Luhn 검사)
-    re: /(?<![\d-])(?:\d{4}[-\s]){3}\d{4}(?![\d-])|(?<!\d)\d{16}(?!\d)/g,
+  { // 카드번호 1234-5678-9012-3456, 3782-822463-10005 (첫 자리와 Luhn 검사)
+    re: rx(`${HEAD}(?:(?:[3-69]\\d{3}|2[2-7]\\d{2})(?:([- ])\\d{4}\\1\\d{4}\\1\\d{4}|\\d{12})|3[47]\\d{2}([- ])\\d{6}\\2\\d{5})${TAIL}`),
     type: (m) => (luhn(digits(m[0])) ? 'card' : null),
     mask: (v) => maskDigits(v, 4, 4),
   },
   { // 여권번호 M12345678 / M123A4567
     re: /(?<![A-Za-z0-9])[MSRODG](?:\d{8}|\d{3}[A-Z]\d{4})(?![A-Za-z0-9])/g,
     type: () => 'passport',
-    mask: (v) => `${v.slice(0, 1)}${'*'.repeat(v.length - 3)}${v.slice(-2)}`,
+    mask: maskPassport,
   },
-  { // 운전면허 11-12-123456-12
-    re: /(?<![\d-])(?:1[1-9]|2[0-8])-\d{2}-\d{6}-\d{2}(?![\d-])/g,
+  { // 소문자로 쓰거나 띄어 쓴 여권번호: 앞에 '여권'이 있을 때만
+    re: /(?<![A-Za-z0-9])[MSRODG] ?(?:\d{4} ?\d{4}|\d{3} ?[A-Z] ?\d{4})(?![A-Za-z0-9])/gi,
+    type: (m, text) => (near(text, m.index, /여권|passport/i) ? 'passport' : null),
+    mask: maskPassport,
+  },
+  { // 운전면허 11-12-123456-12 / 서울 12-123456-12
+    re: rx(`(?:${HEAD}(?:1[1-9]|2[0-8])-|(?<![가-힣])${REGIONS}${W}?-?${W}?)\\d{2}-\\d{6}-\\d{2}${TAIL}`),
     type: () => 'license',
-    mask: (v) => maskDigits(v, 4, 2),
+    mask: (v) => (/^\d/.test(v) ? maskDigits(v, 4, 2) : maskDigits(v, 2, 2)),
   },
-  { // 계좌번호: 숫자 묶음 3~5개(하이픈), 합쳐 10~16자리, 앞에 '계좌·은행·입금' 같은 말이 있을 때만
-    re: /(?<![\d-])\d{2,6}(?:-\d{2,7}){2,4}(?![\d-])/g,
-    type: (m, text) => { const n = digits(m[0]).length; return n >= 10 && n <= 16 && near(text, m.index, ACCOUNT_WORDS, 30) ? 'account' : null; },
+  { // 계좌번호: 숫자 묶음 3~5개(하이픈), 합쳐 10~16자리, 앞에 '계좌·은행·입금' 같은 말이 있거나 표의 계좌 열일 때만
+    re: rx(`${HEAD}\\d{2,6}(?:-\\d{2,7}){2,4}${TAIL}`),
+    type: (m, text, inAccountColumn) => { const n = digits(m[0]).length; return n >= 10 && n <= 16 && (near(text, m.index, ACCOUNT_WORDS, 30) || inAccountColumn(m.index)) ? 'account' : null; },
+    mask: (v) => maskDigits(v, 3, 3),
+  },
+  { // 붙여 쓴 계좌번호 10~14자리: 바로 앞에 '계좌·은행' 같은 말이 있거나 표의 계좌 열일 때만
+    re: /(?<![\w.,-])\d{10,14}(?![\w-]|[.,]\d|\s?원)/g,
+    type: (m, text, inAccountColumn) => (near(text, m.index, ACCOUNT_JUST_BEFORE, 30) || inAccountColumn(m.index) ? 'account' : null),
     mask: (v) => maskDigits(v, 3, 3),
   },
 ];
+
+/** 전각 글자는 반각으로, 여러 가지 하이픈은 '-'로, 여러 가지 빈칸은 ' '로. 글자 수는 그대로라 자리가 맞는다 */
+const plain = (text) => text
+  .replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+  .replace(/[\u2010-\u2015\u2212\uFE58\uFE63]/g, '-')
+  .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, ' ');
+
+function maskPassport(v) {
+  const total = v.replace(/[^A-Za-z0-9]/g, '').length;
+  let n = 0;
+  return v.replace(/[A-Za-z0-9]/g, (c) => { n++; return n === 1 || n > total - 2 ? c : '*'; });
+}
 
 /** 가운데 묶음만 가리기 (010-1234-5678 → 010-****-5678, 01012345678 → 010****5678) */
 function maskMiddleGroup(v) {
@@ -101,7 +179,7 @@ function maskMiddleGroup(v) {
     let gi = 0;
     return parts.map((p, i) => (i % 2 === 0 && /\d/.test(p) ? (gi++ === groups.length - 2 ? p.replace(/\d/g, '*') : p) : p)).join('');
   }
-  return maskDigits(v, 3, 4);
+  return maskDigits(v, /^\(?(?:\+|82)/.test(v) ? 4 : 3, 4);
 }
 
 /**
@@ -110,18 +188,24 @@ function maskMiddleGroup(v) {
  */
 export function findPii(text, { types = PII_DEFAULT_TYPES } = {}) {
   text = String(text ?? '');
+  const flat = plain(text);
   const want = new Set(types);
-  const taken = [];
+  const taken = new Uint8Array(text.length); // 이미 찾은 자리
   const out = [];
-  const overlaps = (s, e) => taken.some(([a, b]) => s < b && e > a);
+  let cells;
+  const inAccountColumn = (index) => (cells ??= accountCells(flat))(index);
   for (const rule of RULES) {
-    for (const m of text.matchAll(rule.re)) {
-      const type = rule.type(m, text);
+    for (const m of flat.matchAll(rule.re)) {
+      const type = rule.type(m, flat, inAccountColumn);
       if (!type || !want.has(type)) continue;
       const s = m.index; const e = s + m[0].length;
-      if (overlaps(s, e)) continue;
-      taken.push([s, e]);
-      out.push({ type, label: PII_TYPES[type], value: m[0], masked: rule.mask(m[0]), index: s });
+      if (taken.subarray(s, e).includes(1)) continue;
+      taken.fill(1, s, e);
+      const value = text.slice(s, e);
+      let masked = rule.mask(m[0]);
+      // 가린 자리만 바꾸고 나머지는 적힌 글자 그대로 둔다
+      if (masked.length === value.length) masked = [...masked].map((c, i) => (c === '*' ? c : value[i])).join('');
+      out.push({ type, label: PII_TYPES[type], value, masked, index: s });
     }
   }
   return out.sort((a, b) => a.index - b.index);
