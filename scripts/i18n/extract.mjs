@@ -20,7 +20,7 @@ export const SOURCES = [
   'src/app/editor/host.html', 'src/app/editor/host.js',
   'src/app/office-editor/host.html', 'src/app/office-editor/host.js',
   'src/setup/fileassoc.mjs', 'src/setup/integrations.mjs', 'src/setup/hancom.mjs',
-  'src/core/index.mjs', 'src/core/create.mjs', 'src/core/templates.mjs', 'src/core/pii.mjs', 'src/core/batch.mjs',
+  'src/core/index.mjs', 'src/core/create.mjs', 'src/core/templates.mjs', 'src/core/pii.mjs', 'src/core/batch.mjs', 'src/core/merge.mjs',
   'src/core/diff.mjs', 'src/core/pdffile.mjs', 'src/core/pdftools.mjs', 'src/core/hwppdf.mjs', 'src/core/com.mjs',
   'src/core/officefile.mjs', 'src/core/hwp.mjs', 'src/core/hwpxsection.mjs', 'src/core/render.mjs',
   'src/app/ai.mjs',

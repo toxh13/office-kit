@@ -1,0 +1,313 @@
+// 명단으로 여러 장 만들기 (core/merge.mjs). 프로그램(COM)은 띄우지 않는다: 파일 엔진 + 가짜 PDF 변환
+import { test, describe, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import ExcelJS from 'exceljs';
+import { createDocument, readDocument, convertDocument } from '../src/core/index.mjs';
+import { readRoster, matchFields, planMerge, runMerge, mergeReportCsv, writeMergeReport, MERGE_MAX_ROWS } from '../src/core/merge.mjs';
+
+const root = mkdtempSync(join(tmpdir(), 'ok-merge-'));
+after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+let seq = 0;
+const dir = () => { const d = join(root, `d${++seq}`); mkdirSync(d); return d; };
+const hash = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
+const csv = (text, name = '명단.csv') => { const p = join(dir(), name); writeFileSync(p, text, 'utf8'); return p; };
+const text = async (p) => (await readDocument(p, { engine: 'file' })).text;
+const code = (c) => (e) => e.code === c && /[가-힣]/.test(e.message);
+
+let form; // hwpx: {{성명}}, {{학번}}
+before(async () => {
+  form = join(dir(), '신청서.hwpx');
+  await createDocument(form, '# 신청서\n\n성명: {{성명}}\n\n학번: {{학번}}');
+});
+const plan = async (list, opts = {}) => planMerge({ template: form, roster: await readRoster(csv(list)), outDir: dir(), ...opts });
+const names = (p) => p.items.map((i) => basename(i.out));
+
+describe('명단 읽기', () => {
+  test('열 이름: 겹치면 (2), 비면 열 글자 · 빈 줄은 건너뛴다', async () => {
+    const r = await readRoster(csv('\n이름,이름,\n\n가,나,\n,,\n다,라,\n'));
+    assert.deepEqual(r.columns, ['이름', '이름 (2)', 'C열']);
+    assert.deepEqual(r.rows, [{ line: 4, values: ['가', '나', ''] }, { line: 6, values: ['다', '라', ''] }]);
+    assert.equal(r.sheet, null);
+    assert.deepEqual(r.sheets, []);
+  });
+
+  test('CP949와 UTF-8 BOM은 같게, 전화번호 앞의 0은 그대로', async () => {
+    const d = dir();
+    const cp949 = join(d, 'a.csv'); const bom = join(d, 'b.csv');
+    // "성명,전화\r\n홍길동,01012345678\r\n" (CP949)
+    writeFileSync(cp949, Buffer.concat([Buffer.from('bcbab8ed2cc0fcc8ad0d0ac8abb1e6b5bf2c', 'hex'), Buffer.from('01012345678\r\n')]));
+    writeFileSync(bom, '﻿성명,전화\r\n홍길동,01012345678\r\n', 'utf8');
+    const a = await readRoster(cp949); const b = await readRoster(bom);
+    assert.deepEqual(a.columns, ['성명', '전화']);
+    assert.deepEqual([a.columns, a.rows], [b.columns, b.rows]);
+    assert.equal(a.rows[0].values[1], '01012345678');
+  });
+
+  test('xlsx: 셀 값은 화면에 보이는 글', async () => {
+    const p = join(dir(), '명단.xlsx');
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('일반');
+    const cells = [
+      ['날짜', new Date(Date.UTC(2026, 0, 5)), 'yyyy-mm-dd', '2026-01-05'],
+      ['기본 날짜', new Date(Date.UTC(2026, 0, 5)), 'mm-dd-yy', '2026-01-05'],
+      ['시각', 0.5625, 'h:mm', '13:30'],
+      ['금액', 1234567, '#,##0', '1,234,567'],
+      ['비율', 0.125, '0.0%', '12.5%'],
+      ['전화', 1012345678, '000-0000-0000', '010-1234-5678'],
+      ['글', '0012', null, '0012'],
+      ['참', true, null, 'TRUE'],
+      ['수식', { formula: '1+2', result: 3 }, null, '3'],
+      ['수식0', { formula: '1-1', result: 0 }, '#,##0', '0'],
+      ['수식거짓', { formula: '1>2', result: false }, null, 'FALSE'],
+      ['수식날짜', { formula: 'A1', result: new Date(Date.UTC(2026, 0, 5)) }, 'yyyy.mm.dd', '2026.01.05'],
+      ['수식글', { formula: 'A1', result: '미정' }, 'yyyy-mm-dd', '미정'],
+      ['값 없는 수식', { formula: 'A1' }, null, ''],
+      ['서식 글', { richText: [{ text: '굵은 ' }, { font: { bold: true }, text: '글' }] }, null, '굵은 글'],
+      ['링크', { text: '누리집', hyperlink: 'https://example.com' }, null, '누리집'],
+      ['오류', { error: '#N/A' }, null, '#N/A'],
+      ['빈칸', null, '#,##0', ''],
+    ];
+    cells.forEach(([head, value, numFmt], i) => {
+      ws.getCell(1, i + 1).value = head;
+      ws.getCell(2, i + 1).value = value;
+      if (numFmt) ws.getCell(2, i + 1).numFmt = numFmt;
+    });
+    wb.addWorksheet('둘째').addRows([['이름'], ['나']]);
+    await wb.xlsx.writeFile(p);
+    const r = await readRoster(p);
+    assert.equal(r.sheet, '일반');
+    assert.deepEqual(r.sheets, ['일반', '둘째']);
+    assert.deepEqual(r.columns, cells.map((c) => c[0]));
+    assert.deepEqual(Object.fromEntries(r.columns.map((c, i) => [c, r.rows[0].values[i]])), Object.fromEntries(cells.map((c) => [c[0], c[3]])));
+    assert.deepEqual((await readRoster(p, { sheet: '둘째' })).rows, [{ line: 2, values: ['나'] }]);
+    await assert.rejects(readRoster(p, { sheet: '없음' }), code('NO_SHEET'));
+  });
+
+  test('xlsx: 1904 날짜 체계', async () => {
+    const p = join(dir(), 'mac.xlsx');
+    const wb = new ExcelJS.Workbook();
+    wb.properties.date1904 = true;
+    const ws = wb.addWorksheet('s');
+    ws.getCell('A1').value = '날짜';
+    ws.getCell('A2').value = 44565; // 1904 체계의 2026-01-05
+    ws.getCell('A2').numFmt = 'yyyy-mm-dd';
+    await wb.xlsx.writeFile(p);
+    assert.equal((await readRoster(p)).rows[0].values[0], '2026-01-05');
+  });
+
+  test('없는 명단·지원하지 않는 형식·깨진 파일', async () => {
+    await assert.rejects(readRoster(join(root, '없음.csv')), code('NO_ROSTER'));
+    await assert.rejects(readRoster(csv('a', 'a.txt')), code('BAD_ROSTER'));
+    await assert.rejects(readRoster(csv('zip이 아님', 'a.xlsx')), /손상/);
+  });
+});
+
+describe('칸 짝짓기와 계획', () => {
+  test('띄어쓰기·대소문자 무시', () => {
+    assert.deepEqual(matchFields(['성 명'], ['성명']), { '성 명': '성명' });
+    assert.deepEqual(matchFields(['Name', '주소'], ['name', '연락처']), { Name: 'name', 주소: null });
+  });
+
+  test('짝 없는 칸은 unmatched, 만들기는 거절', async () => {
+    const p = await plan('성명\n가\n');
+    assert.deepEqual(p.fields, ['성명', '학번']);
+    assert.deepEqual(p.unmatched, ['학번']);
+    await assert.rejects(runMerge(p), code('UNMATCHED'));
+    assert.deepEqual(readdirSync(p.outDir), []);
+  });
+
+  test("map: 열 이름 지정, '' 는 비워 두기, 없는 열은 거절", async () => {
+    const p = await plan('이름,번\n가,1\n', { map: { 성명: '이름', 학번: '' } });
+    assert.deepEqual(p.unmatched, []);
+    assert.deepEqual(p.items[0].values, { 성명: '가', 학번: '' });
+    assert.deepEqual(p.items[0].empty, []);
+    await assert.rejects(plan('이름\n가\n', { map: { 성명: '없는열' } }), code('BAD_MAP'));
+    await assert.rejects(plan('이름\n가\n', { map: { 없는칸: '이름' } }), code('BAD_MAP'));
+  });
+
+  test('값이 빈 칸은 빈 글로 채우고 알린다', async () => {
+    const p = await plan('성명,학번\n가,\n');
+    assert.deepEqual(p.items[0].empty, ['학번']);
+    const { results } = await runMerge(p);
+    assert.equal(results[0].status, 'ok');
+    assert.match(results[0].notes.join(), /학번/);
+    assert.doesNotMatch(await text(results[0].out), /\{\{/);
+  });
+
+  test('같은 이름 두 사람', async () => {
+    const p = await plan('성명,학번\n홍길동,1\n홍길동,2\n', { name: '{{성명}}_신청서' });
+    assert.deepEqual(names(p), ['홍길동_신청서.hwpx', '홍길동_신청서 (2).hwpx']);
+  });
+
+  test('번호는 전체 줄 수의 자릿수, 이름 틀이 없거나 비면 "양식 이름_번호"', async () => {
+    const list = `성명,학번\n${Array.from({ length: 32 }, (_, i) => `가${i},${i}`).join('\n')}\n`;
+    const p = await plan(list);
+    assert.equal(names(p)[0], '신청서_01.hwpx');
+    assert.equal(names(p)[31], '신청서_32.hwpx');
+    assert.equal(names(await plan(list, { name: '{{번호}}' }))[1], '02.hwpx');
+    assert.deepEqual(names(await plan('성명,학번\n,1\n', { name: '{{성명}}' })), ['신청서_1.hwpx']);
+    await assert.rejects(plan(list, { name: '{{없음}}' }), code('BAD_NAME'));
+  });
+
+  test('쓸 수 없는 문자·예약 이름·긴 이름', async () => {
+    const long = '가'.repeat(250);
+    const p = await plan(`성명,학번\na/b:c,1\n무엇?,2\nCON,3\n${long},4\n${long},5\n"두\n줄",6\n...,7\n`, { name: '{{성명}}' });
+    const got = names(p);
+    assert.deepEqual(got.slice(0, 3), ['a_b_c.hwpx', '무엇_.hwpx', 'CON_.hwpx']);
+    assert.equal(got[5], '두_줄.hwpx');
+    assert.equal(got[6], '신청서_7.hwpx');
+    assert.equal(new Set(got).size, 7);
+    for (const i of p.items) assert.ok(i.out.length <= 259, String(i.out.length));
+    assert.match(got[4], / \(2\)\.hwpx$/);
+    const { summary } = await runMerge(p);
+    assert.equal(summary.ok, 7);
+  });
+
+  test('이미 있는 파일은 덮어쓰지 않고 번호를 붙인다 (계획 때·그 뒤에 생긴 것 모두)', async () => {
+    const out = dir();
+    writeFileSync(join(out, '가.hwpx'), 'old');
+    const p = await plan('성명,학번\n가,1\n나,2\n', { name: '{{성명}}', outDir: out });
+    assert.deepEqual(names(p), ['가 (2).hwpx', '나.hwpx']);
+    writeFileSync(join(out, '나.hwpx'), 'later');
+    const { results } = await runMerge(p);
+    assert.equal(basename(results[1].out), '나 (2).hwpx');
+    assert.match(results[1].notes.join(), /이미 있/);
+    assert.equal(readFileSync(join(out, '가.hwpx'), 'utf8'), 'old');
+    assert.equal(readFileSync(join(out, '나.hwpx'), 'utf8'), 'later');
+    assert.deepEqual(readdirSync(out).sort(), ['가 (2).hwpx', '가.hwpx', '나 (2).hwpx', '나.hwpx']);
+  });
+
+  test('채울 칸 없음·1,001줄·줄 없음·못 쓰는 양식·없는 양식', async () => {
+    const plain = join(dir(), '빈.hwpx');
+    await createDocument(plain, '# 그냥 글');
+    const roster = await readRoster(csv('성명\n가\n'));
+    const out = dir();
+    await assert.rejects(planMerge({ template: plain, roster, outDir: out }), (e) => e.code === 'NO_FIELDS' && e.message.includes('{{'));
+    const many = `성명,학번\n${'가,1\n'.repeat(MERGE_MAX_ROWS + 1)}`;
+    assert.equal(MERGE_MAX_ROWS, 1000);
+    await assert.rejects(plan(many), code('TOO_MANY'));
+    await assert.rejects(plan('성명,학번\n'), code('NO_ROWS'));
+    await assert.rejects(planMerge({ template: csv('{{성명}}'), roster, outDir: out }), code('BAD_TEMPLATE'));
+    await assert.rejects(planMerge({ template: join(root, '없음.hwpx'), roster, outDir: out }), code('NO_TEMPLATE'));
+    await assert.rejects(planMerge({ template: form, roster }), code('NO_FOLDER'));
+  });
+});
+
+describe('만들기', () => {
+  test('값 속 {{…}}·$&·줄바꿈·&<는 적힌 그대로, 원본은 그대로', async () => {
+    const list = csv('성명,학번\n"{{학번}} $& &< >\n둘째 줄",{{성명}}\n');
+    const before_ = [hash(form), hash(list)];
+    const p = await planMerge({ template: form, roster: await readRoster(list), outDir: dir(), name: '{{성명}}' });
+    const { results } = await runMerge(p);
+    assert.equal(results[0].status, 'ok', results[0].notes.join());
+    const t = await text(results[0].out);
+    assert.ok(t.includes('성명: {{학번}} $& &< >'), t);
+    assert.ok(t.includes('둘째 줄'), t);
+    assert.ok(t.includes('학번: {{성명}}'), t);
+    assert.deepEqual([hash(form), hash(list)], before_);
+  });
+
+  const FORMS = ['hwpx', 'hwp', 'docx', 'pptx', 'xlsx'];
+  for (const ext of FORMS) {
+    test(`${ext} 양식`, async () => {
+      const d = dir();
+      const f = join(d, `양식.${ext}`);
+      const md = '# 제목\n\n| 항목 | 값 |\n|---|---|\n| 성명 | {{성명}} |\n| 학번 | {{ 학번 }} |';
+      if (ext === 'hwp') {
+        await createDocument(join(d, 's.hwpx'), md);
+        await convertDocument(join(d, 's.hwpx'), f);
+      } else await createDocument(f, md);
+      const p = await planMerge({ template: f, roster: await readRoster(csv('성명,학번\n홍길동,0012\n')), outDir: join(d, 'out') });
+      const { results, summary } = await runMerge(p);
+      assert.deepEqual(summary, { total: 1, ok: 1, fail: 0, cancelled: 0 }, results[0].notes.join());
+      assert.ok(results[0].out.endsWith(`.${ext}`));
+      const t = await text(results[0].out);
+      assert.ok(t.includes('홍길동') && t.includes('0012') && !t.includes('{{'), t);
+    });
+  }
+
+  test('한 줄이 실패해도 나머지는 계속한다', async () => {
+    const p = await plan('성명,학번\n가,1\n나,2\n다,3\n', { name: '{{성명}}' });
+    p.items[1].out = join(p.outDir, '없는 폴더', 'x'.repeat(300), '나.hwpx');
+    const seen = [];
+    const { results, summary } = await runMerge(p, { onProgress: (x) => seen.push(x.result.status) });
+    assert.deepEqual(results.map((r) => r.status), ['ok', 'fail', 'ok']);
+    assert.deepEqual(seen, ['ok', 'fail', 'ok']);
+    assert.match(results[1].notes.join(), /[가-힣]/);
+    assert.deepEqual(summary, { total: 3, ok: 2, fail: 1, cancelled: 0 });
+    assert.deepEqual(readdirSync(p.outDir).sort(), ['가.hwpx', '다.hwpx']);
+  });
+
+  test('5줄 중 2줄 뒤에 멈추면 파일 2개, 취소 3개', async () => {
+    const p = await plan('성명,학번\n가,1\n나,2\n다,3\n라,4\n마,5\n');
+    let done = 0;
+    const { results, summary } = await runMerge(p, { onProgress: () => done++, isCancelled: () => done >= 2 });
+    assert.deepEqual(results.map((r) => r.status), ['ok', 'ok', 'cancelled', 'cancelled', 'cancelled']);
+    assert.deepEqual(summary, { total: 5, ok: 2, fail: 0, cancelled: 3 });
+    assert.equal(readdirSync(p.outDir).length, 2);
+  });
+
+  test('계획 뒤에 양식이 없어지거나 바뀌면 만들지 않는다', async () => {
+    const d = dir();
+    const f = join(d, '양식.hwpx');
+    copyFileSync(form, f);
+    const roster = await readRoster(csv('성명,학번\n가,1\n나,2\n'));
+    const make = () => planMerge({ template: f, roster, outDir: join(d, `out${++seq}`) });
+
+    const gone = await make();
+    const { results } = await runMerge(gone, { onProgress: () => rmSync(f, { force: true }) });
+    assert.deepEqual(results.map((r) => r.status), ['ok', 'fail']);
+    assert.match(results[1].notes.join(), /양식 파일이 없/);
+    await assert.rejects(runMerge(gone), code('NO_TEMPLATE'));
+
+    copyFileSync(form, f);
+    const changed = await make();
+    await createDocument(join(d, 'new.hwpx'), '{{성명}} {{학번}} {{주소}}');
+    copyFileSync(join(d, 'new.hwpx'), f);
+    await assert.rejects(runMerge(changed), code('TEMPLATE_CHANGED'));
+  });
+
+  test('계획 뒤에 명단이 없어지면 만들지 않는다', async () => {
+    const list = csv('성명,학번\n가,1\n');
+    const p = await planMerge({ template: form, roster: await readRoster(list), outDir: dir() });
+    rmSync(list);
+    await assert.rejects(runMerge(p), code('NO_ROSTER'));
+    assert.deepEqual(readdirSync(p.outDir), []);
+  });
+
+  test('PDF: 문서 옆에 만들고, 있는 PDF는 덮지 않으며, 실패해도 문서는 남긴다', async () => {
+    const p = await plan('성명,학번\n가,1\n나,2\n', { name: '{{성명}}' });
+    writeFileSync(join(p.outDir, '가.pdf'), 'old');
+    let n = 0;
+    const convert = async (src, out) => {
+      if (++n === 2) throw new Error('Word가 설치되어 있지 않습니다');
+      writeFileSync(out, `pdf of ${basename(src)}`);
+      return { output: out };
+    };
+    const { results, summary } = await runMerge(p, { pdf: true, convert });
+    assert.equal(basename(results[0].pdf), '가 (2).pdf');
+    assert.equal(readFileSync(results[0].pdf, 'utf8'), 'pdf of 가.hwpx');
+    assert.equal(results[1].pdf, null);
+    assert.ok(existsSync(results[1].out));
+    assert.match(results[1].notes.join(), /PDF.*Word가 설치/);
+    assert.equal(summary.ok, 2);
+    assert.deepEqual(readdirSync(p.outDir).sort(), ['가 (2).pdf', '가.hwpx', '가.pdf', '나.hwpx']);
+  });
+
+  test('보고서 CSV: BOM, 있는 파일은 덮어쓰지 않는다', () => {
+    const results = [{ line: 2, out: 'C:\\a "b".hwpx', status: 'ok', notes: ['x', 'y'], pdf: null }, { line: 3, out: 'c', status: 'fail', notes: [], pdf: null }];
+    const s = mergeReportCsv(results);
+    assert.ok(s.startsWith('﻿"결과","줄","파일","PDF","메모"\r\n'));
+    assert.ok(s.includes('"만듦","2","C:\\a ""b"".hwpx","","x / y"'), s);
+    assert.ok(s.includes('"실패"'));
+    const list = csv('keep');
+    const got = writeMergeReport(list, results);
+    assert.equal(readFileSync(list, 'utf8'), 'keep');
+    assert.match(got, /명단 \(2\)\.csv$/);
+    assert.equal(readFileSync(got, 'utf8'), s);
+  });
+});
