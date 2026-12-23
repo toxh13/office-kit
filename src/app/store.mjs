@@ -40,7 +40,7 @@ export const OFFICE_STATE_MAX_KEYS = 128;
 export const BACKUP_KEEP = 200;
 export const BACKUP_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 /** 백업을 만든 까닭 → 버전 목록에 보일 말 (화면도 같은 이름을 쓴다) */
-export const BACKUP_REASONS = ['open', 'editor', 'ai', 'restore'];
+export const BACKUP_REASONS = ['open', 'editor', 'ai', 'restore', 'batch'];
 
 // 같은 경로인지 (Windows는 대소문자 무시)
 export const samePath = (a, b) => process.platform === 'win32'
@@ -288,7 +288,7 @@ export function createBackups(dir, { keep = BACKUP_KEEP, maxBytes = BACKUP_MAX_B
      * 원본 복사. 같은 내용의 백업이 이미 있으면 새로 만들지 않고 그것을 돌려준다 → { file, path, time, source, reused }
      * protect: 정리할 때 지우면 안 되는 백업(파일 이름 또는 항목) — 열린 문서의 '원래대로' 기준 등
      * maxPerSource: 이 문서의 백업은 최근 n개만 (protect·방금 것은 남기고 개수에 센다). 0이면 따로 세지 않음
-     * reason: 왜 만드는지 ('open' 문서를 열 때 | 'editor' 편집 창 저장 전 | 'ai' AI 대화 전 | 'restore' 원래대로 전).
+     * reason: 왜 만드는지 ('open' 문서를 열 때 | 'editor' 편집 창 저장 전 | 'ai' AI 대화 전 | 'restore' 원래대로 전 | 'batch' HWPX 일괄 변환이 덮어쓰기 전).
      *   같은 내용의 백업을 다시 쓰면 처음 까닭을 그대로 둔다 (그 내용이 처음 생긴 때를 말하므로)
      */
     backup(source, now = new Date(), { protect = [], maxPerSource = 0, reason = null } = {}) {

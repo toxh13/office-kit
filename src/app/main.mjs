@@ -659,9 +659,13 @@ async function start() {
     const m = await loadBatch();
     const { items } = m.collectHwpFiles(pathList(inputs), { recursive: recursive !== false });
     if (!items.length) throw fail('바꿀 한글(.hwp) 파일이 없어요');
+    // 디스크의 파일을 바꾸므로 편집 탭의 저장 안 한 내용은 빠진다 → 명단 창처럼 먼저 저장하게 한다
+    const dirty = items.filter((it) => unsaved(it.src)).map((it) => basename(it.src));
+    if (dirty.length) throw fail(`‘${dirty.slice(0, 5).join('’, ‘')}’에 저장하지 않은 내용이 있어요. 편집 탭에서 먼저 저장해 주세요`, 'EDITOR_DIRTY');
     const out = typeof outDir === 'string' && outDir && isAbsolute(outDir) ? resolve(outDir) : undefined;
     const r = await m.convertHwpBatch(items, {
       outDir: out, overwrite: overwrite === true,
+      onReplace: (p) => keepVersion(p, 'batch'), // 덮어쓰기 전의 .hwpx를 버전으로 남긴다
       isCancelled: () => run.cancelled,
       onProgress: ({ index, total, result }) => sendTo(run.wc, 'batch:progress', { index, total, result }),
     });

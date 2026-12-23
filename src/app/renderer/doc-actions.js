@@ -8,7 +8,7 @@
     K, $, h, spinner, call, pathKey, whenText, setBusy, clearBusy, toast, showError, confirmDialog, state, bridge,
   } = OKCore;
 
-  const VERSION_LABEL = { open: '처음 연 상태', editor: '직접 편집 저장 전', ai: 'AI 대화 전', restore: '원래대로 전' };
+  const VERSION_LABEL = { open: '처음 연 상태', editor: '직접 편집 저장 전', ai: 'AI 대화 전', restore: '원래대로 전', batch: 'HWPX 일괄 변환 전' };
   const versionLabel = (v) => VERSION_LABEL[v?.reason] ?? '백업';
 
   /** 이 뷰가 아는 그 문서 정보 (홈 종류 뷰 = 그 탭의 문서, 패널 = AI 대상). 다른 문서면 null */
