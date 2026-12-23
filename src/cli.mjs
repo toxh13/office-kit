@@ -112,27 +112,30 @@ function fileArg(p) {
   return full;
 }
 
+/** 글 파일 읽기: UTF-8·UTF-16, 아니면 CP949(메모장 ANSI) */
+const readTextFile = async (full) => (await import('./core/officefile.mjs')).decodeText(readFileSync(full));
+
 /** JSON 파일 경로 또는 JSON 문자열 → 값 */
-function readJson(arg, what) {
+async function readJson(arg, what) {
   let src = arg;
   if (!/^\s*[{[]/.test(arg)) {
     const full = resolve(arg);
     if (!existsSync(full)) throw new Error(`${what} 파일이 없습니다: ${full}`);
-    src = readFileSync(full, 'utf8').replace(/^﻿/, '');
+    src = await readTextFile(full);
   }
   try { return JSON.parse(src); } catch (e) { throw new Error(`${what}을(를) JSON으로 읽을 수 없습니다: ${e.message}`); }
 }
 
 /** JSON 파일 경로 또는 JSON 문자열 → 객체 */
-function jsonArg(arg, what) {
-  const v = readJson(arg, what);
+async function jsonArg(arg, what) {
+  const v = await readJson(arg, what);
   if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${what}은(는) {"이름": 값} 형태의 JSON 객체여야 합니다`);
   return v;
 }
 
 /** 작업 목록: [{op…}] 배열, {operations:[…]}, 또는 작업 하나 {op…} */
-function opsArg(arg) {
-  const v = readJson(arg, '작업 목록');
+async function opsArg(arg) {
+  const v = await readJson(arg, '작업 목록');
   const ops = Array.isArray(v) ? v : Array.isArray(v?.operations) ? v.operations : (v && typeof v === 'object' && typeof v.op === 'string') ? [v] : null;
   if (!ops) throw new Error('작업 목록은 [{"op": "…", …}, …] 배열(또는 {"operations": […]})이어야 합니다 — office-kit help edit');
   if (!ops.length) throw new Error('작업 목록이 비어 있습니다');
@@ -358,8 +361,8 @@ async function editDoc(src, out, ops, opt) {
         }
       }
       mkdirSync(dirname(out), { recursive: true });
-      h.save(out);
-      return { format, engine: 'rhwp', output: out, lines, notes: [], pages: h.pageCount };
+      const how = h.saveChanges(src, out);
+      return { format, engine: 'rhwp', output: out, lines, notes: [], pages: h.pageCount, ...(how === 'same' ? { unchanged: true } : {}) };
     } finally { h.close(); }
   }
   mkdirSync(dirname(out), { recursive: true });
@@ -470,8 +473,10 @@ const COMMANDS = {
 
   async text([file], opt) {
     need([file], 1, 'text <파일> [--out 파일]');
-    const { readDocument } = await core();
+    const { readDocument, TRACKED_NOTE } = await core();
     const doc = await readDocument(fileArg(file), { engine: opt.engine });
+    if (doc.tracked) console.error(`※ ${TRACKED_NOTE}`);
+    if (doc.aside?.length) console.error(`※ 본문 밖의 글은 뺐습니다: ${doc.aside.map((a) => a.where).join(', ')}`);
     if (opt.out) { writeFileSync(outOf(opt), doc.text, 'utf8'); print(`저장: ${resolve(opt.out)} (${doc.text.length}자)`); }
     else print(doc.text);
   },
@@ -487,30 +492,32 @@ const COMMANDS = {
 
   async fill([file, values], opt) {
     need([file, values].filter(Boolean), 2, 'fill <파일> <값.json> [-o 출력]');
-    const { fillFields } = await core();
+    const { fillFields, unreachedNote } = await core();
     const src = fileArg(file);
-    const vals = Object.fromEntries(Object.entries(jsonArg(values, '값')).map(([k, v]) => [k, String(v)]));
+    const vals = Object.fromEntries(Object.entries(await jsonArg(values, '값')).map(([k, v]) => [k, String(v ?? '')]));
     const r = await fillFields(src, vals, { output: outOf(opt, src), engine: opt.engine });
     print(`채움: ${r.filled.join(', ') || '없음'}`);
     if (r.missing.length) print(`못 찾음: ${r.missing.join(', ')}`);
+    if (r.unreached) print(`※ ${unreachedNote(r.unreached)}`);
     print(`저장: ${r.output}`);
   },
 
   async replace([file, find, repl], opt) {
     need([file, find, repl].filter((v) => v !== undefined), 3, 'replace <파일> <찾을말> <바꿀말> [-o 출력]');
     if (!find) throw new Error('찾을 말이 비어 있습니다');
-    const { replaceText } = await core();
+    const { replaceText, unreachedNote } = await core();
     const src = fileArg(file);
     const r = await replaceText(src, [[find, repl]], { output: outOf(opt, src), engine: opt.engine });
     print(`${r.count}곳 바꿈 (${r.engine})`);
-    print(`저장: ${r.output}`);
+    if (r.unreached) print(`※ ${unreachedNote(r.unreached)}`);
+    print(`${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output}`);
   },
 
   async cells([file, cells], opt) {
     need([file, cells].filter(Boolean), 2, 'cells <파일> <셀.json> [--sheet 시트] [-o 출력]');
     const { setCells } = await core();
     const src = fileArg(file);
-    const r = await setCells(src, jsonArg(cells, '셀'), { sheet: opt.sheet, output: outOf(opt, src), engine: opt.engine });
+    const r = await setCells(src, await jsonArg(cells, '셀'), { sheet: opt.sheet, output: outOf(opt, src), engine: opt.engine });
     print(`셀 ${r.updated}개 씀 (${r.engine})`);
     print(`저장: ${r.output}`);
   },
@@ -593,7 +600,7 @@ const COMMANDS = {
   async new([manuscript, output], opt) {
     need([manuscript, output].filter(Boolean), 2, 'new <원고.md> <출력>');
     const { createDocument } = await core();
-    const md = readFileSync(fileArg(manuscript), 'utf8');
+    const md = await readTextFile(fileArg(manuscript));
     const out = resolve(output);
     if (existsSync(out) && !opt.force) throw new Error(`이미 있는 파일입니다: ${out} (덮어쓰려면 --force)`);
     mkdirSync(dirname(out), { recursive: true });
@@ -622,7 +629,7 @@ const COMMANDS = {
     need([file, ops].filter(Boolean), 2, 'edit <파일> <작업.json> [-o 출력] [--overwrite]');
     const src = fileArg(file);
     formatOf(src);
-    const list = opsArg(ops);
+    const list = await opsArg(ops);
     let out = src;
     if (opt.out) {
       out = resolve(opt.out);
@@ -636,7 +643,7 @@ const COMMANDS = {
     }
     for (const l of r.lines) print(l);
     for (const n of r.notes) print(`참고: ${n}`);
-    print(`저장: ${r.output} (${ENGINE_NAME[r.engine] ?? r.engine}${r.pages ? `, ${r.pages}쪽` : ''})`);
+    print(`${r.unchanged ? '바뀐 것이 없어 저장하지 않았습니다' : '저장'}: ${r.output} (${ENGINE_NAME[r.engine] ?? r.engine}${r.pages ? `, ${r.pages}쪽` : ''})`);
   },
 
   async mcp() {

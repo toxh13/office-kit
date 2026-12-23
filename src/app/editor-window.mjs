@@ -16,6 +16,7 @@ import { inflateRawSync } from 'node:zlib';
 import { allows, channelSpec } from './ipc-channels.mjs';
 import { editorAvailable, editorDirs, officeEditorAvailable, startEditorServer } from './editor-server.mjs';
 import { tabCommandOf } from './tabs.mjs';
+import { isTrackedHwpx, TRACKED_MESSAGE, TRACKED_OPEN } from '../core/hwpxsection.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -632,6 +633,9 @@ export function createEditorManager({
       const hwpDraft = draftOffer(entry, st);
       entry.draftPending = !!hwpDraft;
       const studioUrl = `${server.studioUrl}${server.studioUrl.includes('?') ? '&' : '?'}lang=${lang() === 'ko' ? 'ko' : 'en'}`;
+      // 변경 추적이 든 HWPX: 편집기 엔진은 그 표시를 버린다(지운 글이 되살아남) → 읽기 전용으로 열고 저장을 막는다
+      entry.tracked = isTrackedHwpx(buf);
+      if (entry.tracked) Object.assign(base, { readOnly: true, notice: TRACKED_OPEN });
       return { ...base, available: ok.available, reason: ok.reason, studioUrl, draft: hwpDraft, pdfAvailable: typeof toPdf === 'function' };
     }
     const ok = available('office');
@@ -947,6 +951,7 @@ export function createEditorManager({
 
   async function saveTo(entry, target, bytes, ext) {
     checkBytes(entry, bytes, ext);
+    if (entry.tracked) throw fail(TRACKED_MESSAGE, 'READ_ONLY');
     const name = basename(target);
     const before = statOf(target);
     if (before?.readOnly) throw fail(`‘${name}’ 파일은 읽기 전용이라 저장할 수 없습니다. 다른 이름으로 저장하세요.`, 'READ_ONLY');

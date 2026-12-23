@@ -9,6 +9,8 @@ import PptxGenJS from 'pptxgenjs';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { Hwp } from './hwp.mjs';
+import { csvCellValue } from './officefile.mjs';
+import { cleanText } from './text.mjs';
 
 /**
  * 원고 문법
@@ -18,7 +20,9 @@ import { Hwp } from './hwp.mjs';
  *   ---page---  (쪽 나누기 / 새 슬라이드)
  */
 export function parseMarkdown(src) {
-  const lines = src.replace(/^﻿/, '').replace(/\r\n/g, '\n').split('\n');
+  // 제어 문자를 정리한다. 세로 탭(다른 프로그램의 문단 안 줄바꿈)은 줄바꿈으로, 표 줄 안에서는 빈칸으로
+  const lines = src.replace(/^﻿/, '').replace(/\r\n?/g, '\n').split('\n')
+    .flatMap((l) => cleanText(/^\s*\|/.test(l) ? l.replace(/[\v\f]/g, ' ') : l).split('\n'));
   const blocks = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -30,14 +34,15 @@ export function parseMarkdown(src) {
         i++;
       }
       i--;
-      blocks.push({ type: 'table', rows });
+      if (rows.length) blocks.push({ type: 'table', rows }); // 구분줄만 있으면 표가 아니다
       continue;
     }
     let m;
     if ((m = line.match(/^(#{1,3})\s+(.*)$/))) blocks.push({ type: 'heading', level: m[1].length, text: m[2] });
     else if (/^\s*-{3}\s*page\s*-{3}\s*$/i.test(line)) blocks.push({ type: 'pagebreak' });
-    else if ((m = line.match(/^(?:(.*?):\s*)?\{\{\s*(.+?)\s*\}\}\s*$/))) blocks.push({ type: 'field', name: m[2], label: m[1]?.trim() || null });
+    else if ((m = line.match(/^(?:([^{}]*?):\s*)?\{\{\s*([^{}]+?)\s*\}\}\s*$/))) blocks.push({ type: 'field', name: m[2], label: m[1]?.trim() || null });
     else if ((m = line.match(/^\*\*(.+)\*\*$/))) blocks.push({ type: 'para', text: m[1], bold: true });
+    else if ((m = line.match(/^>>\s?\*\*([^*]+)\*\*\s*$/))) blocks.push({ type: 'para', text: m[1], center: true, bold: true });
     else if ((m = line.match(/^>>\s?(.*)$/))) blocks.push({ type: 'para', text: m[1], center: true });
     else if ((m = line.match(/^\s*[-*]\s+(.*)$/))) blocks.push({ type: 'bullet', text: m[1] });
     else blocks.push({ type: 'para', text: line });
@@ -133,7 +138,7 @@ async function toXlsx(blocks) {
   for (const b of blocks) {
     if (b.type === 'table') {
       b.rows.forEach((r, ri) => {
-        const row = ws.addRow(r.map((v) => (v !== '' && !Number.isNaN(Number(v)) ? Number(v) : v)));
+        const row = ws.addRow(r.map(csvCellValue)); // 0으로 시작하는 전화번호·긴 번호는 글자로
         if (ri === 0) row.font = { bold: true };
       });
       ws.addRow([]);
@@ -141,7 +146,7 @@ async function toXlsx(blocks) {
     else if (b.type === 'field') ws.addRow([b.label ?? b.name, `{{${b.name}}}`]);
     else if (b.type !== 'pagebreak' && b.text) ws.addRow([b.text]);
   }
-  ws.columns.forEach((col) => { col.width = 16; });
+  (ws.columns ?? []).forEach((col) => { col.width = 16; });
   return wb.xlsx.writeBuffer();
 }
 
@@ -269,7 +274,7 @@ async function blankBytes(ext, title) {
 export async function createBlankDocument(output, { title, overwrite = false } = {}) {
   output = resolve(output);
   const ext = extname(output).slice(1).toLowerCase();
-  const t = typeof title === 'string' ? title.trim() : '';
+  const t = typeof title === 'string' ? cleanText(title).replace(/\n/g, ' ').trim() : '';
   const bytes = await blankBytes(ext, t);
   if (overwrite) { writeFileSync(output, bytes); return output; }
   try {
