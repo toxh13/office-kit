@@ -467,8 +467,11 @@ export class Hwp {
     const fields = x.q ? fieldsOf(x.q.toks) : [];
     const strict = fields.length > 0 && String(this.format).toLowerCase() !== 'hwpx';
     if (strict && piled(fieldsOf(toks)) > piled(fields)) return false;
-    if (field && this._plan.whole?.has(x.q.i)) this._setField(x, field, fields, put);
-    else if (!len) run(() => x.insert(k, put));
+    if (field && this._plan.whole?.has(x.q.i)) {
+      // 문단 맨 앞의 빈 누름틀은 처음 채울 때 뒤의 개체가 앞으로 밀리고, 한 번 더 채우면 제자리로 간다
+      this._setField(x, field, fields, put);
+      if (size) this._setField(x, { ...field, end: k + size }, fieldsOf(toks), put);
+    } else if (!len) run(() => x.insert(k, put));
     else if (!size) run(() => x.remove(k, len));
     else {
       const spot = strict ? insertSpot(k, len, fields) : { at: lead(k, len, fields) + 1 };

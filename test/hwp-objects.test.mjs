@@ -39,15 +39,19 @@ const xml = (x) => (typeof x === 'function' ? x() : x);
 for (const ext of ['hwp', 'hwpx']) {
   test(`${ext}: 누름틀 뒤·앞의 개체는 제자리에 있고 값은 누름틀 안에 들어간다`, async () => {
     for (const [name, o, mark, inner] of OBJECTS) {
-      // 누름틀 하나 뒤 (도장 자리), 문단 맨 앞의 개체와 누름틀, 누름틀 둘과 뒤의 개체
+      // 누름틀 하나 뒤 (도장 자리), 문단 맨 앞의 개체와 누름틀, 문단 맨 앞의 누름틀과 뒤의 개체, 누름틀 둘과 뒤의 개체
       const forms = [
         [t('성명: ') + field('A', '') + t(' (인)') + xml(o), `성명: [A김철수] (인)${mark}${inner}`],
         [xml(o) + field('A', ''), `${mark}[A김철수]${inner}`],
+        [field('A', '') + t(' (인)') + xml(o), `[A김철수] (인)${mark}${inner}`],
         [t('성명: ') + field('A', '') + t(' 연락처: ') + field('B', '') + t(' (인)') + xml(o), `성명: [A김철수] 연락처: [B010-1] (인)${mark}${inner}`],
       ];
       for (const [body, want] of forms) {
         const src = await make(ext, [body]);
         const r = await fill(src, { A: '김철수', B: '010-1' });
+        if (ext === 'hwp' && mark === 'G' && want.startsWith('[')) { // 이것만은 .hwp에서 밀려난다: 그대로 두고 알린다
+          assert.deepEqual([r.flow, r.refused.map((x) => x.name)], [want.replace('김철수', ''), ['A']]); continue;
+        }
         assert.deepEqual([r.flow, r.refused], [want, undefined], name);
         assert.equal((await fill(r.out, { A: '이영희' })).flow, want.replace('김철수', '이영희'), `${name} 다시 채우기`);
       }
