@@ -611,10 +611,12 @@ const COMMANDS = {
     if (bad?.length) throw new Error(`알 수 없는 종류: ${bad.join(', ')} (가능: ${Object.keys(m.PII_TYPES).join(', ')})`);
     if (!opt.mask) {
       const r = await m.scanDocument(src, { types });
-      if (opt.json) { print(JSON.stringify(r.items, null, 2)); return; }
-      if (!r.items.length) { print('개인정보를 찾지 못했습니다.'); return; }
+      const note = r.uncheckedParts && m.uncheckedNote(r.uncheckedParts);
+      if (opt.json) { print(JSON.stringify(r.items, null, 2)); if (note) console.error(note); return; }
+      if (!r.items.length) { print('개인정보를 찾지 못했습니다.'); if (note) print(`참고: ${note}`); return; }
       print(`${r.items.length}가지 (모두 ${r.total}번):`);
       for (const it of r.items) print(`  ${it.label}  ${it.value} → ${it.masked}${it.count > 1 ? ` (${it.count}번)` : ''}`);
+      if (note) print(`참고: ${note}`);
       print('가린 사본을 만들려면 --mask');
       return;
     }

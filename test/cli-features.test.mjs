@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileS
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import { createDocument, Hwp } from '../src/core/index.mjs';
 import { MANUSCRIPT, COM_TESTS, ROOT, tempDir, isPng } from './helpers/fixtures.mjs';
 import { hidden, makeHwpx } from './helpers/hwpx.mjs';
@@ -422,6 +423,15 @@ describe('hwpx · pii', () => {
     assert.match(t.stdout, /010-\*{4}-5678/);
     assert.match(t.stdout, /hong@example\.com/);
     fails(await cli(['pii', '연락처.docx', '--types', 'xyz']), /알 수 없는 종류/);
+  });
+  test('pii: 열지 못한 개체가 있으면 알리고, 남은 것이 없다고 하지 않는다', async () => {
+    await createDocument(tmp.path('개체.docx'), '홍길동 010-1234-5678');
+    const z = await JSZip.loadAsync(readFileSync(tmp.path('개체.docx'))); z.file('word/embeddings/x.bin', Buffer.from([1, 0, 2, 0, 9]));
+    writeFileSync(tmp.path('개체.docx'), await z.generateAsync({ type: 'nodebuffer' }));
+    for (const more of [[], ['--types', 'card'], ['--mask']]) {
+      const r = await cli(['pii', '개체.docx', ...more]); ok(r);
+      assert.match(r.stdout, /참고: 열어 보지 못한 개체 1개는 확인하지 못했습니다: word\/embeddings\/x\.bin/); assert.doesNotMatch(r.stdout, /남은 것이 없습니다/);
+    }
   });
 });
 

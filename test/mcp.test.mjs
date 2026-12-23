@@ -3,6 +3,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import JSZip from 'jszip';
 import { PDFDocument } from 'pdf-lib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -289,6 +290,17 @@ describe('개인정보 · HWPX 일괄 변환', () => {
     assert.ok(read.includes('010-****-5678') && read.includes('hong@example.com') && !read.includes('900101-1234567'), read);
     assert.match(await ok('office_read', { path: 'pii.docx' }), /900101-1234567/);
     await fails('office_mask_pii', { path: 'pii.docx', output: 'pii.docx' }, /덮어쓰|이미 있는 파일/);
+  });
+
+  test('열지 못한 개체가 있으면 찾기도 가리기도 이름을 알리고, 남지 않았다고 말하지 않는다', async () => {
+    await ok('office_create', { output: 'obj.docx', markdown: '홍길동 010-1234-5678' });
+    const z = await JSZip.loadAsync(readFileSync(tmp.path('obj.docx'))); z.file('word/embeddings/x.bin', Buffer.from([1, 0, 2, 0, 9]));
+    writeFileSync(tmp.path('obj.docx'), await z.generateAsync({ type: 'nodebuffer' }));
+    assert.match(await ok('office_find_pii', { path: 'obj.docx' }), /개체 1개는 확인하지 못했습니다: word\/embeddings\/x\.bin/);
+    assert.match(await ok('office_find_pii', { path: 'obj.docx', types: ['card'] }), /찾지 못했어요[^]*x\.bin/);
+    const masked = await ok('office_mask_pii', { path: 'obj.docx' });
+    assert.match(masked, /개체 1개는 확인하지 못했습니다: word\/embeddings\/x\.bin/); assert.match(masked, /확인하지 못한 곳이 있다/);
+    assert.doesNotMatch(masked, /남지 않은 것을 확인/);
   });
 
   test('office_hwpx_batch: 폴더의 hwp → hwpx + 보고서', async () => {

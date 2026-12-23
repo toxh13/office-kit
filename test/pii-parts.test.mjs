@@ -63,7 +63,7 @@ test('xlsx: 링크·메모·머리글·수식·차트·속성·표 이름·피�
     assert.match(sheet, /<formula1>"010-\*\*\*\*-0005,없음"<\/formula1>/);
     assert.match(await zipPart(r.output, 'xl/tables/table1.xml'), /name="010-\*\*\*\*-0001"/);
     assert.match(await zipPart(r.output, 'xl/workbook.xml'), /fullCalcOnLoad="1"/);
-    assert.match(await zipPart(r.output, 'xl/worksheets/_rels/sheet1.xml.rels'), /Target="mailto:li\*\*\*@example\.com\?subject=%ED%99%8D"/);
+    assert.match(await zipPart(r.output, 'xl/worksheets/_rels/sheet1.xml.rels'), /Target="mailto:li\*\*\*%40example\.com\?subject=%ED%99%8D"/);
     assert.ok(r.items.every((x) => x.count >= 1), JSON.stringify(r.items.filter((x) => !x.count)));
   } finally { tmp.cleanup(); }
 });

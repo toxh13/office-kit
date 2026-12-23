@@ -169,7 +169,7 @@ export async function readBook(zip, { details = false } = {}) {
       const type = /\st="(\w+)"/.exec(attrs)?.[1] ?? 'n';
       const v = /<(?:\w+:)?v\b[^>]*>([\s\S]*?)<\/(?:\w+:)?v>/.exec(body)?.[1];
       const f = /<(?:\w+:)?f\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?f>)/.exec(body);
-      let shown; let number = false;
+      let shown; let number = false; let value;
       if (type === 'inlineStr') shown = richText(body);
       else if (v === undefined) shown = undefined;
       else if (type === 's') shown = shared[Number(v)] ?? '';
@@ -180,10 +180,10 @@ export async function readBook(zip, { details = false } = {}) {
       else if (type === 'b') shown = v.trim() === '1' || v.trim() === 'true' ? 'true' : 'false';
       else if (v.trim() !== '') {
         const n = Number(v);
-        number = Number.isFinite(n);
+        number = Number.isFinite(n); if (number) value = n;
         shown = number ? show[Number(/\ss="(\d+)"/.exec(attrs)?.[1] ?? 0)]?.(n, d1904) ?? String(n) : unescapeText(v);
       }
-      const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown, ...(type === 'str' && !f ? { arrayed: true } : {}) };
+      const cell = { r, c, text: shown ?? '', number: number && !f, formula: null, result: shown, ...(value === undefined ? {} : { value }), ...(type === 'str' && !f ? { arrayed: true } : {}) };
       if (f) {
         const si = /\ssi="(\d+)"/.exec(f[1])?.[1];
         if (f[2]) { cell.formula = decodeXml(f[2]); if (si) masters.set(si, { r, c, f: cell.formula }); } else if (si) slides.push([cell, si]);
@@ -206,7 +206,8 @@ export async function readBook(zip, { details = false } = {}) {
     out.sheets.push({
       name, rows, ...(merges.length ? { merges } : {}),
       ...(far.length ? { far: far.map((x) => ({ cell: `${colName(x.c)}${x.r}`, text: x.text })) } : {}),
-      ...(details ? { part: rel.part, cells: used, covered: hidden.filter((x) => x.text) } : {}),
+      // 서식 때문에 아무것도 보이지 않는 숫자(;;;)도 가려진 칸으로 친다
+        ...(details ? { part: rel.part, cells: used, covered: [...hidden.filter((x) => x.text), ...cells.filter((x) => x.text === '' && x.value !== undefined).map((x) => ({ ...x, text: String(x.value) }))] } : {}),
     });
 
     // 메모: 새 메모(대화)가 있으면 그것을, 없으면 옛 메모를
