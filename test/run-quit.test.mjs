@@ -54,7 +54,7 @@ after(async () => {
   process.argv = savedArgv;
   for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k];
   Object.assign(process.env, savedEnv);
-  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  process.on('exit', () => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })); // 감시를 닫는 중에 지우면 Windows에서 가끔 끝나지 않는다
 });
 
 const ROWS = 12;

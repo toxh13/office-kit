@@ -78,7 +78,8 @@ after(async () => {
   process.argv = savedArgv;
   for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k];
   Object.assign(process.env, savedEnv);
-  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // 감시하던 폴더를 감시가 닫히는 중에 지우면 Windows에서 가끔 끝나지 않으므로, 끝날 때 지운다
+  process.on('exit', () => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 });
 
 test('info: 열린 문서에 채울 칸이 있으면 그 문서가 양식, 아무것도 고르지 않았으면 null', async () => {
