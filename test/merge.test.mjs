@@ -343,6 +343,13 @@ describe('만들기', () => {
     }
   });
 
+  test('보고서: 숨은 스트림(이름 속 :)에는 쓰지 않는다', { skip: process.platform !== 'win32' && 'NTFS' }, () => {
+    const f = join(dir(), '양식.docx');
+    writeFileSync(f, 'x');
+    assert.throws(() => writeMergeReport(`${f}:x.csv`, []), code('BAD_REPORT'));
+    assert.ok(!existsSync(`${f}:x.csv`));
+  });
+
   test('까닭에 임시 파일 이름이 들어 있으면 만들 파일 이름으로 바꾼다', async () => {
     const p = await plan('성명,학번\n가,1\n', { name: '{{성명}}' });
     const { results } = await runMerge(p, { pdf: true, convert: async (src, out) => { throw new Error(`‘${basename(out)}’ 파일을 만들지 못했습니다`); } });

@@ -192,5 +192,6 @@
  "시트 이름": "Sheet name",
  "입력 안내": "Input message",
  "표 열 이름": "Table column name",
- "채울 수 있는 칸이 없어요. {0} 같은 자리(모두 {1}곳)의 칸은 채우지 못해요. 본문이나 표 안에 적어 주세요": "There are no fields that can be filled. Fields in places such as {0} ({1} in all) cannot be filled. Put them in the body or in a table"
+ "채울 수 있는 칸이 없어요. {0} 같은 자리(모두 {1}곳)의 칸은 채우지 못해요. 본문이나 표 안에 적어 주세요": "There are no fields that can be filled. Fields in places such as {0} ({1} in all) cannot be filled. Put them in the body or in a table",
+ "보고서 파일 이름에 콜론(:)은 쓸 수 없어요": "The report file name cannot contain a colon (:)"
 }

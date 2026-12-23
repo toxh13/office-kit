@@ -529,6 +529,18 @@ describe('merge: 명단 한 줄마다 양식 한 장', () => {
     assert.equal(made('틀림'), null);
   });
 
+  test('--report: 양식의 숨은 스트림(이름 속 :)에는 쓰지 않고, 만들기 전에 멈춘다', async () => {
+    const before = bytes('양식.hwpx');
+    for (const extra of [[], ['--dry-run']]) {
+      const r = await cli(['merge', '양식.hwpx', '명단.csv', '--out', '틀림', '--report', '양식.hwpx:x.csv', ...extra]);
+      fails(r, /보고서 파일 이름에 콜론/);
+      assert.equal(r.stdout, '');
+    }
+    assert.equal(made('틀림'), null);
+    assert.equal(existsSync(tmp.path('양식.hwpx:x.csv')), false);
+    assert.deepEqual(bytes('양식.hwpx'), before);
+  });
+
   test('다른 명령에 merge 옵션을 쓰면 아무것도 바꾸지 않고 멈춘다', async () => {
     await createDocument(tmp.path('원본.docx'), '신청서 본문');
     const before = bytes('원본.docx');

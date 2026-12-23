@@ -477,11 +477,19 @@ export function mergeReportCsv(results) {
   return `\ufeff${[head, ...rows].map((row) => row.map(q).join(',')).join('\r\n')}\r\n`;
 }
 
+/** 보고서 경로 확인 → 전체 경로. 만들기 전에도 부른다 (다 만든 뒤에야 틀린 이름을 알지 않게) */
+export function checkReportPath(path) {
+  path = resolve(path);
+  // '양식.docx:x.csv'는 양식의 숨은 스트림에 쓴다
+  if (process.platform === 'win32' && path.slice(2).includes(':')) throw fail('BAD_REPORT', '보고서 파일 이름에 콜론(:)은 쓸 수 없어요');
+  if (extname(path).toLowerCase() !== '.csv') throw fail('BAD_REPORT', '보고서 파일 이름은 .csv로 끝나야 해요');
+  return path;
+}
+
 /** 보고서 저장 → 실제로 쓴 경로 (같은 이름이 있으면 번호를 붙인다. 명단을 덮어쓰지 않게) */
 export function writeMergeReport(path, results) {
-  path = resolve(path);
+  path = checkReportPath(path);
   const ext = extname(path);
-  if (ext.toLowerCase() !== '.csv') throw fail('BAD_REPORT', '보고서 파일 이름은 .csv로 끝나야 해요');
   if (!existsSync(dirname(path))) throw fail('NO_FOLDER', `보고서를 저장할 폴더가 없어요: ${dirname(path)}`);
   const out = freePath(dirname(path), basename(path, ext), ext.slice(1), existsSync);
   try { writeFileSync(out, mergeReportCsv(results), { encoding: 'utf8', flag: 'wx' }); } catch (e) {

@@ -569,8 +569,8 @@ const COMMANDS = {
       if (Object.hasOwn(map, field)) throw new Error(`--map 에 같은 칸을 두 번 적었습니다: ${field}`);
       map[field] = pair.slice(at + 1).trim();
     }
-    const report = opt.report ? resolve(opt.report) : null;
-    if (report && extname(report).toLowerCase() !== '.csv') throw new Error(`보고서 파일 이름은 .csv로 끝나야 합니다: ${opt.report}`);
+    const m = await import('./core/merge.mjs');
+    const report = opt.report ? m.checkReportPath(opt.report) : null;
     const t = await import('./core/mergetext.mjs');
     const { plan, lines } = await t.prepareMerge({
       template: fileArg(template), roster: fileArg(roster), outDir: resolve(opt.out), name: opt.name, map, sheet: opt.sheet,
@@ -582,7 +582,6 @@ const COMMANDS = {
       print(`확인만 하고 만들지 않았습니다. --dry-run 을 빼면 만듭니다: ${t.planSummary(plan)}${opt.pdf ? ', PDF도 함께' : ''}`);
       return;
     }
-    const m = await import('./core/merge.mjs');
     if (report) mkdirSync(dirname(report), { recursive: true });
     const r = await m.runMerge(plan, { pdf: !!opt.pdf, onProgress: ({ index, total, result }) => print(`[${index + 1}/${total}] ${t.resultText(plan, result)}`) });
     print(`완료: ${t.summaryText(plan, r, opt.pdf)}`);
